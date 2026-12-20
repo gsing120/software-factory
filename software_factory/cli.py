@@ -24,6 +24,7 @@ from .engine import FactoryEngine
 from .fastlane import benchmark_commands, demo_fastlane, plan_fastlane, scan_repo
 from .gates import verify_receipt_file
 from .intake import fetch_github_issues, parse_markdown_spec
+from .learning import demo_learning, heal_report, promote_lessons, scaffold_heal
 from .ledger import FactoryLedger, validate_dag
 from .mesh import (
     check_mesh_contract,
@@ -331,6 +332,46 @@ def _cmd_model(args: argparse.Namespace) -> int:
               + (f" | exported {exported}" if exported else "")
               + (f" | {'; '.join(check['reasons'])}" if check["reasons"] else ""))
     return 0 if check["verdict"] == "win" else 1
+
+
+def _cmd_heal(args: argparse.Namespace) -> int:
+    """Self-learning, self-healing factory: lessons, heal actions, steering."""
+    if args.heal_cmd == "demo":
+        result = demo_learning()
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Heal demo: loops={','.join(result['loops'])} lessons={result['lessons_total']} "
+                  f"promoted={result['promoted']} auto_healable={result['auto_healable']} "
+                  f"needs_human={result['needs_human']}")
+            for item in result["steering_queue"]:
+                print(f"  steering: [{item['category']}] {item['lesson']} -> {item['decision_needed']}")
+            print(result["rule"])
+        return 0
+    repo = Path(args.repo).resolve()
+    if args.heal_cmd == "plan":
+        written = scaffold_heal(repo)
+        print(json.dumps({"scaffolded": [str(p) for p in written]}, indent=2) if args.json else
+              f"Heal plan: scaffolded {[str(p) for p in written] or 'already current'}")
+        return 0
+    if args.heal_cmd == "promote":
+        result = promote_lessons(repo, min_hits=args.min_hits)
+        print(json.dumps(result, indent=2) if args.json else
+              f"Promoted {result['promoted']}/{result['lessons_total']} lesson(s) to {result['lessons_file']}; "
+              f"{len(result['steering_queue'])} item(s) in human steering queue {result['queue_file']}")
+        return 0
+    report = heal_report(repo)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Heal report: {report['repo']} state={report['state_status']} "
+              f"lessons={report['lessons_total']} auto_healable={report['auto_healable']} "
+              f"needs_human={report['needs_human']}")
+        for action in report["actions"]:
+            print(f"  [{action['category']}] ({action['hit_count']}x) {action['heal_action']}"
+                  f"{' (auto)' if action['auto_apply'] else ' (human steering)'}")
+        print(report["rule"])
+    return 0
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -752,6 +793,22 @@ def build_parser() -> argparse.ArgumentParser:
     pm_doc = model_sub.add_parser("doctor", help="Show built-in lane vs external Sculta engine routing")
     pm_doc.add_argument("--json", action="store_true")
     p_model.set_defaults(func=_cmd_model)
+
+    p_heal = sub.add_parser("heal", help="Self-learning, self-healing factory: lessons, heal actions, human steering")
+    heal_sub = p_heal.add_subparsers(dest="heal_cmd", required=True)
+    ph_demo = heal_sub.add_parser("demo", help="Simulate loops failing, learning, healing, and steering")
+    ph_demo.add_argument("--json", action="store_true")
+    ph_report = heal_sub.add_parser("report", help="Heal actions for recorded lessons in a repo")
+    ph_report.add_argument("--repo", default=".")
+    ph_report.add_argument("--json", action="store_true")
+    ph_promote = heal_sub.add_parser("promote", help="Promote recurring lessons to company rules + steering queue")
+    ph_promote.add_argument("--repo", default=".")
+    ph_promote.add_argument("--min-hits", type=int, default=2)
+    ph_promote.add_argument("--json", action="store_true")
+    ph_plan = heal_sub.add_parser("plan", help="Scaffold Rattle self-healing contract + .rt verdict core")
+    ph_plan.add_argument("--repo", default=".")
+    ph_plan.add_argument("--json", action="store_true")
+    p_heal.set_defaults(func=_cmd_heal)
 
     p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
     p_demo.add_argument("--dir", default="")

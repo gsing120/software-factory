@@ -1,0 +1,23 @@
+#![targets("x86_64-linux")]
+
+// Self-healing factory verdict core, written in Rattle (.rt).
+// Many agent loops, people steering, every lesson improves the company.
+
+#[total]
+pub fn may_auto_heal(
+    action_is_safe: bool,
+    weakens_contract: bool,
+    deletes_test: bool,
+    needs_human: bool,
+) -> bool
+    ensures safe {
+        result ≡ true →
+            action_is_safe ≡ true ∧ weakens_contract ≡ false ∧
+            deletes_test ≡ false ∧ needs_human ≡ false
+    }
+    ensures steer {
+        needs_human ≡ true → result ≡ false
+    }
+{
+    action_is_safe && !weakens_contract && !deletes_test && !needs_human
+}
