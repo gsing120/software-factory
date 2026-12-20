@@ -9,6 +9,7 @@ from software_factory.cloth import (
     RidgeCorrector,
     bench_neural_corrector,
     ClothConfig,
+    EnsembleCorrector,
     LearnedCorrector,
     PatternPiece,
     PlaneCollider,
@@ -210,6 +211,27 @@ class CorrectorTests(unittest.TestCase):
         self.assertLess(result["final_loss"], result["initial_loss"])
         ok, errors = verify_cloth_receipt(result["receipt"])
         self.assertTrue(ok, errors)
+
+    def test_ensemble_corrector_bagged_mlp_roundtrip(self) -> None:
+        samples = collect_correction_samples(
+            winds=(-3.0, -1.0, 0.0, 1.0, 3.0), wind_xs=(0.0,), steps=30)
+        ens = EnsembleCorrector.fit(samples, members=3, epochs=60)
+        desc = ens.describe()
+        self.assertTrue(desc["is_neural_network"])
+        self.assertEqual(desc["ensemble_members"], 3)
+        self.assertEqual(desc["parameter_count"],
+                         sum(m.parameter_count for m in ens.members))
+        clone = EnsembleCorrector.from_dict(ens.to_dict())
+        self.assertEqual(clone.predict(samples[0].features),
+                         ens.predict(samples[0].features))
+        # Deterministic given seed.
+        again = EnsembleCorrector.fit(samples, members=3, epochs=60)
+        self.assertEqual(again.predict(samples[0].features),
+                         ens.predict(samples[0].features))
+        with self.assertRaises(ValueError):
+            EnsembleCorrector.fit(samples, members=0)
+        with self.assertRaises(ValueError):
+            EnsembleCorrector().predict((1.0,) * 24)
 
     def test_corrector_rejects_empty_and_unfitted(self) -> None:
         with self.assertRaises(ValueError):

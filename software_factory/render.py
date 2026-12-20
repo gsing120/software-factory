@@ -312,8 +312,8 @@ def make_portrait_camera(
     sensor_w = 36.0
     # Target sits just below the jaw/neck transition so crown + hair keep comfortable headroom
     # while head, neck, and upper shoulders frame cleanly at ~48-62% foreground coverage.
-    target_z = head_center[2] - 0.74 * hr
-    half_v_m = 2.00 * hr
+    target_z = head_center[2] - 0.92 * hr
+    half_v_m = 2.36 * hr
     aspect_h_over_w = height / max(width, 1)
     tan_half_v = (sensor_w * 0.5 * aspect_h_over_w) / max(focal_mm, 1.0)
     dist = half_v_m / max(tan_half_v, 1e-4)
@@ -417,7 +417,21 @@ def light_rig_lights(rig: LightRig) -> dict[str, Any]:
     preset = (rig.preset or "rembrandt").strip().lower()
     exposure = 2.0 ** float(rig.hdri_exposure_ev)
 
-    if preset == "butterfly":
+    if preset == "studio_dark":
+        key_dir = _vnorm((-0.42, -0.78, 0.46))
+        key_col = (1.0, 0.96, 0.91)
+        key_int = rig.key_intensity * 1.02
+        fill_dir = _vnorm((0.52, -0.82, 0.18))
+        fill_col = (0.85, 0.92, 1.0)
+        fill_int = rig.fill_intensity * 0.62
+        rim_dir = _vnorm((0.40, 0.78, 0.48))
+        rim_col = (0.94, 0.97, 1.0)
+        rim_int = rig.rim_intensity * 1.25
+        sky_amb = (0.10, 0.11, 0.14)
+        gnd_amb = (0.05, 0.045, 0.045)
+        bg_c_srgb = (26, 28, 33)
+        bg_e_srgb = (10, 11, 14)
+    elif preset == "butterfly":
         key_dir = _vnorm((0.0, -0.80, 0.60))
         key_col = (1.0, 0.97, 0.94)
         key_int = rig.key_intensity * 0.98
@@ -545,6 +559,7 @@ class _ShadeMat:
     is_cornea: bool
     albedo_tex: str
     alpha_tex: str
+    uv_repeat: float = 1.0
 
 
 def _extract_material(mat_obj: Any, name: str) -> _ShadeMat:
@@ -597,6 +612,7 @@ def _extract_material(mat_obj: Any, name: str) -> _ShadeMat:
             is_cornea=is_cornea,
             albedo_tex=albedo_tex,
             alpha_tex=alpha_tex,
+            uv_repeat=float(getattr(mat_obj, 'uv_repeat', 1.0) or 1.0),
         )
 
     if isinstance(mat_obj, dict):
@@ -656,6 +672,7 @@ def _extract_material(mat_obj: Any, name: str) -> _ShadeMat:
             is_cornea=is_cornea,
             albedo_tex=str(tex.get("albedo") or tex.get("baseColor") or ""),
             alpha_tex=str(tex.get("alpha") or ""),
+            uv_repeat=float(mat_obj.get("uv_repeat", 1.0) or 1.0),
         )
 
     # MaterialSpec (mesh.py) or generic attribute object / None fallback
@@ -711,6 +728,7 @@ def _extract_material(mat_obj: Any, name: str) -> _ShadeMat:
             is_cornea=is_cornea,
             albedo_tex=str(tex.get("albedo") or tex.get("baseColor") or ""),
             alpha_tex=str(tex.get("alpha") or ""),
+            uv_repeat=float(getattr(mat_obj, "uv_repeat", 1.0) or 1.0),
         )
 
     return _ShadeMat(
@@ -1347,17 +1365,17 @@ def _shade_cornea_part(
                             ndoth = nx * hx * inv_hl + ny * hy * inv_hl + nz * hz * inv_hl
                         else:
                             ndoth = 0.0
-                        spec_r = sky_r * (0.25 + 1.4 * fres)
-                        spec_g = sky_g * (0.25 + 1.4 * fres)
-                        spec_b = sky_b * (0.25 + 1.4 * fres)
+                        spec_r = sky_r * (0.05 + 0.45 * fres)
+                        spec_g = sky_g * (0.05 + 0.45 * fres)
+                        spec_b = sky_b * (0.05 + 0.45 * fres)
                         if ndoth > 0.0:
                             denom = ndoth * ndoth * (cc_a2_key - 1.0) + 1.0
                             d_key = cc_a2_key / (_PI * denom * denom + 1e-7)
                             # Softbox core crisp highlight
                             box_k = 0.0
-                            if ndoth > 0.968:
-                                t_k = (ndoth - 0.968) * 31.25
-                                box_k = t_k * t_k * 2.2
+                            if ndoth > 0.992:
+                                t_k = (ndoth - 0.992) * 125.0
+                                box_k = t_k * t_k * 1.6
                             sk = (d_key * 0.095 + box_k) * (0.65 + 0.35 * fres)
                             spec_r += kcr * sk
                             spec_g += kcg * sk
@@ -1377,9 +1395,9 @@ def _shade_cornea_part(
                             denom = ndoth * ndoth * (cc_a2_fill - 1.0) + 1.0
                             d_fill = cc_a2_fill / (_PI * denom * denom + 1e-7)
                             box_f = 0.0
-                            if ndoth > 0.972:
-                                t_f = (ndoth - 0.972) * 35.7
-                                box_f = t_f * t_f * 1.45
+                            if ndoth > 0.994:
+                                t_f = (ndoth - 0.994) * 166.7
+                                box_f = t_f * t_f * 1.1
                             sf = (d_fill * 0.08 + box_f) * (0.65 + 0.35 * fres)
                             spec_r += fcr * sf
                             spec_g += fcg * sf
@@ -1682,6 +1700,7 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                     m_inv_wr_g = 1.0 / ((1.0 + m_wr_g) * (1.0 + m_wr_g))
                     m_inv_wr_b = 1.0 / ((1.0 + m_wr_b) * (1.0 + m_wr_b))
                 m_aniso = smat.anisotropy
+                m_uv_repeat = smat.uv_repeat if smat.uv_repeat > 0.0 else 1.0
                 has_aniso = m_aniso > 0.08
                 m_sh_r = smat.sheen_r
                 m_sh_g = smat.sheen_g
@@ -1730,14 +1749,14 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                 u0, v0 = p_uvs[i0]
                 u1, v1 = p_uvs[i1]
                 u2, v2 = p_uvs[i2]
-                uu = w0 * u0 + w1 * u1 + w2 * u2
-                vv = w0 * v0 + w1 * v1 + w2 * v2
-                tx = int(uu * twm1)
+                uu = (w0 * u0 + w1 * u1 + w2 * u2) * m_uv_repeat
+                vv = (w0 * v0 + w1 * v1 + w2 * v2) * m_uv_repeat
+                tx = int((uu - int(uu) if uu >= 0.0 else uu - int(uu) + 1.0) * twm1)
+                ty = int((1.0 - (vv - int(vv) if vv >= 0.0 else vv - int(vv) + 1.0)) * thm1)
                 if tx < 0:
                     tx = 0
                 elif tx > twm1:
                     tx = twm1
-                ty = int((1.0 - vv) * thm1)
                 if ty < 0:
                     ty = 0
                 elif ty > thm1:
@@ -1832,9 +1851,13 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
             ndl = raw_ndl if raw_ndl > 0.0 else 0.0
             vis = 1.0
             if use_sm and (ndl > 0.0 or has_sss):
-                su = (wx * slrx + wy * slry + wz * slrz - su0) * sscale + 1.0
-                sv = (wx * slux + wy * sluy + wz * sluz - sv0) * sscale + 1.0
-                sd = wx * slfx + wy * slfy + wz * slfz
+                # Normal-offset shadow lookup kills self-shadow acne on skin.
+                ox = wx + nx * 0.004
+                oy = wy + ny * 0.004
+                oz = wz + nz * 0.004
+                su = (ox * slrx + oy * slry + oz * slrz - su0) * sscale + 1.0
+                sv = (ox * slux + oy * sluy + oz * sluz - sv0) * sscale + 1.0
+                sd = ox * slfx + oy * slfy + oz * slfz
                 ix_s = int(su)
                 iy_s = int(sv)
                 if 0 <= ix_s <= ssize_m2 and 0 <= iy_s <= ssize_m2:
@@ -1928,14 +1951,14 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                                 td1 = t1x * hx + t1y * hy + t1z * hz
                                 s1 = 1.0 - td1 * td1
                                 if s1 > 0.0:
-                                    k1 = (s1 ** 18) * 0.36 * m_aniso * ndl
+                                    k1 = (s1 ** 18) * 0.12 * m_aniso * ndl
                                     sp_r += k1
                                     sp_g += k1 * 0.96
                                     sp_b += k1 * 0.92
                                 td2 = t2x * hx + t2y * hy + t2z * hz
                                 s2 = 1.0 - td2 * td2
                                 if s2 > 0.0:
-                                    k2 = (s2 ** 7) * 0.28 * m_aniso * ndl
+                                    k2 = (s2 ** 7) * 0.10 * m_aniso * ndl
                                     sp_r += k2 * (al_r + m_sh_r)
                                     sp_g += k2 * (al_g + m_sh_g)
                                     sp_b += k2 * (al_b + m_sh_b)
@@ -2143,14 +2166,14 @@ def render_parts_to_rgba(
             uvs = part.uvs if len(part.uvs) == len(verts) else []
             opaque_parts.append((verts, norms, tris, uvs, smat))
 
-    # Optional 128x128 key-light shadow map
+    # Optional 512x512 key-light shadow map (128 caused face shadow acne)
     shadow_map: array.array | None = None
     shadow_params: tuple[float, ...] | None = None
     if shadows and opaque_parts:
         sm_res = _build_shadow_map(
-            [(v, t) for v, _, t, _, _ in opaque_parts],
+            [(v, t) for v, _, t, _, _ in opaque_parts if len(t) < 15000],
             light_data["key"]["direction"],
-            size=128,
+            size=512 if max(w, h) >= 700 else 192,
         )
         if sm_res is not None:
             shadow_map, shadow_params = sm_res

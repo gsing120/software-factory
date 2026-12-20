@@ -303,7 +303,7 @@ class TestPBRMaterialAndPresets(unittest.TestCase):
         self.assertAlmostEqual(skin.ior, 1.44)
         self.assertAlmostEqual(skin.subsurface_weight, 0.65)
         self.assertAlmostEqual(skin.specular_factor, 0.48)
-        self.assertAlmostEqual(skin.roughness, 0.42)
+        self.assertAlmostEqual(skin.roughness, 0.56)
 
         lips = lip_material("#D8A482")
         self.assertAlmostEqual(lips.clearcoat, 0.35)

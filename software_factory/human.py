@@ -33,6 +33,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .human_groom import groom_parts, strand_hair_parts
 from .materials import (
     PBRMaterial,
     bake_eye_texture_set,
@@ -138,7 +139,7 @@ _VALID_PARTINGS = ("center", "left", "right", "none")
 _VALID_FACIAL_HAIR = ("none", "stubble", "short_beard", "full_beard", "mustache")
 _VALID_POSES = ("a_pose", "contrapposto", "hero_portrait", "stride", "relaxed")
 _VALID_EXPRESSIONS = tuple(EXPRESSION_PRESETS.keys())
-_VALID_LIGHTING = ("rembrandt", "butterfly", "split", "daylight")
+_VALID_LIGHTING = ("rembrandt", "butterfly", "split", "daylight", "studio_dark")
 _VALID_WEAVES = ("twill", "denim", "wool", "knit", "silk", "cotton", "leather")
 
 DEMO_SENTENCE = (
@@ -1722,8 +1723,13 @@ def drape_garment_xpbd(
     garment_parts: list[MeshPart] = []
 
     # 1. Turtleneck / Collar Accent (sits cleanly above torso top & below chin)
-    z_col_lo = z_neck - 0.012 * h
-    z_col_hi = z_neck + outfit.collar_height_frac * max(0.02, z_chin - z_neck)
+    is_crew = any(k in outfit.style for k in ("crew", "tee", "tshirt", "t_shirt"))
+    if is_crew:
+        z_col_lo = z_neck - 0.026 * h
+        z_col_hi = z_neck - 0.007 * h
+    else:
+        z_col_lo = z_neck - 0.012 * h
+        z_col_hi = z_neck + outfit.collar_height_frac * max(0.02, z_chin - z_neck)
     collar_rings: list[list[Vec]] = []
     collar_ctrs: list[tuple[float, float]] = []
     collar_body_r: list[list[float]] = []
@@ -1734,11 +1740,11 @@ def drape_garment_xpbd(
             z_v,
             0.014 * h,
             16,
-            x_filter_min=-0.08 * h,
-            x_filter_max=0.08 * h,
-            clearance=0.0085,
+            x_filter_min=-0.040 * h,
+            x_filter_max=0.040 * h,
+            clearance=0.0060,
             symmetric_x=True,
-            min_radius=0.028 * h,
+            min_radius=0.020 * h,
         )
         collar_rings.append(ring)
         collar_ctrs.append(ctr)
@@ -1754,14 +1760,27 @@ def drape_garment_xpbd(
         pin_bottom=True,
         symmetric_x=True,
     )
+    # Radial clamp: collar hugs the neck, never a trap/shoulder disc.
+    collar_rings = [
+        [
+            (
+                ctr[0] + (x - ctr[0]) * min(1.0, 0.070 / max(1e-6, math.hypot(x - ctr[0], y - ctr[1]))),
+                ctr[1] + (y - ctr[1]) * min(1.0, 0.070 / max(1e-6, math.hypot(x - ctr[0], y - ctr[1]))),
+                z,
+            )
+            for x, y, z in ring
+        ]
+        for ring, ctr in zip(collar_rings, collar_ctrs)
+    ]
     col_mesh, col_uvs = _pole_free_closed_tube_mesh(collar_rings, kind="garment_collar")
+    collar_mat = "garment_top" if is_crew else "garment_accent"
     garment_parts.append(
-        _finalize_part("garment_collar", "accessory", "garment_accent", col_mesh, col_uvs, skeleton)
+        _finalize_part("garment_collar", "accessory", collar_mat, col_mesh, col_uvs, skeleton)
     )
 
     # 2. Tailored Torso Jacket / Blazer / Top (wraps hip -> chest -> full structured shoulders)
     z_top_lo = max(z_crotch + 0.025 * h, z_hip - outfit.hem_drop * h)
-    z_top_hi = z_shoulder + 0.024 * h
+    z_top_hi = z_shoulder + 0.008 * h
     n_top_rings = max(18, int(math.ceil((z_top_hi - z_top_lo) / 0.022)) + 1)
     top_rings: list[list[Vec]] = []
     top_ctrs: list[tuple[float, float]] = []
@@ -1773,7 +1792,7 @@ def drape_garment_xpbd(
         if z_v < z_shoulder - 0.060 * h:
             x_lim = torso_x_cut * (0.88 + 0.14 * t)
         else:
-            x_lim = abs(sh_l[0]) + 0.095 * h
+            x_lim = abs(sh_l[0]) + 0.035 * h
         ring, ctr, br = _sample_z_ring_envelope(
             verts,
             z_v,
@@ -1799,6 +1818,15 @@ def drape_garment_xpbd(
         pin_bottom=False,
         symmetric_x=True,
     )
+    # Shoulder-slope taper rings: top closes toward the neck opening instead
+    # of a flat shelf cap across the shoulders.
+    _top_ring, _top_ctr = top_rings[-1], top_ctrs[-1]
+    for _f, _dz in ((0.72, 0.011 * h), (0.50, 0.021 * h), (0.34, 0.030 * h)):
+        _fy = 0.35 + 0.65 * _f
+        top_rings.append([
+            (_top_ctr[0] + (x - _top_ctr[0]) * _f, _top_ctr[1] + (y - _top_ctr[1]) * _fy, z + _dz)
+            for x, y, z in _top_ring
+        ])
     top_mesh, top_uvs = _pole_free_closed_tube_mesh(top_rings, kind="garment_top")
     garment_parts.append(
         _finalize_part("garment_top", "garment_top", "garment_top", top_mesh, top_uvs, skeleton)
@@ -2080,16 +2108,16 @@ def _build_eyes_brows_lashes_teeth(
     y_socket = _probe_front_skin_y(
         skin_verts, eye_x, eye_z, radius_xz=eye_r * 0.95, fallback_y=float(eye_l_raw[1])
     )
-    eye_y = min(float(eye_l_raw[1]), y_socket - 0.14 * eye_r)
+    eye_y = max(float(eye_l_raw[1]), y_socket + 0.10 * eye_r)  # recessed globe, no bulge
 
     eye_l_pos: Vec = (eye_x, eye_y, eye_z)
     eye_r_pos: Vec = (-eye_x, eye_y, eye_z)
 
     # Cornea dome radius & center (proud of iris so studio key/fill catchlights reflect cleanly).
-    cornea_rx = eye_r * 0.72
-    cornea_ry = eye_r * 0.62
-    cornea_rz = eye_r * 0.72
-    cornea_y_off = -0.62 * eye_r
+    cornea_rx = eye_r * 0.66
+    cornea_ry = eye_r * 0.34
+    cornea_rz = eye_r * 0.66
+    cornea_y_off = -0.80 * eye_r
 
     parts: list[MeshPart] = []
     cornea_centers: dict[str, Vec] = {}
@@ -2107,10 +2135,10 @@ def _build_eyes_brows_lashes_teeth(
         )
 
         # 2. Iris disc/lens on front -Y hemisphere with planar front UVs for crisp radial iris texture
-        iris_ctr = (ex, ey - 0.76 * eye_r, ez)
-        iris_rx = eye_r * 0.56
-        iris_ry = eye_r * 0.30
-        iris_rz = eye_r * 0.56
+        iris_ctr = (ex, ey - 0.88 * eye_r, ez)
+        iris_rx = eye_r * 0.60
+        iris_ry = eye_r * 0.18
+        iris_rz = eye_r * 0.60
         iris_m = translate_mesh(ellipsoid_mesh(iris_rx, iris_ry, iris_rz, segments=18), *iris_ctr)
         iris_uvs = _planar_front_uvs(iris_m, iris_ctr, iris_rx, iris_rz)
         parts.append(
@@ -2134,7 +2162,7 @@ def _build_eyes_brows_lashes_teeth(
         sgn = 1.0 if side == "l" else -1.0
         brow_z = float(lm["brow"]) + 0.004 * (dna.brow_arch - 0.5)
         brow_y = _probe_front_skin_y(skin_verts, sgn * eye_x, brow_z, eye_r * 1.1, ey) - 0.0025
-        brow_r_t = 0.0032 * dna.brow_thickness
+        brow_r_t = 0.0016 * dna.brow_thickness
         brow_pts = [
             (sgn * (eye_x - 1.10 * eye_r), brow_y - 0.001, brow_z - 0.15 * eye_r),
             (sgn * (eye_x - 0.35 * eye_r), brow_y - 0.003, brow_z + 0.22 * eye_r * (0.8 + 0.4 * dna.brow_arch)),
@@ -2164,6 +2192,34 @@ def _build_eyes_brows_lashes_teeth(
         parts.append(
             _build_arch_tube_part(f"eyelash_{side}", "hair", "hair", lash_pts, lash_rads, skeleton, "head")
         )
+
+    # 5b. Lip vermilion parts (lip material existed with no geometry before)
+    mouth_c0 = anc["mouth_center"]
+    mz0 = float(mouth_c0[2])
+    my0 = _probe_front_skin_y(skin_verts, 0.0, mz0, eye_r * 0.8, float(mouth_c0[1]))
+    lip_rx = 0.0225 * dna.mouth_width
+    for lname, ldz, lrz, lry in (
+        ("lip_upper", 0.0062, 0.0032 * dna.lip_fullness_upper, 0.0042),
+        ("lip_lower", -0.0072, 0.0040 * dna.lip_fullness_lower, 0.0046),
+    ):
+        lip_pts = []
+        lip_rads = []
+        for fx in (-1.0, -0.62, -0.30, 0.0, 0.30, 0.62, 1.0):
+            taper = math.sqrt(max(0.05, 1.0 - fx * fx))
+            lip_pts.append((fx * lip_rx, my0 + 0.0012 + 0.0035 * fx * fx,
+                            mz0 + ldz - (0.0022 * fx * fx if ldz > 0 else -0.0012 * fx * fx)))
+            lip_rads.append((lry * (0.35 + 0.65 * taper), lrz * (0.35 + 0.65 * taper)))
+        parts.append(_build_arch_tube_part(lname, "mouth", "lips",
+                                           lip_pts, lip_rads, skeleton, "head"))
+    # Mouth parting line: thin dark tube between lips
+    line_pts = [(-lip_rx * 0.92, my0 + 0.004, mz0 - 0.0005),
+                (-lip_rx * 0.45, my0 + 0.001, mz0 + 0.0008),
+                (0.0, my0 + 0.0005, mz0),
+                (lip_rx * 0.45, my0 + 0.001, mz0 + 0.0008),
+                (lip_rx * 0.92, my0 + 0.004, mz0 - 0.0005)]
+    line_rads = [(0.0011, 0.0009)] * 5
+    parts.append(_build_arch_tube_part("mouth_line", "mouth", "mouth_line",
+                                       line_pts, line_rads, skeleton, "head"))
 
     # 6. Recessed upper and lower teeth inside oral cavity
     mouth_c = anc["mouth_center"]
@@ -2413,10 +2469,11 @@ def _build_materials_and_textures(
     materials: dict[str, PBRMaterial] = {
         "skin": skin_material(dna.skin_hex, name="skin", age=dna.age, textures=skin_tex_slots),
         "lips": lip_material(dna.skin_hex, name="lips"),
+        "mouth_line": lip_material("#6E3B34", name="mouth_line"),
         "eye_sclera": eye_sclera_material(name="eye_sclera", textures=sclera_tex_slots),
         "eye_iris": eye_iris_material(dna.eye_hex, name="eye_iris", textures=iris_tex_slots),
         "eye_cornea": eye_cornea_material(name="eye_cornea"),
-        "hair": hair_material(dna.hair_hex, name="hair", anisotropy=0.82),
+        "hair": hair_material(dna.hair_hex, name="hair", anisotropy=0.25),
         "teeth": teeth_material(name="teeth"),
         "garment_top": fabric_material(outfit.top_hex, name="garment_top", weave=outfit.top_weave, textures=fab_tex_slots),
         "garment_accent": fabric_material(outfit.accent_hex, name="garment_accent", weave="knit"),
@@ -2424,6 +2481,85 @@ def _build_materials_and_textures(
         "garment_shoes": fabric_material(outfit.shoe_hex, name="garment_shoes", weave=outfit.shoe_weave),
     }
     return materials, textures
+
+
+
+def _sculpt_face(vertices: list[Vec], dna: HumanDNA, metadata: dict[str, Any]) -> list[Vec]:
+    """Anatomical sculpt displacement pass on the subdivided skin mesh.
+
+    The 16-gon cage gives correct macro proportions but no lateral facial
+    definition (nose width, lip parting, eye sockets, cheekbones). This pass
+    applies deterministic, bilaterally symmetric Gaussian feature fields in
+    millimetre amplitudes, scaled by the DNA facial parameters. Front is -Y,
+    so negative dy protrudes. Only front-hemisphere head vertices move.
+    """
+    lm = metadata["landmarks_z"]
+    anc = metadata["anchors"]
+    z_chin = float(lm["chin"]); z_mouth = float(lm["mouth"]); z_nose = float(lm["nose"])
+    z_eye = float(lm["eye"]); z_brow = float(lm["brow"]); z_crown = float(lm["crown"])
+    head_h = max(0.16, z_crown - z_chin)
+    eye_x = abs(float(anc["eye_l"][0]))
+    # (cx, cz, sigma_x, sigma_z, dy_mm) ; dy<0 protrude, dy>0 recess
+    lip = 0.5 * (dna.lip_fullness_upper + dna.lip_fullness_lower)
+    feats: list[tuple[float, float, float, float, float]] = [
+        (0.0, z_brow, 0.040, 0.011, -2.6 * dna.brow_ridge),          # brow ridge bar
+        (0.0, z_brow + 0.006, 0.009, 0.013, 1.6),                    # glabella recess
+        (0.0, z_brow + 0.055, 0.042, 0.032, 1.4),                    # forehead plane
+        (0.0, z_eye - 0.008, 0.0095 * dna.nose_width, 0.030, -5.2 * dna.nose_length),  # nose bridge
+        (0.0, z_nose, 0.0115 * dna.nose_width, 0.012, -9.0 * dna.nose_length),         # nose tip
+        (0.0, z_nose - 0.021, 0.013, 0.006, 2.6),                    # nose base recess
+        (0.0, z_mouth + 0.021, 0.005, 0.008, 1.5),                   # philtrum
+        (0.0, z_mouth + 0.0085, 0.024 * dna.mouth_width, 0.007, -4.0 * lip),   # upper lip
+        (0.0, z_mouth, 0.027 * dna.mouth_width, 0.0032, 3.6),        # mouth parting line
+        (0.0, z_mouth - 0.0105, 0.022 * dna.mouth_width, 0.0075, -4.6 * lip),  # lower lip
+        (0.0, z_chin + 0.036, 0.018, 0.005, 2.0),                    # mental crease
+        (0.0, z_chin + 0.017, 0.020, 0.013, -4.2 * dna.chin_protrusion),  # chin pad
+    ]
+    # Bilateral features: (cx_abs, cz, sigma_x, sigma_z, dy_mm, dx_mm_outward)
+    side_feats: list[tuple[float, float, float, float, float, float]] = [
+        (eye_x, z_eye, 0.021, 0.015, 3.2 * dna.eye_depth, 0.0),      # eye socket recess
+        (0.052 * dna.cheekbone_width, z_eye - 0.036, 0.023, 0.019, -3.0, 1.2),  # cheekbone
+        (0.046, z_mouth + 0.022, 0.020, 0.021, 3.0, 0.0),            # cheek hollow
+        (0.0135 * dna.nose_width, z_nose - 0.012, 0.008, 0.008, -4.6, 1.2),     # nostril wing
+        (0.024, z_mouth + 0.019, 0.006, 0.020, 1.8, 0.0),            # nasolabial fold
+        (0.007, z_mouth + 0.011, 0.005, 0.004, -2.0 * lip, 0.0),     # cupid bow peak
+        (0.029 * dna.mouth_width, z_mouth, 0.006, 0.005, 2.2, 0.0),  # lip corner
+        (0.058 * dna.jaw_width, z_chin + 0.046, 0.015, 0.021, -0.8, 3.0),       # jaw angle
+        (0.044, z_chin + 0.020, 0.014, 0.016, 0.6, -2.2),            # jawline taper
+        (0.068, z_brow + 0.030, 0.017, 0.026, 2.4, -0.8),            # temple recess
+        (eye_x, z_brow - 0.004, 0.020, 0.008, -1.6 * dna.brow_ridge, 0.0),  # supraorbital rim
+    ]
+    out: list[Vec] = []
+    z_lo = z_chin - 0.015
+    z_hi = z_crown - 0.018
+    for x, y, z in vertices:
+        if z < z_lo or z > z_hi or y > 0.012:
+            out.append((x, y, z))
+            continue
+        dy = 0.0
+        dx = 0.0
+        for cx, cz, sx, sz, amp in feats:
+            gx = (x - cx) / sx
+            if gx > 3.0 or gx < -3.0:
+                continue
+            gz = (z - cz) / sz
+            if gz > 3.0 or gz < -3.0:
+                continue
+            dy += amp * 0.001 * math.exp(-0.5 * (gx * gx + gz * gz))
+        ax = abs(x)
+        sgn = 1.0 if x >= 0.0 else -1.0
+        for cx, cz, sx, sz, amp, dxamp in side_feats:
+            gx = (ax - cx) / sx
+            if gx > 3.0 or gx < -3.0:
+                continue
+            gz = (z - cz) / sz
+            if gz > 3.0 or gz < -3.0:
+                continue
+            w = math.exp(-0.5 * (gx * gx + gz * gz))
+            dy += amp * 0.001 * w
+            dx += sgn * dxamp * 0.001 * w
+        out.append((x + dx, y + dy, z))
+    return out
 
 
 def build_human_model(
@@ -2435,6 +2571,7 @@ def build_human_model(
     bake_textures: bool = True,
     shared_body: HumanBuild | None = None,
     xpbd_iterations: int = 24,
+    groom_strands: int = 1400,
 ) -> HumanBuild:
     """Build a complete rigged, FACS-equipped, multi-layer-eye, XPBD-clothed ``HumanBuild``.
 
@@ -2485,6 +2622,12 @@ def build_human_model(
         if abs(z_min) > 1e-9:
             skin_mesh = translate_mesh(skin_mesh, 0.0, 0.0, -z_min)
         skin_mesh = orient_outward(skin_mesh)
+        skin_mesh = Mesh(
+            vertices=_sculpt_face(skin_mesh.vertices, dna, metadata),
+            triangles=skin_mesh.triangles,
+            kind=skin_mesh.kind,
+            dims=skin_mesh.dims,
+        )
 
         skeleton = build_humanoid_skeleton(
             height=dna.height,
@@ -2518,7 +2661,45 @@ def build_human_model(
         metadata["anchors"].update(updated_eye_meta)
 
         hair_parts = _build_hair_parts(dna, skin_mesh.vertices, metadata, skeleton)
-        body_parts = [body_skin, *eye_and_face_parts, *hair_parts]
+        # Strand groom + eyelids replace brow/lash tubes; scalp cap stays as
+        # underlayer so strand gaps never show skin through hair.
+        groom = groom_parts(
+            metadata["anchors"], metadata["landmarks_z"],
+            seed=dna.seed + 7, hair_count=0,
+            brow_count_per_brow=min(350, max(80, int(groom_strands) // 4)),
+            upper_lashes_per_eye=min(70, max(24, int(groom_strands) // 20)),
+            lower_lashes_per_eye=min(30, max(10, int(groom_strands) // 45)), params=dna, include_hair=False,
+        )
+        if groom_strands and int(groom_strands) >= 200 and dna.hair_style != "bald_stubble":
+            _len_by_style = {"short_crop": 0.042, "slick_back": 0.055, "tight_coils": 0.035,
+                             "textured_bob": 0.11, "long_wavy": 0.20, "braids": 0.16,
+                             "ponytail": 0.09}
+            groom += strand_hair_parts(
+                metadata["anchors"], metadata["landmarks_z"],
+                count=int(groom_strands), seed=dna.seed + 310,
+                length_m=_len_by_style.get(dna.hair_style, 0.06) * (0.7 + 0.6 * dna.hair_length),
+                volume=dna.hair_volume, skin_verts=skin_mesh.vertices, params=dna,
+            )
+            # Strand hair replaces the solid cap (cap swallowed the strands).
+            hair_parts = [p for p in hair_parts if p.name != "hair_volume"]
+            for gp in groom:
+                if gp.name == "hair_strands":
+                    gp.name = "hair_volume"
+        
+        _rename = {
+            "eyebrow_strands_l": "eyebrow_strands_l", "eyebrow_strands_r": "eyebrow_strands_r",
+            "eyelashes_upper_l": "eyelash_strands_l", "eyelashes_upper_r": "eyelash_strands_r",
+            "eyelashes_lower_l": "eyelash_lower_l", "eyelashes_lower_r": "eyelash_lower_r",
+        }
+        head_bone = skeleton.joint_index.get("head", 0)
+        for gp in groom:
+            gp.name = _rename.get(gp.name, gp.name)
+            n_v = len(gp.mesh.vertices)
+            if len(gp.tangents) != n_v:
+                gp.tangents = [(1.0, 0.0, 0.0, 1.0)] * n_v
+            gp.joints = [(head_bone, 0, 0, 0)] * n_v
+            gp.weights = [(1.0, 0.0, 0.0, 0.0)] * n_v
+        body_parts = [body_skin, *eye_and_face_parts, *hair_parts, *groom]
         body_sha = _hash_body_geometry(body_skin)
         shared_body_tex = None
 
@@ -3303,6 +3484,7 @@ def build_photoreal_human_pack(
     expressions: int = 10,
     signing_key: str = "",
     auto_heal: bool = True,
+    groom_strands: int = 220,
 ) -> dict[str, Any]:
     """Build, render, verify (G1-G7), auto-heal, and cryptographically sign a complete
     Photoreal Human Factory pack into ``out_dir``."""
@@ -3345,9 +3527,10 @@ def build_photoreal_human_pack(
         subdiv_level=subdiv_level,
         texture_res=texture_res,
         bake_textures=True,
+        groom_strands=groom_strands,
     )
     # Roundtrip determinism check: reload dna.json and verify identical character_id + body geometry SHA
-    roundtrip_cage, _ = build_seamless_human_cage(
+    roundtrip_cage, rt_metadata = build_seamless_human_cage(
         height=reloaded_dna.height,
         build=reloaded_dna.build,
         head_size=reloaded_dna.head_size,
@@ -3373,6 +3556,8 @@ def build_photoreal_human_pack(
     if abs(rt_zmin) > 1e-9:
         rt_mesh = translate_mesh(rt_mesh, 0.0, 0.0, -rt_zmin)
     rt_mesh = orient_outward(rt_mesh)
+    rt_mesh = Mesh(vertices=_sculpt_face(rt_mesh.vertices, reloaded_dna, rt_metadata),
+                   triangles=rt_mesh.triangles, kind=rt_mesh.kind, dims=rt_mesh.dims)
     rt_body_sha = _hash_body_geometry(MeshPart(name="body_skin", category="body", material="skin", mesh=rt_mesh))
     roundtrip_match = (
         reloaded_dna.character_id == resolved_dna.character_id

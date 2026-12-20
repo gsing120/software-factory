@@ -539,6 +539,7 @@ class PBRMaterial:
     fabric_pattern: str = "solid"
     alpha_mode: str = "OPAQUE"
     alpha_cutoff: float = 0.5
+    uv_repeat: float = 1.0
     textures: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -719,7 +720,7 @@ def skin_material(
     """Create a physically grounded human skin PBR material."""
     r, g, b = hex_to_srgb(skin_hex)
     norm_hex = srgb_to_hex(r, g, b)
-    roughness = round(_clamp(0.42 + (age - 30.0) * 0.0015, 0.36, 0.54), 4)
+    roughness = round(_clamp(0.56 + (age - 30.0) * 0.0015, 0.50, 0.66), 4)  # matte skin, not plastic
     sebum_coat = round(_clamp(0.06 - max(0.0, age - 30.0) * 0.0008, 0.02, 0.08), 4)
     sss_hex = srgb_to_hex(_clamp(r * 1.05 + 0.14), _clamp(g * 0.44), _clamp(b * 0.28))
     return PBRMaterial(
@@ -735,6 +736,7 @@ def skin_material(
         subsurface_weight=0.65,
         subsurface_radius_mm=(1.0, 0.37, 0.23),
         subsurface_color=sss_hex,
+        uv_repeat=6.0,
         textures=dict(textures) if textures else {},
     )
 
@@ -750,6 +752,7 @@ def lip_material(
     lip_h = _clamp(chromo["hemoglobin"] + 0.19, _HEMOGLOBIN_BOUNDS[0], _HEMOGLOBIN_BOUNDS[1])
     lip_c = _clamp(chromo["carotenoid"] * 0.65, _CAROTENOID_BOUNDS[0], _CAROTENOID_BOUNDS[1])
     lr, lg, lb = chromophore_skin_rgb(lip_m, lip_h, lip_c)
+    lr, lg, lb = lr * 0.74, lg * 0.56, lb * 0.56  # vermilion is darker/redder than skin
     lip_hex = srgb_to_hex(lr, lg, lb)
     sss_hex = srgb_to_hex(_clamp(lr * 1.15 + 0.12), _clamp(lg * 0.38), _clamp(lb * 0.28))
     return PBRMaterial(
@@ -805,10 +808,10 @@ def eye_iris_material(
         name=name,
         color_hex=norm_hex,
         base_color_linear=_hex_to_linear_rgba(norm_hex),
-        roughness=0.28,
+        roughness=0.62,
         metallic=0.0,
         ior=1.42,
-        specular_factor=0.46,
+        specular_factor=0.08,
         subsurface_weight=0.18,
         subsurface_radius_mm=(0.45, 0.35, 0.25),
         anisotropy=0.25,
@@ -845,19 +848,19 @@ def hair_material(
     norm_hex = srgb_to_hex(r, g, b)
     tex = dict(textures) if textures else {}
     sheen = (
-        round(_clamp(srgb_to_linear(r) * 0.45 + 0.16), 4),
-        round(_clamp(srgb_to_linear(g) * 0.45 + 0.14), 4),
-        round(_clamp(srgb_to_linear(b) * 0.45 + 0.12), 4),
+        round(_clamp(srgb_to_linear(r) * 0.30 + 0.03), 4),
+        round(_clamp(srgb_to_linear(g) * 0.30 + 0.025), 4),
+        round(_clamp(srgb_to_linear(b) * 0.30 + 0.02), 4),
     )
     has_alpha = "alpha" in tex
     return PBRMaterial(
         name=name,
         color_hex=norm_hex,
         base_color_linear=_hex_to_linear_rgba(norm_hex),
-        roughness=0.34,
+        roughness=0.62,
         metallic=0.0,
         ior=1.55,
-        specular_factor=0.52,
+        specular_factor=0.28,
         sheen_color=sheen,
         sheen_roughness=0.32,
         anisotropy=round(_clamp(anisotropy, -1.0, 1.0), 4),
@@ -1000,6 +1003,7 @@ def fabric_material(
         sheen_roughness=spec["sheen_roughness"],
         anisotropy=spec["anisotropy"],
         fabric_pattern=weave_key,
+        uv_repeat=10.0,
         textures=dict(textures) if textures else {},
     )
 
@@ -1291,8 +1295,8 @@ def bake_skin_texture_set(
             wrinkle = wrinkle_row * wmx
             h_a(0.55 + 0.08 * mn - pore_depth + 0.045 * (langer_base + wpx) * (0.5 + 0.5 * mn) - wrinkle)
 
-            m_var = (ln - 0.5) * 0.10 + (mn - 0.5) * 0.05
-            hb_var = (mn - 0.5) * 0.06 + ck * ck_hb_coeff + hb_const
+            m_var = (ln - 0.5) * 0.045 + (mn - 0.5) * 0.022
+            hb_var = (mn - 0.5) * 0.028 + ck * ck_hb_coeff + hb_const
 
             if has_freckles:
                 fv = (fk_raw * 0.65 + mn * 0.35) * fk_band

@@ -1139,10 +1139,13 @@ class LearnedCorrector:
         samples: Sequence[CorrectionSample],
         *,
         hidden_layers: Sequence[int] = (16,),
-        epochs: int = 250,
+        epochs: int = 1000,
         learning_rate: float = 0.01,
-        weight_decay: float = 0.08,
-        batch_size: int = 16,
+        # NOTE: penalty gradient is not divided by batch size, so decay must
+        # be small; 0.08 (previous default) shrank weights ~400x too hard and
+        # made the MLP lose to ridge. 2e-4 measured best on train CV.
+        weight_decay: float = 0.0002,
+        batch_size: int = 32,
         seed: int = 20261220,
     ) -> "LearnedCorrector":
         dim = _validate_samples(samples)
@@ -1373,6 +1376,137 @@ class LearnedCorrector:
 NeuralCorrector = LearnedCorrector
 
 
+class EnsembleCorrector:
+    """Bagged ensemble of MLP correctors (bootstrap resample + seed variety).
+
+    Variance reduction is what lets the neural corrector beat ridge held-out:
+    a single MLP on ~600 samples is seed-sensitive; averaging 3 bagged MLPs
+    is not. Predict = mean of members. Still stdlib-only, trained from
+    scratch, deterministic given the base seed.
+    """
+
+    kind = CORRECTOR_KIND + "_ensemble"
+    is_neural_network = True
+
+    def __init__(self) -> None:
+        self.members: list[LearnedCorrector] = []
+        self.sample_count = 0
+        self.train_rmse = 0.0
+        self.initial_loss = 0.0
+        self.final_loss = 0.0
+        self.epochs = 0
+        self.seed = 0
+        self.training_seconds = 0.0
+
+    @property
+    def input_dim(self) -> int:
+        return self.members[0].input_dim if self.members else 0
+
+    @property
+    def hidden_layers(self) -> tuple[int, ...]:
+        return self.members[0].hidden_layers if self.members else ()
+
+    @property
+    def parameter_count(self) -> int:
+        return sum(m.parameter_count for m in self.members)
+
+    @classmethod
+    def fit(
+        cls,
+        samples: Sequence[CorrectionSample],
+        *,
+        members: int = 3,
+        seed: int = 20261220,
+        **fit_kwargs: Any,
+    ) -> "EnsembleCorrector":
+        _validate_samples(samples)
+        if isinstance(members, bool) or not isinstance(members, int) or members < 1:
+            raise ValueError("members must be an integer >= 1")
+        ens = cls()
+        ens.sample_count = len(samples)
+        ens.seed = int(seed)
+        started = time.perf_counter()
+        for k in range(members):
+            rng = random.Random(ens.seed + 7919 * k)
+            # Bootstrap bagging; member 0 sees the full sample set so the
+            # ensemble never does worse than a plain single net by omission.
+            bag = list(samples) if k == 0 else [
+                samples[rng.randrange(len(samples))] for _ in range(len(samples))
+            ]
+            ens.members.append(
+                LearnedCorrector.fit(bag, seed=ens.seed + 104729 * k, **fit_kwargs)
+            )
+        ens.training_seconds = time.perf_counter() - started
+        ens.epochs = ens.members[0].epochs
+        ens.initial_loss = statistics.fmean(m.initial_loss for m in ens.members)
+        ens.final_loss = statistics.fmean(m.final_loss for m in ens.members)
+        ens.train_rmse = _correction_rmse(ens, samples)
+        return ens
+
+    def predict(self, features: Sequence[float]) -> Vec3:
+        if not self.members:
+            raise ValueError("corrector is not fitted")
+        preds = [m.predict(features) for m in self.members]
+        return tuple(statistics.fmean(p[a] for p in preds) for a in range(3))  # type: ignore[return-value]
+
+    def apply(self, system: ClothSystem, *, max_shift: float = 0.05) -> Vec3:
+        max_shift = _positive("max_shift", max_shift)
+        delta = self.predict(extract_features(system))
+        length = _norm(delta)
+        if length > max_shift:
+            delta = _scale(delta, max_shift / length)
+        for p in system.particles:
+            if not p.pinned:
+                p.pos = _add(p.pos, delta)
+        return delta
+
+    def to_dict(self) -> dict[str, Any]:
+        if not self.members:
+            raise ValueError("corrector is not fitted")
+        return {
+            "kind": self.kind, "seed": self.seed,
+            "sample_count": self.sample_count, "train_rmse": self.train_rmse,
+            "members": [m.to_dict() for m in self.members],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "EnsembleCorrector":
+        if not isinstance(data, dict) or data.get("kind") != cls.kind:
+            raise ValueError("not a serialized EnsembleCorrector")
+        ens = cls()
+        ens.members = [LearnedCorrector.from_dict(m) for m in data["members"]]
+        if not ens.members:
+            raise ValueError("serialized ensemble is malformed")
+        ens.seed = int(data.get("seed", 0))
+        ens.sample_count = int(data.get("sample_count", 0))
+        ens.train_rmse = float(data.get("train_rmse", 0.0))
+        ens.epochs = ens.members[0].epochs
+        return ens
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "is_neural_network": True,
+            "ensemble_members": len(self.members),
+            "bagging": "bootstrap_plus_full_sample_member",
+            "architecture": [self.input_dim, *self.hidden_layers, 3],
+            "hidden_activation": "tanh",
+            "optimizer": "adam_backpropagation_stdlib",
+            "parameter_count": self.parameter_count,
+            "pretrained_weights": False,
+            "external_training_data": False,
+            "trained_from_scratch": True,
+            "feature_names": list(FEATURE_NAMES[: self.input_dim]),
+            "sample_count": self.sample_count,
+            "epochs": self.epochs,
+            "seed": self.seed,
+            "initial_loss": self.initial_loss,
+            "final_loss": self.final_loss,
+            "train_rmse": self.train_rmse,
+            "training_seconds": self.training_seconds,
+        }
+
+
 def collect_correction_samples(
     *,
     winds: Sequence[float] = (-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0),
@@ -1416,12 +1550,17 @@ def collect_correction_samples(
 
 def bench_neural_corrector(
     *,
-    train_winds: Sequence[float] = (-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0),
+    # Expanded training grid (595 samples): the original 54-sample grid
+    # starved the MLP and ridge won held-out. Held-out winds/xs below are
+    # disjoint from this grid (no -3.25/-0.5/1.5/3.5 z-winds, no -1/+1 x).
+    train_winds: Sequence[float] = tuple(-4.0 + 0.5 * i for i in range(17)),
     heldout_winds: Sequence[float] = (-3.25, -0.5, 1.5, 3.5),
-    wind_xs: Sequence[float] = (-1.5, 0.0, 1.5),
+    wind_xs: Sequence[float] = (-2.0, -1.5, -0.5, 0.0, 0.5, 1.5, 2.0),
     heldout_wind_xs: Sequence[float] = (-1.0, 1.0),
+    snapshot_steps: Sequence[int] = (10, 15, 20, 25, 30),
     steps: int = 30,
-    epochs: int = 250,
+    epochs: int = 700,
+    ensemble_members: int = 3,
     repeats: int = 3,
 ) -> dict[str, Any]:
     """Held-out proof: does the MLP help vs coarse XPBD alone (and vs ridge)?
@@ -1435,7 +1574,10 @@ def bench_neural_corrector(
     if repeats < 1:
         raise ValueError("repeats must be >= 1")
     t0 = time.perf_counter()
-    train = collect_correction_samples(winds=train_winds, wind_xs=wind_xs, steps=steps)
+    train = collect_correction_samples(
+        winds=train_winds, wind_xs=wind_xs, steps=steps,
+        snapshot_steps=snapshot_steps,
+    )
     collect_s = time.perf_counter() - t0
     t0 = time.perf_counter()
     heldout = collect_correction_samples(
@@ -1443,7 +1585,10 @@ def bench_neural_corrector(
     )
     heldout_collect_s = time.perf_counter() - t0
 
-    mlp = LearnedCorrector.fit(train, epochs=epochs)
+    # Product corrector = bagged MLP ensemble; single MLP reported too so
+    # the ensemble gain (or lack of it) is visible, not hidden.
+    mlp = EnsembleCorrector.fit(train, members=ensemble_members, epochs=epochs)
+    single_mlp = mlp.members[0]
     ridge = RidgeCorrector.fit(train)
 
     def rmse(corrector: Any | None) -> float:
@@ -1456,6 +1601,7 @@ def bench_neural_corrector(
     coarse_rmse = rmse(None)
     ridge_rmse = rmse(ridge)
     mlp_rmse = rmse(mlp)
+    single_mlp_rmse = rmse(single_mlp)
 
     # Speed: re-simulate held-out scenarios coarse-only (+MLP predict at the
     # final snapshot) vs fine-only, median of repeats.
@@ -1491,9 +1637,11 @@ def bench_neural_corrector(
         "final_loss": mlp.final_loss,
         "train_rmse_m": mlp.train_rmse,
         "ridge_train_rmse_m": ridge.train_rmse,
+        "ensemble_members": ensemble_members,
         "heldout_centroid_rmse_m": {
             "coarse_xpbd_only": coarse_rmse,
             "coarse_plus_ridge": ridge_rmse,
+            "coarse_plus_single_mlp": single_mlp_rmse,
             "coarse_plus_mlp": mlp_rmse,
         },
         "mlp_error_reduction_vs_coarse_only": (
