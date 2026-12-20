@@ -917,6 +917,171 @@ def _cmd_dogfood(args: argparse.Namespace) -> int:
                 print(f"    {diag['code']} {diag['file']}: {diag['message']}")
     return 0
 
+
+def _cmd_unslop(args: argparse.Namespace) -> int:
+    from .ecosystem import format_unslop_findings, run_unslop_scan
+
+    diff_text = ""
+    if args.diff_file:
+        diff_text = Path(args.diff_file).read_text(encoding="utf-8")
+    report = run_unslop_scan(
+        Path(args.target).resolve(),
+        diff_text=diff_text,
+        min_score=args.min_score,
+        force_fallback=args.fallback,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"rattle-unslop ({report['source']}): score={report['score']}/100 "
+            f"verdict={report['verdict']} files={report['files_scanned']} "
+            f"findings={report['findings_count']}"
+        )
+        for line in format_unslop_findings(report):
+            print(f"  - {line}")
+    return 0 if report["ok"] else 1
+
+
+def _cmd_browse(args: argparse.Namespace) -> int:
+    from .browse import browse_target, demo_browse, scaffold_browse
+
+    if args.browse_cmd == "plan":
+        written = scaffold_browse(Path(args.repo))
+        print(
+            json.dumps({"scaffolded": [str(p) for p in written]}, indent=2)
+            if args.json
+            else f"Rattle Browse plan: scaffolded {[str(p) for p in written] or 'already current'}"
+        )
+        return 0
+    if args.browse_cmd == "demo":
+        result = demo_browse()
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(
+                f"Rattle Browse demo: verdict={result['verdict']} title={result['title']!r} "
+                f"safe_links={result['safe_links_count']} blocked_links={result['blocked_links_count']} "
+                f"forms={result['forms_count']} injection_stripped={result['hidden_injection_stripped']} "
+                f"tamper_detected={result['tamper_detected']}"
+            )
+        return 0 if result["verdict"] == "win" else 1
+    result = browse_target(
+        args.target,
+        mode=args.browse_cmd,
+        allow_network=not args.no_network,
+        allow_private_hosts=args.allow_private,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        receipt = result.get("receipt") or {}
+        print(
+            f"Rattle Browse ({args.browse_cmd}): verdict={result.get('verdict')} "
+            f"url={receipt.get('url')} sha256={str(receipt.get('payload_sha256', ''))[:16]}..."
+        )
+        if args.browse_cmd == "links":
+            for lnk in (result.get("links") or [])[:20]:
+                print(f"  [{lnk.get('kind')}] {lnk.get('href')} ({lnk.get('text', '')[:60]})")
+        elif args.browse_cmd == "forms":
+            for idx, fm in enumerate(result.get("forms") or [], start=1):
+                print(f"  form#{idx} {fm.get('method')} {fm.get('action')} inputs={len(fm.get('inputs', []))} csrf={fm.get('has_csrf_field')}")
+        elif result.get("text"):
+            print(result["text"][:400])
+    return 0 if result.get("verdict") == "win" else 1
+
+
+def _cmd_shield(args: argparse.Namespace) -> int:
+    from .shield import demo_shield, scaffold_shield, scan_path
+
+    if args.shield_cmd == "plan":
+        written = scaffold_shield(Path(args.repo))
+        print(
+            json.dumps({"scaffolded": [str(p) for p in written]}, indent=2)
+            if args.json
+            else f"Rattle Shield plan: scaffolded {[str(p) for p in written] or 'already current'}"
+        )
+        return 0
+    if args.shield_cmd == "demo":
+        result = demo_shield()
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            v = result["vulnerable"]
+            h = result["hardened"]
+            print(
+                f"Rattle Shield demo: verdict={result['verdict']} "
+                f"vulnerable=({v['verdict']}, score={v['score']}, findings={v['findings_count']}) "
+                f"hardened=({h['verdict']}, score={h['score']}, findings={h['findings_count']})"
+            )
+        return 0 if result["verdict"] == "win" else 1
+    result = scan_path(Path(args.target).resolve(), fail_under=args.fail_under)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"Rattle Shield scan: {result['target']} -> {result['verdict']} "
+            f"(score={result['score']}/100, files={result['files_scanned']}, "
+            f"findings={result['findings_count']}, sha256={result['receipt']['payload_sha256'][:16]}...)"
+        )
+        for f in result["findings"][:20]:
+            print(f"  [{f['severity'].upper()}] {f['rule_id']} ({f['category']}, {f['cwe']}) {f['file']}:{f['line']} — {f['message']}")
+            print(f"      fix: {f['root_cause_fix']}")
+    return 0 if result["verdict"] == "pass" else 1
+
+
+def _cmd_scene(args: argparse.Namespace) -> int:
+    from .scene import demo_scene, render_scene, scaffold_scene
+
+    if args.scene_cmd == "plan":
+        written = scaffold_scene(Path(args.repo))
+        print(
+            json.dumps({"scaffolded": [str(p) for p in written]}, indent=2)
+            if args.json
+            else f"Rattle Scene plan: scaffolded {[str(p) for p in written] or 'already current'}"
+        )
+        return 0
+    if args.scene_cmd == "demo":
+        out_dir = Path(args.out).resolve() if args.out else None
+        result = demo_scene(out_dir=out_dir)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(
+                f"Rattle Scene demo: verdict={result['verdict']} "
+                f"skills={result['skills_rendered']}/7 watertight_3d={result['watertight_3d_count']}"
+            )
+            for sc in result["scenes"]:
+                ms = sc.get("mesh_stats") or ((sc.get("mesh_contract") or {}).get("stats"))
+                mesh_info = (
+                    f"watertight={ms['watertight']} vol={ms['volume']} tris={ms['triangles']}"
+                    if ms
+                    else "2.5D-diagram"
+                )
+                print(f"  [{sc['skill']:<13}] {sc['verdict']} | {mesh_info} | sha256={sc['receipt']['payload_sha256'][:16]}...")
+        return 0 if result["verdict"] == "win" else 1
+    out_dir = Path(args.out).resolve() if args.out else None
+    result = render_scene(args.sentence, skill=args.skill, out_dir=out_dir)
+    if args.json:
+        payload = {k: v for k, v in result.items() if k not in ("svg", "html")}
+        if args.include_markup:
+            payload["svg"] = result["svg"]
+            payload["html"] = result["html"]
+        print(json.dumps(payload, indent=2))
+    else:
+        mc = result.get("mesh_contract")
+        mesh_note = (
+            f"watertight={mc['stats']['watertight']} vol={mc['stats']['volume']} tris={mc['stats']['triangles']}"
+            if mc
+            else "2.5D-diagram"
+        )
+        print(
+            f"Rattle Scene [{result['skill']}]: {result['verdict']} | {mesh_note} | "
+            f"sha256={result['receipt']['payload_sha256'][:16]}..."
+            + (f" | wrote {result['files']}" if result.get("files") else "")
+        )
+    return 0 if result["verdict"] == "win" else 1
+
 def _cmd_trace(args: argparse.Namespace) -> int:
     from .trace import demo_trace, scaffold_trace, trace_report
     if args.trace_cmd == "plan":
@@ -1162,10 +1327,67 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--json", action="store_true")
     p_bench.set_defaults(func=_cmd_bench)
 
-    p_dog = sub.add_parser("dogfood", help="Run our own ecosystem tools (rattle-kit, skill-scan, agentmd-lint) on a repo")
+    p_dog = sub.add_parser("dogfood", help="Run our own ecosystem tools (rattle-kit, skill-scan, agentmd-lint, rattle-unslop) on a repo")
     p_dog.add_argument("--repo", default=".")
     p_dog.add_argument("--json", action="store_true")
     p_dog.set_defaults(func=_cmd_dogfood)
+
+    p_unslop = sub.add_parser("unslop", help="Optional-first rattle-unslop anti-slop scan (with stdlib fallback)")
+    p_unslop.add_argument("target", nargs="?", default=".")
+    p_unslop.add_argument("--diff-file", default="")
+    p_unslop.add_argument("--min-score", type=int, default=80)
+    p_unslop.add_argument("--fallback", action="store_true")
+    p_unslop.add_argument("--json", action="store_true")
+    p_unslop.set_defaults(func=_cmd_unslop)
+
+    p_browse = sub.add_parser("browse", help="Rattle Browse: stdlib headless agent browser with per-page SHA-256 proof receipts")
+    browse_sub = p_browse.add_subparsers(dest="browse_cmd", required=True)
+    for bcmd, bhelp in (
+        ("fetch", "Fetch & inspect a URL/file/HTML with SHA-256 receipt"),
+        ("extract", "Extract clean readable text/markdown/tables stripping hidden prompt injection"),
+        ("links", "Extract resolved safe links and quarantine dangerous schemes"),
+        ("forms", "Extract form actions, inputs, and CSRF field presence"),
+    ):
+        pb = browse_sub.add_parser(bcmd, help=bhelp)
+        pb.add_argument("target")
+        pb.add_argument("--no-network", action="store_true")
+        pb.add_argument("--allow-private", action="store_true")
+        pb.add_argument("--json", action="store_true")
+    pb_plan = browse_sub.add_parser("plan", help="Scaffold Rattle browse contract + .rt verdict core")
+    pb_plan.add_argument("--repo", default=".")
+    pb_plan.add_argument("--json", action="store_true")
+    pb_demo = browse_sub.add_parser("demo", help="Zero-network fetch/extract/links/forms + receipt verification demo")
+    pb_demo.add_argument("--json", action="store_true")
+    p_browse.set_defaults(func=_cmd_browse)
+
+    p_shield = sub.add_parser("shield", help="Rattle Shield: securitymaxxing scanner (XSS, uploads, webhooks, secrets, authz)")
+    shield_sub = p_shield.add_subparsers(dest="shield_cmd", required=True)
+    ps_scan = shield_sub.add_parser("scan", help="Scan a path or file for 5 security vulnerability classes")
+    ps_scan.add_argument("target", nargs="?", default=".")
+    ps_scan.add_argument("--fail-under", type=int, default=80)
+    ps_scan.add_argument("--json", action="store_true")
+    ps_plan = shield_sub.add_parser("plan", help="Scaffold Rattle shield contract + .rt verdict core")
+    ps_plan.add_argument("--repo", default=".")
+    ps_plan.add_argument("--json", action="store_true")
+    ps_demo = shield_sub.add_parser("demo", help="Vulnerable vs root-cause-fixed 5-class security proof demo")
+    ps_demo.add_argument("--json", action="store_true")
+    p_shield.set_defaults(func=_cmd_shield)
+
+    p_scene = sub.add_parser("scene", help="Rattle Scene: 7 one-sentence-to-3D skills with animated offline SVG/HTML + mesh stats")
+    scene_sub = p_scene.add_subparsers(dest="scene_cmd", required=True)
+    psc_render = scene_sub.add_parser("render", help="Render an animated 3D-style SVG/HTML scene from one sentence")
+    psc_render.add_argument("sentence")
+    psc_render.add_argument("--skill", default="", help="Optional skill override (teardown|anatomy|factory-skill|machine|tinycharts|seecode|anima)")
+    psc_render.add_argument("--out", default="", help="Optional output directory for .svg, .html, .receipt.json")
+    psc_render.add_argument("--include-markup", action="store_true", help="Include raw SVG/HTML in --json output")
+    psc_render.add_argument("--json", action="store_true")
+    psc_plan = scene_sub.add_parser("plan", help="Scaffold Rattle scene contract + .rt verdict core")
+    psc_plan.add_argument("--repo", default=".")
+    psc_plan.add_argument("--json", action="store_true")
+    psc_demo = scene_sub.add_parser("demo", help="Render and verify all 7 one-sentence skills + watertight 3D mesh stats")
+    psc_demo.add_argument("--out", default="", help="Optional output directory for demo artifacts")
+    psc_demo.add_argument("--json", action="store_true")
+    p_scene.set_defaults(func=_cmd_scene)
 
     p_trace = sub.add_parser("trace", help="Rattle Trace: unified logs/metrics/traces/errors for factory runs")
     trace_sub = p_trace.add_subparsers(dest="trace_cmd", required=True)

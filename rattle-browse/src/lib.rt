@@ -1,0 +1,32 @@
+#![targets("x86_64-linux")]
+
+// Rattle Browse verdict core, written in Rattle (.rt).
+// Headless agent browsing under contract: a page ships only when scheme
+// checks, SSRF checks, byte budget, HTTP status, and proof receipt all pass.
+
+#[total]
+pub fn browse_is_win(
+    scheme_allowed: bool,
+    host_allowed: bool,
+    byte_length: u64,
+    max_bytes: u64,
+    status_ok: bool,
+    receipt_verified: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            scheme_allowed ≡ true ∧
+            host_allowed ≡ true ∧
+            byte_length ≤ max_bytes ∧
+            status_ok ≡ true ∧
+            receipt_verified ≡ true
+    }
+    ensures default_deny {
+        scheme_allowed ≡ false ∨ host_allowed ≡ false → result ≡ false
+    }
+    ensures bounded {
+        byte_length > max_bytes → result ≡ false
+    }
+{
+    scheme_allowed && host_allowed && byte_length <= max_bytes && status_ok && receipt_verified
+}

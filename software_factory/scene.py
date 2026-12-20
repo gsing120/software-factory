@@ -1,0 +1,2012 @@
+"""Rattle Scene lane: one-sentence-to-3D interactive scenes for the factory harness.
+
+Independent MIT implementation built exclusively on the Python 3.11+ standard
+library (zero third-party runtime dependencies, zero external CDN URLs).
+Supports 7 deterministic one-sentence-to-3D skills:
+
+- ``teardown`` (3D): exploded isometric hardware/device teardown with watertight Mesh.
+- ``anatomy`` (3D): layered anatomical cross-section with pulsing flow and watertight Mesh.
+- ``factory-skill`` (3D): animated autonomous software factory assembly line and watertight Mesh.
+- ``machine`` (3D): mechanical cutaway with rotating gears, piston, annotations, and watertight Mesh.
+- ``tinycharts`` (2D iso): isometric extruded data chart & sparkline from sentence series.
+- ``seecode`` (2D iso): 3D-layered architecture & call-graph diagram with animated data packets.
+- ``anima`` (3D): animated bio-demo (DNA helix / mitosis / neural spike) and watertight Mesh.
+
+Every rendered scene produces:
+1. Self-contained, animated SVG (``viewBox="0 0 800 480"``, valid XML, Swiss-editorial styling).
+2. Self-contained, offline-safe HTML5 interactive viewer (Explode/Layer slider, Pause/Resume,
+   mesh stats & SHA-256 receipt panel; strictly zero external ``http://``/``https://`` resources).
+3. Watertight 3D ``Mesh`` contract stats via ``software_factory.mesh.check_mesh_contract`` for
+   all 3D skills (``None`` for 2D skills).
+4. Offline-verifiable SHA-256 (+ optional HMAC-SHA256) scene receipt.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import json
+import math
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+from .mesh import (
+    Mesh,
+    beveled_box_mesh,
+    box_mesh,
+    check_mesh_contract,
+    cone_mesh,
+    cyl_mesh,
+    sphere_mesh,
+)
+
+SCENE_SCHEMA_VERSION = "1.0"
+SCENE_TRIANGLE_BUDGET = 200_000
+
+SCENE_SKILLS: tuple[str, ...] = (
+    "teardown",
+    "anatomy",
+    "factory-skill",
+    "machine",
+    "tinycharts",
+    "seecode",
+    "anima",
+)
+
+_SKILL_IS_3D: dict[str, bool] = {
+    "teardown": True,
+    "anatomy": True,
+    "factory-skill": True,
+    "machine": True,
+    "tinycharts": False,
+    "seecode": False,
+    "anima": True,
+}
+
+_SKILL_ALIASES: dict[str, str] = {
+    "teardown": "teardown",
+    "tear-down": "teardown",
+    "tear down": "teardown",
+    "anatomy": "anatomy",
+    "anatomical": "anatomy",
+    "factory-skill": "factory-skill",
+    "factory skill": "factory-skill",
+    "factory": "factory-skill",
+    "software-factory": "factory-skill",
+    "software factory": "factory-skill",
+    "machine": "machine",
+    "mechanical": "machine",
+    "mechanism": "machine",
+    "tinycharts": "tinycharts",
+    "tiny-charts": "tinycharts",
+    "tiny charts": "tinycharts",
+    "seecode": "seecode",
+    "see-code": "seecode",
+    "see code": "seecode",
+    "anima": "anima",
+    "bio-demo": "anima",
+    "biodemo": "anima",
+}
+
+_SKILL_KEYWORDS: dict[str, tuple[tuple[str, int], ...]] = {
+    "tinycharts": (
+        ("tinycharts", 8),
+        ("tiny-charts", 8),
+        ("tiny charts", 8),
+        ("sparkline", 5),
+        ("bar chart", 5),
+        ("histogram", 5),
+        ("chart", 4),
+        ("charts", 4),
+        ("benchmark", 3),
+        ("throughput", 3),
+        ("latency", 3),
+        ("revenue", 3),
+        ("sales", 3),
+        ("metrics", 3),
+        ("metric", 3),
+        ("kpi", 3),
+        ("growth", 2),
+        ("trend", 2),
+        ("series", 2),
+        ("plot", 3),
+        ("compare", 2),
+        ("q1", 2),
+        ("q2", 2),
+        ("q3", 2),
+        ("q4", 2),
+    ),
+    "seecode": (
+        ("seecode", 8),
+        ("see-code", 8),
+        ("see code", 8),
+        ("call graph", 6),
+        ("call-graph", 6),
+        ("codebase", 5),
+        ("architecture", 4),
+        ("microservice", 4),
+        ("dependency", 3),
+        ("modules", 3),
+        ("module", 3),
+        ("package", 3),
+        ("router", 3),
+        ("compiler", 3),
+        ("ast", 3),
+        ("api", 2),
+        ("code", 3),
+        ("backend", 2),
+        ("frontend", 2),
+        ("service", 2),
+        ("database", 2),
+        ("pipeline", 2),
+        ("function", 2),
+        ("class", 2),
+        ("cli", 2),
+    ),
+    "factory-skill": (
+        ("factory-skill", 8),
+        ("software factory", 7),
+        ("software-factory", 7),
+        ("assembly line", 5),
+        ("work order", 5),
+        ("work-order", 5),
+        ("conveyor", 4),
+        ("neon", 4),
+        ("helium", 4),
+        ("carbon", 3),
+        ("receipt", 4),
+        ("factory", 5),
+        ("planner", 3),
+        ("station", 3),
+        ("stations", 3),
+        ("brakes", 3),
+        ("gates", 3),
+        ("worktree", 3),
+        ("harness", 3),
+        ("autonomous", 2),
+    ),
+    "anatomy": (
+        ("anatomy", 8),
+        ("anatomical", 7),
+        ("cross-section", 5),
+        ("cross section", 5),
+        ("heart", 5),
+        ("ventricle", 5),
+        ("atrium", 5),
+        ("aorta", 5),
+        ("aortic", 5),
+        ("artery", 4),
+        ("arterial", 4),
+        ("vein", 4),
+        ("vessels", 4),
+        ("vessel", 4),
+        ("organ", 4),
+        ("lung", 4),
+        ("brain", 4),
+        ("cortex", 4),
+        ("retina", 4),
+        ("cornea", 4),
+        ("eye", 3),
+        ("kidney", 4),
+        ("liver", 4),
+        ("chamber", 3),
+        ("chambers", 3),
+        ("valve", 3),
+        ("skeleton", 3),
+        ("muscle", 3),
+        ("myocardium", 5),
+    ),
+    "anima": (
+        ("anima", 8),
+        ("bio-demo", 7),
+        ("double helix", 6),
+        ("dna", 6),
+        ("helix", 5),
+        ("mitosis", 6),
+        ("meiosis", 6),
+        ("cell division", 6),
+        ("nucleotide", 5),
+        ("chromosome", 5),
+        ("neuron", 5),
+        ("neural", 4),
+        ("synapse", 5),
+        ("action potential", 5),
+        ("spike", 3),
+        ("metabolic", 5),
+        ("metabolism", 5),
+        ("atp", 4),
+        ("enzyme", 4),
+        ("ribosome", 4),
+        ("protein", 4),
+        ("rna", 4),
+        ("cellular", 4),
+        ("photosynthesis", 4),
+        ("biology", 4),
+        ("bio", 3),
+    ),
+    "machine": (
+        ("machine", 6),
+        ("gearbox", 6),
+        ("kinematic", 5),
+        ("cutaway", 5),
+        ("crankshaft", 5),
+        ("piston", 5),
+        ("gears", 5),
+        ("gear", 5),
+        ("shaft", 4),
+        ("torque", 4),
+        ("turbine", 4),
+        ("engine", 4),
+        ("motor", 4),
+        ("bearing", 4),
+        ("rotor", 4),
+        ("stator", 4),
+        ("cam", 3),
+        ("flywheel", 4),
+        ("transmission", 4),
+        ("hydraulic", 4),
+        ("pneumatic", 4),
+        ("compressor", 4),
+        ("pump", 3),
+        ("lathe", 4),
+        ("mechanical", 4),
+        ("planetary", 3),
+    ),
+    "teardown": (
+        ("teardown", 8),
+        ("tear-down", 8),
+        ("exploded", 5),
+        ("chassis", 4),
+        ("pcb", 5),
+        ("heatsink", 4),
+        ("heat-sink", 4),
+        ("battery", 4),
+        ("optics", 4),
+        ("camera", 4),
+        ("smartphone", 4),
+        ("phone", 3),
+        ("laptop", 4),
+        ("drone", 4),
+        ("headphone", 4),
+        ("earbud", 4),
+        ("watch", 3),
+        ("speaker", 3),
+        ("console", 3),
+        ("enclosure", 3),
+        ("bezel", 3),
+        ("hardware", 3),
+        ("device", 3),
+        ("lens", 3),
+        ("sensor", 3),
+        ("display", 3),
+        ("ssd", 3),
+        ("keyboard", 3),
+    ),
+}
+
+_STOPWORDS = frozenset({
+    "a", "an", "the", "of", "in", "on", "to", "for", "with", "from", "by", "at",
+    "and", "or", "into", "through", "across", "showing", "show", "render", "draw",
+    "animated", "animation", "interactive", "diagram", "scene", "view", "mode",
+    "seecode", "tinycharts", "teardown", "anatomy", "machine", "anima", "factory",
+    "layered", "architecture", "call", "graph", "flow", "3d", "2d", "iso", "isometric",
+    "its", "their", "this", "that", "as", "is", "are", "be", "vs", "over", "under",
+})
+
+_URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.IGNORECASE)
+_ALLOWED_XML_URLS = frozenset({"http://www.w3.org/2000/svg"})
+_ANIM_TAG_RE = re.compile(r"(<animate(?:Transform|Motion)?\b|@keyframes\b)")
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)(?:\s*(%|ms|s|nm|mm|rpm|ops/sec|gb|mb|k|m|x))?", re.IGNORECASE)
+_LABELED_NUM_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9_/\-]{0,14})\s*[:=]?\s+(\d+(?:\.\d+)?)(?:\s*(%|ms|s|nm|mm|rpm|ops/sec|gb|mb|k|m|x))?",
+    re.IGNORECASE,
+)
+
+
+def _esc(text: str) -> str:
+    return html.escape(text, quote=True)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _normalize_skill(raw: str) -> str:
+    key = re.sub(r"\s+", " ", raw.strip().lower())
+    if key in _SKILL_ALIASES:
+        return _SKILL_ALIASES[key]
+    compact = key.replace("_", "-")
+    if compact in _SKILL_ALIASES:
+        return _SKILL_ALIASES[compact]
+    raise ValueError(f"unknown scene skill {raw!r}; expected one of {SCENE_SKILLS}")
+
+
+def route_skill(sentence: str) -> str:
+    """Deterministically route a one-sentence description to one of the 7 scene skills.
+
+    Accepts explicit skill names and aliases (e.g. ``TinyCharts`` -> ``tinycharts``,
+    ``SeeCode`` -> ``seecode``, ``factory`` -> ``factory-skill``). Defaults to
+    ``"teardown"`` for general hardware or unmatched prompts.
+    """
+    cleaned = re.sub(r"\s+", " ", (sentence or "").strip().lower())
+    if not cleaned:
+        return "teardown"
+    if cleaned in _SKILL_ALIASES:
+        return _SKILL_ALIASES[cleaned]
+    compact = cleaned.replace("_", "-")
+    if compact in _SKILL_ALIASES:
+        return _SKILL_ALIASES[compact]
+
+    tokens = set(re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)?", cleaned))
+    scores: dict[str, int] = {skill: 0 for skill in SCENE_SKILLS}
+
+    for skill, weighted_terms in _SKILL_KEYWORDS.items():
+        for term, weight in weighted_terms:
+            if " " in term or "-" in term:
+                if term in cleaned:
+                    scores[skill] += weight
+            else:
+                if term in tokens:
+                    scores[skill] += weight
+
+    # Numeric data series boost for tinycharts when at least 2 numbers appear
+    nums = _NUMBER_RE.findall(cleaned)
+    if len(nums) >= 2 and scores["tinycharts"] > 0:
+        scores["tinycharts"] += 2
+    elif len(nums) >= 3 and max(scores.values()) == 0:
+        scores["tinycharts"] += 3
+
+    best_skill = "teardown"
+    best_score = 0
+    for skill in SCENE_SKILLS:
+        if scores[skill] > best_score:
+            best_score = scores[skill]
+            best_skill = skill
+    return best_skill
+
+
+# ---------------------------------------------------------------------------
+# 3D mesh orientation & composite builders (reusing software_factory.mesh)
+# ---------------------------------------------------------------------------
+
+def _signed_volume(mesh: Mesh) -> float:
+    vol = 0.0
+    for a, b, c in mesh.triangles:
+        ax, ay, az = mesh.vertices[a]
+        bx, by, bz = mesh.vertices[b]
+        cx, cy, cz = mesh.vertices[c]
+        vol += (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6.0
+    return vol
+
+
+def _orient_outward(mesh: Mesh) -> Mesh:
+    """Ensure positive outward triangle winding so composite Mesh volumes add cleanly."""
+    if _signed_volume(mesh) < 0:
+        return Mesh(
+            vertices=list(mesh.vertices),
+            triangles=[(a, c, b) for a, b, c in mesh.triangles],
+            kind=mesh.kind,
+            dims=mesh.dims,
+        )
+    return mesh
+
+
+def _build_skill_mesh(skill: str) -> Mesh | None:
+    """Construct a composite watertight 3D Mesh for every 3D scene skill."""
+    if not _SKILL_IS_3D.get(skill, False):
+        return None
+
+    composite = Mesh(kind=f"scene-{skill}")
+
+    if skill == "teardown":
+        # Chassis + battery + heatsink fins + PCB + display bezel + camera optics
+        composite.add(_orient_outward(beveled_box_mesh(4.2, 2.6, 0.34, 0.08)), (0.0, 0.0, 0.0))
+        composite.add(_orient_outward(box_mesh(2.3, 1.6, 0.22)), (-0.55, 0.0, 0.45))
+        for i in range(3):
+            composite.add(_orient_outward(box_mesh(0.22, 1.4, 0.18)), (0.95 + i * 0.34, 0.0, 0.45))
+        composite.add(_orient_outward(box_mesh(3.7, 2.2, 0.12)), (0.0, 0.0, 0.92))
+        composite.add(_orient_outward(beveled_box_mesh(4.0, 2.4, 0.18, 0.05)), (0.0, 0.0, 1.38))
+        composite.add(_orient_outward(cyl_mesh(0.32, 0.24, 24)), (-1.25, 0.55, 1.68))
+        return composite
+
+    if skill == "anatomy":
+        # Organ envelope + inner chambers + arterial/venous conduits + valve cone
+        composite.add(_orient_outward(sphere_mesh(1.35, 24)), (0.0, 0.0, 0.0))
+        composite.add(_orient_outward(sphere_mesh(0.55, 18)), (-0.45, 0.15, 0.15))
+        composite.add(_orient_outward(sphere_mesh(0.62, 18)), (0.48, -0.1, -0.1))
+        composite.add(_orient_outward(cyl_mesh(0.24, 1.25, 20)), (-0.35, 0.0, 1.45))
+        composite.add(_orient_outward(cyl_mesh(0.20, 1.10, 20)), (0.42, 0.1, 1.35))
+        composite.add(_orient_outward(cone_mesh(0.30, 0.45, 20)), (0.0, 0.0, -1.55))
+        return composite
+
+    if skill == "factory-skill":
+        # Conveyor bed + 5 assembly stations + sealed receipt beacon
+        composite.add(_orient_outward(beveled_box_mesh(7.2, 1.8, 0.28, 0.06)), (0.0, 0.0, 0.0))
+        station_x = (-2.6, -1.3, 0.0, 1.3, 2.6)
+        station_h = (0.75, 1.05, 1.25, 0.95, 0.85)
+        for sx, sh in zip(station_x, station_h):
+            composite.add(_orient_outward(beveled_box_mesh(0.92, 1.15, sh, 0.05)), (sx, 0.0, 0.28 + sh / 2))
+        composite.add(_orient_outward(cyl_mesh(0.18, 0.50, 20)), (2.6, 0.0, 1.48))
+        composite.add(_orient_outward(cone_mesh(0.24, 0.34, 20)), (2.6, 0.0, 1.92))
+        return composite
+
+    if skill == "machine":
+        # Cutaway housing + baseplate + drive/driven gears + central shaft + piston
+        composite.add(_orient_outward(beveled_box_mesh(4.4, 2.8, 0.36, 0.08)), (0.0, 0.0, 0.0))
+        composite.add(_orient_outward(box_mesh(1.1, 2.2, 1.55)), (-1.55, 0.0, 0.96))
+        composite.add(_orient_outward(cyl_mesh(0.85, 0.36, 28)), (-0.35, 0.0, 0.95))
+        composite.add(_orient_outward(cyl_mesh(0.55, 0.36, 24)), (1.12, 0.0, 0.95))
+        composite.add(_orient_outward(cyl_mesh(0.18, 2.15, 20)), (-0.35, 0.0, 1.10))
+        composite.add(_orient_outward(cyl_mesh(0.32, 0.72, 20)), (1.12, 0.0, 1.65))
+        return composite
+
+    if skill == "anima":
+        # Helical backbone beads (sphere_mesh) + paired rungs (cyl_mesh)
+        steps = 8
+        for i in range(steps):
+            angle = i * (math.pi / 3.0)
+            z = (i - (steps - 1) / 2.0) * 0.58
+            r = 0.85
+            x1, y1 = r * math.cos(angle), r * math.sin(angle)
+            x2, y2 = -x1, -y1
+            composite.add(_orient_outward(sphere_mesh(0.20, 16)), (x1, y1, z))
+            composite.add(_orient_outward(sphere_mesh(0.20, 16)), (x2, y2, z))
+            composite.add(_orient_outward(cyl_mesh(0.08, 0.42, 14)), (0.0, 0.0, z))
+        return composite
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Isometric 3D -> 2D SVG projection helpers
+# ---------------------------------------------------------------------------
+
+_ISO_COS = math.cos(math.radians(30.0))  # 0.8660254...
+_ISO_SIN = math.sin(math.radians(30.0))  # 0.5
+
+
+def _iso(x: float, y: float, z: float, ox: float = 340.0, oy: float = 290.0, scale: float = 1.0) -> tuple[float, float]:
+    sx = ox + (x - y) * _ISO_COS * scale
+    sy = oy + (x + y) * _ISO_SIN * scale - z * scale
+    return (round(sx, 2), round(sy, 2))
+
+
+def _pts(coords: list[tuple[float, float]]) -> str:
+    return " ".join(f"{px:.1f},{py:.1f}" for px, py in coords)
+
+
+def _iso_prism(
+    cx: float,
+    cy: float,
+    cz: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    *,
+    top_fill: str,
+    left_fill: str,
+    right_fill: str,
+    stroke: str = "#16202A",
+    stroke_width: float = 1.1,
+    ox: float = 340.0,
+    oy: float = 290.0,
+    scale: float = 1.0,
+    opacity: float = 1.0,
+) -> str:
+    """Render an axis-aligned 3D rectangular prism in isometric projection."""
+    hx, hy, hz = dx / 2.0, dy / 2.0, dz / 2.0
+    # 8 corners: bottom (z0) and top (z1)
+    z0, z1 = cz - hz, cz + hz
+    p000 = _iso(cx - hx, cy - hy, z0, ox, oy, scale)
+    p100 = _iso(cx + hx, cy - hy, z0, ox, oy, scale)
+    p110 = _iso(cx + hx, cy + hy, z0, ox, oy, scale)
+    p010 = _iso(cx - hx, cy + hy, z0, ox, oy, scale)
+    p001 = _iso(cx - hx, cy - hy, z1, ox, oy, scale)
+    p101 = _iso(cx + hx, cy - hy, z1, ox, oy, scale)
+    p111 = _iso(cx + hx, cy + hy, z1, ox, oy, scale)
+    p011 = _iso(cx - hx, cy + hy, z1, ox, oy, scale)
+
+    op = f' opacity="{opacity:.2f}"' if opacity < 1.0 else ""
+    # Visible faces in standard isometric (+x right-down, +y left-down, +z up):
+    # Top (+z): p001, p101, p111, p011
+    # Right (+x): p100, p110, p111, p101
+    # Left (+y): p010, p110, p111, p011
+    return (
+        f'<g{op}>'
+        f'<polygon points="{_pts([p010, p110, p111, p011])}" fill="{left_fill}" stroke="{stroke}" stroke-width="{stroke_width}"/>'
+        f'<polygon points="{_pts([p100, p110, p111, p101])}" fill="{right_fill}" stroke="{stroke}" stroke-width="{stroke_width}"/>'
+        f'<polygon points="{_pts([p001, p101, p111, p011])}" fill="{top_fill}" stroke="{stroke}" stroke-width="{stroke_width}"/>'
+        f"</g>"
+    )
+
+
+def _gear_path(cx: float, cy: float, r_outer: float, r_inner: float, teeth: int) -> str:
+    """Build a crisp closed SVG path for a spur gear centered at (cx, cy)."""
+    pts: list[str] = []
+    step = 2.0 * math.pi / (teeth * 2)
+    for i in range(teeth * 2):
+        r = r_outer if i % 2 == 0 else r_inner
+        a0 = i * step - step * 0.22
+        a1 = i * step + step * 0.22
+        x0, y0 = cx + r * math.cos(a0), cy + r * math.sin(a0)
+        x1, y1 = cx + r * math.cos(a1), cy + r * math.sin(a1)
+        cmd = "M" if i == 0 else "L"
+        pts.append(f"{cmd} {x0:.1f} {y0:.1f} L {x1:.1f} {y1:.1f}")
+    pts.append("Z")
+    return " ".join(pts)
+
+
+def _short_title(sentence: str, max_len: int = 62) -> str:
+    compact = " ".join(sentence.strip().split())
+    if len(compact) <= max_len:
+        return compact
+    return compact[: max_len - 3].rstrip() + "..."
+
+
+def _svg_shell(
+    *,
+    skill: str,
+    sentence: str,
+    badge: str,
+    subtitle: str,
+    css_extra: str,
+    defs_extra: str,
+    body: str,
+    footer_right: str,
+) -> str:
+    """Wrap skill artwork inside a Swiss-editorial 800x480 self-contained SVG."""
+    title_text = _esc(_short_title(sentence, 66))
+    badge_text = _esc(badge)
+    subtitle_text = _esc(subtitle)
+    footer_text = _esc(footer_right)
+
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480" width="800" height="480" '
+        f'role="img" aria-label="{title_text}" data-skill="{_esc(skill)}">\n'
+        f"  <title>{title_text}</title>\n"
+        "  <defs>\n"
+        '    <pattern id="iso-grid" width="32" height="32" patternUnits="userSpaceOnUse">\n'
+        '      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#E5E9EF" stroke-width="0.7"/>\n'
+        "    </pattern>\n"
+        '    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">\n'
+        '      <stop offset="0%" stop-color="#FAFBFC"/>\n'
+        '      <stop offset="100%" stop-color="#F1F4F8"/>\n'
+        "    </linearGradient>\n"
+        f"{defs_extra}"
+        "  </defs>\n"
+        "  <style>\n"
+        "    .sf-title { font: 700 15px ui-sans-serif, system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif; fill: #0F172A; }\n"
+        "    .sf-sub { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #475569; }\n"
+        "    .sf-label { font: 600 11px ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #1E293B; }\n"
+        "    .sf-mono { font: 500 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #334155; }\n"
+        "    .sf-badge { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #FFFFFF; letter-spacing: 0.6px; }\n"
+        "    .sf-leader { stroke: #64748B; stroke-width: 1; stroke-dasharray: 3 2; fill: none; }\n"
+        "    .scene-layer { transition: transform 180ms ease-out; }\n"
+        "    svg.paused *, svg.paused { animation-play-state: paused !important; }\n"
+        f"{css_extra}\n"
+        "  </style>\n"
+        '  <rect x="0" y="0" width="800" height="480" fill="url(#bg-grad)"/>\n'
+        '  <rect x="16" y="64" width="768" height="378" rx="6" fill="url(#iso-grid)" stroke="#CBD5E1" stroke-width="1"/>\n'
+        '  <g id="sf-header">\n'
+        '    <rect x="16" y="14" width="768" height="42" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>\n'
+        '    <rect x="26" y="24" width="112" height="22" rx="4" fill="#0F172A"/>\n'
+        f'    <text x="82" y="39" text-anchor="middle" class="sf-badge">{badge_text}</text>\n'
+        f'    <text x="150" y="34" class="sf-title">{title_text}</text>\n'
+        f'    <text x="150" y="49" class="sf-sub">{subtitle_text}</text>\n'
+        "  </g>\n"
+        f'  <g id="scene-root" data-skill="{_esc(skill)}">\n'
+        f"{body}\n"
+        "  </g>\n"
+        '  <g id="sf-footer">\n'
+        '    <text x="24" y="464" class="sf-mono">RATTLE-SCENE // OFFLINE-SAFE // ZERO-CDN</text>\n'
+        f'    <text x="776" y="464" text-anchor="end" class="sf-mono">{footer_text}</text>\n'
+        "  </g>\n"
+        "</svg>\n"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Skill 1: teardown (3D)
+# ---------------------------------------------------------------------------
+
+def _render_teardown_svg(sentence: str) -> str:
+    low = sentence.lower()
+    if any(k in low for k in ("camera", "lens", "optics")):
+        layers = [
+            ("04 OPTICS & SENSOR", "24mm f/1.8 multi-element glass", "#38BDF8", "#0284C7", "#0369A1"),
+            ("03 MAIN PCB + ISP", "8-layer HDI board, image processor", "#34D399", "#059669", "#047857"),
+            ("02 BATTERY + HEATSINK", "Li-Ion pack + copper vapor fin", "#FBBF24", "#D97706", "#B45309"),
+            ("01 MAGNESIUM CHASSIS", "CNC unibody frame, IP54 gasket", "#94A3B8", "#64748B", "#475569"),
+        ]
+    elif any(k in low for k in ("drone", "quadcopter")):
+        layers = [
+            ("04 CANOPY + GPS", "Carbon shell & GNSS receiver", "#38BDF8", "#0284C7", "#0369A1"),
+            ("03 FLIGHT CONTROLLER", "IMU + dual ESC power bus", "#34D399", "#059669", "#047857"),
+            ("02 LIPO CELL + SINK", "4S high-discharge pack", "#FBBF24", "#D97706", "#B45309"),
+            ("01 AIRFRAME CHASSIS", "Rigid composite frame", "#94A3B8", "#64748B", "#475569"),
+        ]
+    else:
+        layers = [
+            ("04 DISPLAY / OPTICS", "Laminated glass & optical stack", "#38BDF8", "#0284C7", "#0369A1"),
+            ("03 MAIN PCB + SOC", "Multi-layer logic board & silicon", "#34D399", "#059669", "#047857"),
+            ("02 BATTERY + HEATSINK", "Thermal copper array & cell pack", "#FBBF24", "#D97706", "#B45309"),
+            ("01 UNIBODY CHASSIS", "Machined aluminum enclosure", "#94A3B8", "#64748B", "#475569"),
+        ]
+
+    # Render bottom-to-top so painter's algorithm stacks cleanly
+    ox, oy = 295.0, 345.0
+    z_levels = (0.0, 52.0, 108.0, 166.0)
+    dims = ((165.0, 105.0, 18.0), (140.0, 88.0, 15.0), (150.0, 94.0, 10.0), (160.0, 100.0, 12.0))
+    breathe_dy = (0.0, -5.0, -10.0, -16.0)
+    parts: list[str] = []
+
+    # Vertical exploded guide rails
+    for gx, gy in ((-75.0, -45.0), (75.0, -45.0), (75.0, 45.0), (-75.0, 45.0)):
+        b = _iso(gx, gy, -8.0, ox, oy)
+        t = _iso(gx, gy, 195.0, ox, oy)
+        parts.append(f'<line x1="{b[0]}" y1="{b[1]}" x2="{t[0]}" y2="{t[1]}" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="4 4"/>')
+
+    # Bottom to top: index 3 -> 0
+    for idx in range(4):
+        label, desc, c_top, c_left, c_right = layers[3 - idx]
+        dx, dy, dz = dims[idx]
+        cz = z_levels[idx]
+        anim_dy = breathe_dy[idx]
+        prism = _iso_prism(0.0, 0.0, cz, dx, dy, dz, top_fill=c_top, left_fill=c_left, right_fill=c_right, ox=ox, oy=oy)
+
+        detail = ""
+        if idx == 1:
+            # Copper heat-sink fins on battery/heatsink layer
+            for f_i in range(4):
+                detail += _iso_prism(32.0 + f_i * 12.0, 0.0, cz + 10.0, 7.0, 58.0, 8.0,
+                                     top_fill="#F59E0B", left_fill="#B45309", right_fill="#92400E", ox=ox, oy=oy)
+        elif idx == 2:
+            # SoC silicon die + traces on PCB
+            detail += _iso_prism(-8.0, -4.0, cz + 8.0, 40.0, 34.0, 6.0,
+                                 top_fill="#1E293B", left_fill="#0F172A", right_fill="#020617", ox=ox, oy=oy)
+            p_dot = _iso(-8.0, -4.0, cz + 12.0, ox, oy)
+            detail += (
+                f'<circle cx="{p_dot[0]}" cy="{p_dot[1]}" r="5" fill="#10B981" class="soc-pulse">'
+                '<animate attributeName="r" values="4;7;4" dur="2.2s" repeatCount="indefinite"/>'
+                "</circle>"
+            )
+        elif idx == 3:
+            # Optics lens ring on top layer
+            lens = _iso(-42.0, -14.0, cz + 8.0, ox, oy)
+            detail += (
+                f'<ellipse cx="{lens[0]}" cy="{lens[1]}" rx="22" ry="13" fill="#0F172A" stroke="#E0F2FE" stroke-width="2"/>'
+                f'<ellipse cx="{lens[0]}" cy="{lens[1]}" rx="12" ry="7" fill="#38BDF8" opacity="0.8"/>'
+            )
+
+        anchor = _iso(dx / 2.0, -dy / 4.0, cz + dz / 2.0, ox, oy)
+        call_y = 358 - idx * 78
+        callout = (
+            f'<polyline points="{anchor[0]},{anchor[1]} 505,{call_y} 525,{call_y}" class="sf-leader"/>'
+            f'<circle cx="{anchor[0]}" cy="{anchor[1]}" r="3" fill="#0F172A"/>'
+            f'<rect x="528" y="{call_y - 20}" width="234" height="40" rx="4" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>'
+            f'<rect x="528" y="{call_y - 20}" width="5" height="40" rx="2" fill="{c_left}"/>'
+            f'<text x="542" y="{call_y - 4}" class="sf-label">{_esc(label)}</text>'
+            f'<text x="542" y="{call_y + 12}" class="sf-mono">{_esc(desc)}</text>'
+        )
+
+        anim = ""
+        if anim_dy != 0.0:
+            anim = (
+                f'<animateTransform attributeName="transform" type="translate" '
+                f'values="0 0; 0 {anim_dy:.1f}; 0 0" dur="4.2s" repeatCount="indefinite"/>'
+            )
+
+        parts.append(
+            f'    <g class="scene-layer" data-depth="{idx}">\n'
+            f'      <g class="explode-breathe">{anim}{prism}{detail}</g>\n'
+            f"      {callout}\n"
+            "    </g>"
+        )
+
+    css = (
+        "    @keyframes socGlow { 0%, 100% { opacity: 0.65; } 50% { opacity: 1; } }\n"
+        "    .soc-pulse { animation: socGlow 2.2s ease-in-out infinite; }"
+    )
+    return _svg_shell(
+        skill="teardown",
+        sentence=sentence,
+        badge="3D TEARDOWN",
+        subtitle="EXPLODED ISOMETRIC HARDWARE ASSEMBLY // WATERTIGHT COMPOSITE MESH",
+        css_extra=css,
+        defs_extra="",
+        body="\n".join(parts),
+        footer_right="LAYERS: 4 // PROJECTION: ISO-30 // MODE: 3D",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Skill 2: anatomy (3D)
+# ---------------------------------------------------------------------------
+
+def _render_anatomy_svg(sentence: str) -> str:
+    low = sentence.lower()
+    if any(k in low for k in ("eye", "retina", "cornea", "lens")):
+        organ = "OCULAR CROSS-SECTION"
+        chambers = [
+            ("CORNEA DOME", "Refractive anterior surface", "#38BDF8"),
+            ("CRYSTALLINE LENS", "Accommodating focal core", "#A78BFA"),
+            ("VITREOUS CHAMBER", "Iso-pressure optical cavity", "#FB7185"),
+            ("OPTIC RETINA", "Photoreceptor nerve pathway", "#F59E0B"),
+        ]
+    elif any(k in low for k in ("brain", "cortex", "hippocampus")):
+        organ = "CEREBRAL CROSS-SECTION"
+        chambers = [
+            ("CEREBRAL CORTEX", "Folded neocortical outer shell", "#FB7185"),
+            ("CORPUS CALLOSUM", "Interhemispheric white tract", "#38BDF8"),
+            ("THALAMUS CORE", "Sensory relay hub", "#A78BFA"),
+            ("BRAINSTEM VESSELS", "Basilar arterial supply", "#F59E0B"),
+        ]
+    elif any(k in low for k in ("cell", "nucleus", "mitochondria")):
+        organ = "EUKARYOTIC CELL SECTION"
+        chambers = [
+            ("PLASMA MEMBRANE", "Phospholipid bilayer envelope", "#38BDF8"),
+            ("NUCLEUS CORE", "Chromatin & nuclear pores", "#A78BFA"),
+            ("MITOCHONDRIA", "ATP oxidative phosphorylation", "#FB7185"),
+            ("GOLGI VESICLES", "Secretory transport tubules", "#F59E0B"),
+        ]
+    else:
+        organ = "CARDIAC CROSS-SECTION"
+        chambers = [
+            ("AORTIC ARCH", "Oxygenated systemic outflow", "#EF4444"),
+            ("RIGHT ATRIUM", "Venous return intake chamber", "#3B82F6"),
+            ("LEFT VENTRICLE", "High-pressure myocardial pump", "#E11D48"),
+            ("SEPTAL WALL", "Layered muscular partition", "#F59E0B"),
+        ]
+
+    body = f'''    <g class="scene-layer" data-depth="0">
+      <!-- Outer anatomical envelope & isometric section base -->
+      <ellipse cx="285" cy="366" rx="145" ry="42" fill="#E2E8F0" opacity="0.7"/>
+      <path d="M 160 250 C 155 155, 250 118, 295 150 C 348 112, 432 162, 420 255 C 408 338, 336 378, 292 388 C 245 376, 166 332, 160 250 Z"
+            fill="#FECDD3" stroke="#9F1239" stroke-width="2.2">
+        <animateTransform attributeName="transform" type="scale" additive="sum"
+                          values="1 1; 1.018 1.018; 1 1" dur="1.4s" repeatCount="indefinite"/>
+      </path>
+    </g>
+    <g class="scene-layer" data-depth="1">
+      <!-- Inner cut-plane muscular/tissue wall -->
+      <path d="M 182 248 C 178 178, 252 146, 292 172 C 335 144, 404 182, 396 252 C 386 318, 326 354, 292 362 C 254 352, 188 314, 182 248 Z"
+            fill="#FDA4AF" stroke="#BE123C" stroke-width="1.6"/>
+      <!-- Chambers -->
+      <ellipse cx="244" cy="222" rx="44" ry="34" fill="#DBEAFE" stroke="#1D4ED8" stroke-width="1.8"/>
+      <ellipse cx="336" cy="224" rx="42" ry="32" fill="#FFE4E6" stroke="#BE123C" stroke-width="1.8"/>
+      <ellipse cx="250" cy="300" rx="42" ry="38" fill="#BFDBFE" stroke="#1E40AF" stroke-width="1.8"/>
+      <ellipse cx="334" cy="298" rx="48" ry="44" fill="#FECDD3" stroke="#9F1239" stroke-width="1.8"/>
+      <!-- Septum divider -->
+      <path d="M 292 172 L 292 360" stroke="#9F1239" stroke-width="5" stroke-linecap="round"/>
+    </g>
+    <g class="scene-layer" data-depth="2">
+      <!-- Vessels & animated pulsing vascular flow -->
+      <path d="M 244 190 C 238 124, 268 92, 316 96 C 362 100, 384 134, 372 176"
+            fill="none" stroke="#EF4444" stroke-width="14" stroke-linecap="round"/>
+      <path d="M 244 190 C 238 124, 268 92, 316 96 C 362 100, 384 134, 372 176"
+            fill="none" stroke="#FEF2F2" stroke-width="3" stroke-dasharray="10 10" class="flow-arterial">
+        <animate attributeName="stroke-dashoffset" from="40" to="0" dur="1.4s" repeatCount="indefinite"/>
+      </path>
+      <path d="M 206 112 C 216 146, 224 172, 236 206 C 244 238, 246 266, 250 296"
+            fill="none" stroke="#2563EB" stroke-width="11" stroke-linecap="round"/>
+      <path d="M 206 112 C 216 146, 224 172, 236 206 C 244 238, 246 266, 250 296"
+            fill="none" stroke="#EFF6FF" stroke-width="2.6" stroke-dasharray="8 8" class="flow-venous">
+        <animate attributeName="stroke-dashoffset" from="32" to="0" dur="1.6s" repeatCount="indefinite"/>
+      </path>
+      <!-- Pulsing chamber valve indicators -->
+      <circle cx="248" cy="260" r="6" fill="#2563EB">
+        <animate attributeName="r" values="4.5;7.5;4.5" dur="1.4s" repeatCount="indefinite"/>
+      </circle>
+      <circle cx="334" cy="260" r="6" fill="#E11D48">
+        <animate attributeName="r" values="4.5;7.5;4.5" dur="1.4s" begin="0.35s" repeatCount="indefinite"/>
+      </circle>
+    </g>
+    <g class="scene-layer" data-depth="3">'''
+
+    anchors = ((342, 110), (244, 222), (336, 298), (292, 344))
+    for i, ((label, desc, color), (ax, ay)) in enumerate(zip(chambers, anchors)):
+        cy = 128 + i * 78
+        body += (
+            f'\n      <polyline points="{ax},{ay} 478,{cy} 508,{cy}" class="sf-leader"/>'
+            f'\n      <circle cx="{ax}" cy="{ay}" r="3.5" fill="{color}"/>'
+            f'\n      <rect x="512" y="{cy - 20}" width="250" height="42" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>'
+            f'\n      <rect x="512" y="{cy - 20}" width="5" height="42" rx="2" fill="{color}"/>'
+            f'\n      <text x="526" y="{cy - 3}" class="sf-label">{_esc(label)}</text>'
+            f'\n      <text x="526" y="{cy + 13}" class="sf-mono">{_esc(desc)}</text>'
+        )
+    body += "\n    </g>"
+
+    css = (
+        "    @keyframes flowDash { to { stroke-dashoffset: -40; } }\n"
+        "    .flow-arterial { animation: flowDash 1.4s linear infinite; }\n"
+        "    .flow-venous { animation: flowDash 1.6s linear infinite; }"
+    )
+    return _svg_shell(
+        skill="anatomy",
+        sentence=sentence,
+        badge="3D ANATOMY",
+        subtitle=f"{organ} // PULSING VASCULAR FLOW // WATERTIGHT ENVELOPE",
+        css_extra=css,
+        defs_extra="",
+        body=body,
+        footer_right="BPM: 72 // SECTION: CORONAL // MODE: 3D",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Skill 3: factory-skill (3D)
+# ---------------------------------------------------------------------------
+
+def _render_factory_svg(sentence: str) -> str:
+    stations = [
+        ("01 INTAKE", "Work Order", "#38BDF8", "#0284C7", "#0369A1", 28.0),
+        ("02 NEON", "Planner", "#818CF8", "#4F46E5", "#3730A3", 46.0),
+        ("03 HELIUM/CARBON", "Coder Stations", "#34D399", "#059669", "#047857", 54.0),
+        ("04 BRAKES", "Gates & Review", "#FBBF24", "#D97706", "#B45309", 40.0),
+        ("05 RECEIPT", "Sealed v2.0", "#F472B6", "#DB2777", "#9D174D", 36.0),
+    ]
+
+    # Place 5 stations along an isometric conveyor diagonal
+    ox, oy = 118.0, 260.0
+    parts: list[str] = []
+
+    # Layer 0: Conveyor track bed
+    belt_pts = [
+        _iso(0.0, -34.0, 0.0, ox, oy),
+        _iso(560.0, -34.0, 0.0, ox, oy),
+        _iso(560.0, 34.0, 0.0, ox, oy),
+        _iso(0.0, 34.0, 0.0, ox, oy),
+    ]
+    belt_front = [
+        _iso(0.0, 34.0, 0.0, ox, oy),
+        _iso(560.0, 34.0, 0.0, ox, oy),
+        _iso(560.0, 34.0, -14.0, ox, oy),
+        _iso(0.0, 34.0, -14.0, ox, oy),
+    ]
+    p_start = _iso(24.0, 0.0, 6.0, ox, oy)
+    p_end = _iso(536.0, 0.0, 6.0, ox, oy)
+    parts.append(
+        '    <g class="scene-layer" data-depth="0">\n'
+        f'      <polygon points="{_pts(belt_front)}" fill="#334155" stroke="#0F172A" stroke-width="1"/>\n'
+        f'      <polygon points="{_pts(belt_pts)}" fill="#64748B" stroke="#0F172A" stroke-width="1"/>\n'
+        f'      <line x1="{p_start[0]}" y1="{p_start[1]}" x2="{p_end[0]}" y2="{p_end[1]}" '
+        'stroke="#E2E8F0" stroke-width="2.5" stroke-dasharray="10 10" class="conveyor-belt">\n'
+        '        <animate attributeName="stroke-dashoffset" from="40" to="0" dur="1.6s" repeatCount="indefinite"/>\n'
+        "      </line>\n"
+        "    </g>"
+    )
+
+    # Layer 1: Isometric stations
+    st_parts: list[str] = ['    <g class="scene-layer" data-depth="1">']
+    for i, (name, role, c_top, c_left, c_right, height) in enumerate(stations):
+        sx = 62.0 + i * 110.0
+        st_parts.append(
+            "      " + _iso_prism(sx, 0.0, height / 2.0 + 2.0, 68.0, 56.0, height,
+                                  top_fill=c_top, left_fill=c_left, right_fill=c_right, ox=ox, oy=oy)
+        )
+        # Status beacon on top
+        top_pt = _iso(sx, 0.0, height + 6.0, ox, oy)
+        st_parts.append(
+            f'      <circle cx="{top_pt[0]}" cy="{top_pt[1]}" r="4.5" fill="#FFFFFF" stroke="{c_right}" stroke-width="1.5">'
+            f'<animate attributeName="opacity" values="0.45;1;0.45" dur="1.8s" begin="{i * 0.3:.1f}s" repeatCount="indefinite"/>'
+            "</circle>"
+        )
+        # Overhead label card
+        lbl_x = top_pt[0]
+        lbl_y = max(92.0, top_pt[1] - 58.0) if i % 2 == 0 else min(414.0, top_pt[1] + 92.0)
+        st_parts.append(
+            f'      <line x1="{top_pt[0]}" y1="{top_pt[1]}" x2="{lbl_x:.1f}" y2="{lbl_y:.1f}" class="sf-leader"/>'
+            f'      <rect x="{lbl_x - 58:.1f}" y="{lbl_y - 16:.1f}" width="116" height="32" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>'
+            f'      <text x="{lbl_x:.1f}" y="{lbl_y - 2:.1f}" text-anchor="middle" class="sf-label">{_esc(name)}</text>'
+            f'      <text x="{lbl_x:.1f}" y="{lbl_y + 11:.1f}" text-anchor="middle" class="sf-mono">{_esc(role)}</text>'
+        )
+    st_parts.append("    </g>")
+    parts.append("\n".join(st_parts))
+
+    # Layer 2: Moving Work-Order packets gliding along the conveyor
+    pkt_parts: list[str] = ['    <g class="scene-layer" data-depth="2">']
+    for j, (color, delay) in enumerate((("#0EA5E9", "0s"), ("#10B981", "1.4s"), ("#F59E0B", "2.8s"))):
+        pkt_parts.append(
+            f'      <g transform="translate({p_start[0]}, {p_start[1]})">'
+            f'<rect x="-9" y="-9" width="18" height="14" rx="3" fill="{color}" stroke="#0F172A" stroke-width="1.2"/>'
+            f'<animateTransform attributeName="transform" type="translate" '
+            f'from="{p_start[0]} {p_start[1]}" to="{p_end[0]} {p_end[1]}" '
+            f'dur="4.2s" begin="{delay}" repeatCount="indefinite"/>'
+            "</g>"
+        )
+    pkt_parts.append("    </g>")
+    parts.append("\n".join(pkt_parts))
+
+    css = (
+        "    @keyframes beltMove { to { stroke-dashoffset: -40; } }\n"
+        "    .conveyor-belt { animation: beltMove 1.6s linear infinite; }"
+    )
+    return _svg_shell(
+        skill="factory-skill",
+        sentence=sentence,
+        badge="FACTORY LINE",
+        subtitle="AUTONOMOUS SOFTWARE FACTORY // INTAKE -> NEON -> HELIUM/CARBON -> BRAKES -> RECEIPT",
+        css_extra=css,
+        defs_extra="",
+        body="\n".join(parts),
+        footer_right="STATIONS: 5 // RECEIPT: V2.0 // MODE: 3D",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Skill 4: machine (3D)
+# ---------------------------------------------------------------------------
+
+def _render_machine_svg(sentence: str) -> str:
+    # Extract torque/RPM if present in sentence
+    torque = "48 N·m"
+    rpm = "1200 RPM"
+    m_torque = re.search(r"(\d+(?:\.\d+)?)\s*(?:nm|n·m|n-m)", sentence, re.IGNORECASE)
+    if m_torque:
+        torque = f"{m_torque.group(1)} N·m"
+    m_rpm = re.search(r"(\d+(?:\.\d+)?)\s*rpm", sentence, re.IGNORECASE)
+    if m_rpm:
+        rpm = f"{m_rpm.group(1)} RPM"
+
+    gear1 = _gear_path(255.0, 265.0, 68.0, 54.0, 14)
+    gear2 = _gear_path(372.0, 265.0, 48.0, 36.0, 10)
+
+    body = f'''    <g class="scene-layer" data-depth="0">
+      <!-- Cutaway machine housing -->
+      <path d="M 108 158 L 468 158 L 494 184 L 494 374 L 108 374 Z" fill="#E2E8F0" stroke="#334155" stroke-width="2"/>
+      <rect x="128" y="176" width="346" height="178" rx="8" fill="#0F172A" stroke="#475569" stroke-width="1.5"/>
+      <!-- Cutaway cross-hatch trim -->
+      <line x1="112" y1="168" x2="124" y2="158" stroke="#64748B" stroke-width="1.5"/>
+      <line x1="112" y1="184" x2="128" y2="170" stroke="#64748B" stroke-width="1.5"/>
+      <line x1="472" y1="374" x2="494" y2="352" stroke="#64748B" stroke-width="1.5"/>
+    </g>
+    <g class="scene-layer" data-depth="1">
+      <!-- Drive gear (clockwise) -->
+      <g class="gear-cw">
+        <path d="{gear1}" fill="#38BDF8" stroke="#0369A1" stroke-width="1.6"/>
+        <circle cx="255" cy="265" r="24" fill="#E0F2FE" stroke="#0369A1" stroke-width="1.5"/>
+        <circle cx="255" cy="265" r="9" fill="#0F172A"/>
+        <line x1="255" y1="241" x2="255" y2="289" stroke="#0369A1" stroke-width="2"/>
+        <line x1="231" y1="265" x2="279" y2="265" stroke="#0369A1" stroke-width="2"/>
+        <animateTransform attributeName="transform" type="rotate" from="0 255 265" to="360 255 265" dur="5.6s" repeatCount="indefinite"/>
+      </g>
+      <!-- Driven gear (counter-clockwise, ratio 14:10) -->
+      <g class="gear-ccw">
+        <path d="{gear2}" fill="#F59E0B" stroke="#B45309" stroke-width="1.6"/>
+        <circle cx="372" cy="265" r="16" fill="#FEF3C7" stroke="#B45309" stroke-width="1.5"/>
+        <circle cx="372" cy="265" r="7" fill="#0F172A"/>
+        <line x1="372" y1="249" x2="372" y2="281" stroke="#B45309" stroke-width="2"/>
+        <animateTransform attributeName="transform" type="rotate" from="360 372 265" to="0 372 265" dur="4.0s" repeatCount="indefinite"/>
+      </g>
+    </g>
+    <g class="scene-layer" data-depth="2">
+      <!-- Reciprocating piston & shaft assembly -->
+      <rect x="352" y="102" width="40" height="68" rx="4" fill="#CBD5E1" stroke="#334155" stroke-width="1.5"/>
+      <g class="piston-stroke">
+        <rect x="358" y="114" width="28" height="24" rx="2" fill="#10B981" stroke="#065F46" stroke-width="1.4"/>
+        <line x1="372" y1="138" x2="372" y2="232" stroke="#94A3B8" stroke-width="6" stroke-linecap="round"/>
+        <circle cx="372" cy="232" r="5" fill="#F8FAFC" stroke="#0F172A" stroke-width="1.4"/>
+        <animateTransform attributeName="transform" type="translate" values="0 0; 0 22; 0 0" dur="2.0s" repeatCount="indefinite"/>
+      </g>
+    </g>
+    <g class="scene-layer" data-depth="3">
+      <!-- Engineering tolerance & torque annotations -->
+      <line x1="108" y1="398" x2="494" y2="398" stroke="#475569" stroke-width="1"/>
+      <line x1="108" y1="391" x2="108" y2="405" stroke="#475569" stroke-width="1"/>
+      <line x1="494" y1="391" x2="494" y2="405" stroke="#475569" stroke-width="1"/>
+      <rect x="255" y="388" width="92" height="18" rx="3" fill="#FAFBFC"/>
+      <text x="301" y="401" text-anchor="middle" class="sf-mono">142.0 ±0.02 mm</text>
+
+      <rect x="526" y="128" width="236" height="58" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>
+      <rect x="526" y="128" width="5" height="58" rx="2" fill="#0284C7"/>
+      <text x="540" y="149" class="sf-label">GEAR RATIO 1.40 : 1</text>
+      <text x="540" y="166" class="sf-mono">DRIVE Z=14 // DRIVEN Z=10</text>
+      <text x="540" y="179" class="sf-mono">BACKLASH TOLERANCE ±0.02 mm</text>
+
+      <rect x="526" y="204" width="236" height="58" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>
+      <rect x="526" y="204" width="5" height="58" rx="2" fill="#D97706"/>
+      <text x="540" y="225" class="sf-label">TORQUE &amp; KINEMATICS</text>
+      <text x="540" y="242" class="sf-mono">RATED TORQUE: {_esc(torque)}</text>
+      <text x="540" y="255" class="sf-mono">SHAFT SPEED: {_esc(rpm)}</text>
+
+      <rect x="526" y="280" width="236" height="58" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>
+      <rect x="526" y="280" width="5" height="58" rx="2" fill="#059669"/>
+      <text x="540" y="301" class="sf-label">RECIPROCATING PISTON</text>
+      <text x="540" y="318" class="sf-mono">STROKE: 22.0 mm LINEAR</text>
+      <text x="540" y="331" class="sf-mono">HOUSING: CUTAWAY WATERTIGHT</text>
+    </g>'''
+
+    css = (
+        "    @keyframes pistonPulse { 0%, 100% { filter: brightness(1); } 50% { filter: brightness(1.08); } }\n"
+        "    .piston-stroke { animation: pistonPulse 2.0s ease-in-out infinite; }"
+    )
+    return _svg_shell(
+        skill="machine",
+        sentence=sentence,
+        badge="3D MACHINE",
+        subtitle="KINEMATIC CUTAWAY // MESHED SPUR GEARS + RECIPROCATING PISTON",
+        css_extra=css,
+        defs_extra="",
+        body=body,
+        footer_right=f"TORQUE: {torque} // TOL: ±0.02mm // MODE: 3D",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Skill 5: tinycharts (2D isometric)
+# ---------------------------------------------------------------------------
+
+def _extract_chart_series(sentence: str) -> tuple[list[tuple[str, float]], str]:
+    """Extract (label, value) pairs and optional unit from the sentence, or deterministic fallback."""
+    labeled = _LABELED_NUM_RE.findall(sentence)
+    series: list[tuple[str, float]] = []
+    unit = ""
+
+    if len(labeled) >= 2:
+        for lbl, num_s, u in labeled[:7]:
+            if lbl.lower() in _STOPWORDS:
+                continue
+            val = float(num_s)
+            if val >= 0:
+                series.append((lbl[:10].upper(), val))
+                if u and not unit:
+                    unit = u
+
+    if len(series) < 2:
+        series = []
+        raw_nums = _NUMBER_RE.findall(sentence)
+        for idx, (num_s, u) in enumerate(raw_nums[:7], start=1):
+            val = float(num_s)
+            if val >= 0:
+                series.append((f"S{idx}", val))
+                if u and not unit:
+                    unit = u
+
+    if len(series) < 2:
+        digest = hashlib.sha256(sentence.encode("utf-8")).digest()
+        series = [(f"Q{i + 1}", float(18 + (digest[i] % 78))) for i in range(5)]
+        unit = "pts"
+
+    return series, unit
+
+
+def _render_tinycharts_svg(sentence: str) -> str:
+    series, unit = _extract_chart_series(sentence)
+    max_val = max(v for _, v in series) or 1.0
+    nice_max = max(1.0, math.ceil(max_val / 10.0) * 10.0 if max_val >= 10 else math.ceil(max_val))
+
+    palette = (
+        ("#38BDF8", "#0284C7", "#0369A1"),
+        ("#34D399", "#059669", "#047857"),
+        ("#818CF8", "#4F46E5", "#3730A3"),
+        ("#FBBF24", "#D97706", "#B45309"),
+        ("#FB7185", "#E11D48", "#9F1239"),
+        ("#2DD4BF", "#0D9488", "#115E59"),
+        ("#A78BFA", "#7C3AED", "#5B21B6"),
+    )
+
+    chart_left, chart_right = 92.0, 738.0
+    chart_top, chart_bottom = 112.0, 384.0
+    chart_h = chart_bottom - chart_top
+
+    parts: list[str] = ['    <g class="scene-layer" data-depth="0">']
+    # Crisp Y-axis gridlines & tick labels
+    for step in range(5):
+        frac = step / 4.0
+        gy = chart_bottom - frac * chart_h
+        tick_val = nice_max * frac
+        tick_lbl = f"{tick_val:.0f}" if tick_val == int(tick_val) else f"{tick_val:.1f}"
+        parts.append(
+            f'      <line x1="{chart_left:.1f}" y1="{gy:.1f}" x2="{chart_right:.1f}" y2="{gy:.1f}" '
+            'stroke="#E2E8F0" stroke-width="1"/>'
+            f'      <text x="{chart_left - 10:.1f}" y="{gy + 4:.1f}" text-anchor="end" class="sf-mono">{_esc(tick_lbl)}</text>'
+        )
+    parts.append(
+        f'      <line x1="{chart_left:.1f}" y1="{chart_top:.1f}" x2="{chart_left:.1f}" y2="{chart_bottom:.1f}" stroke="#334155" stroke-width="1.4"/>'
+        f'      <line x1="{chart_left:.1f}" y1="{chart_bottom:.1f}" x2="{chart_right:.1f}" y2="{chart_bottom:.1f}" stroke="#334155" stroke-width="1.4"/>'
+        "    </g>"
+    )
+
+    n = len(series)
+    slot_w = (chart_right - chart_left - 40.0) / max(1, n)
+    bar_w = min(56.0, slot_w * 0.56)
+    depth_dx, depth_dy = 14.0, -9.0
+
+    spark_pts: list[tuple[float, float]] = []
+    bar_layer: list[str] = ['    <g class="scene-layer" data-depth="1">']
+    for i, (label, val) in enumerate(series):
+        c_top, c_front, c_side = palette[i % len(palette)]
+        h = max(6.0, (val / nice_max) * (chart_h - 14.0))
+        x = chart_left + 28.0 + i * slot_w + (slot_w - bar_w) / 2.0
+        y = chart_bottom - h
+        val_txt = f"{val:.0f}" if val == int(val) else f"{val:.1f}"
+        if unit:
+            val_txt = f"{val_txt}{unit}"
+
+        # Front face, side extrusion face, top diamond face
+        front = f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{h:.1f}" fill="{c_front}" stroke="#0F172A" stroke-width="1"/>'
+        side = (
+            f'<polygon points="{x + bar_w:.1f},{y:.1f} {x + bar_w + depth_dx:.1f},{y + depth_dy:.1f} '
+            f'{x + bar_w + depth_dx:.1f},{chart_bottom + depth_dy:.1f} {x + bar_w:.1f},{chart_bottom:.1f}" '
+            f'fill="{c_side}" stroke="#0F172A" stroke-width="1"/>'
+        )
+        top = (
+            f'<polygon points="{x:.1f},{y:.1f} {x + depth_dx:.1f},{y + depth_dy:.1f} '
+            f'{x + bar_w + depth_dx:.1f},{y + depth_dy:.1f} {x + bar_w:.1f},{y:.1f}" '
+            f'fill="{c_top}" stroke="#0F172A" stroke-width="1"/>'
+        )
+        spark_pts.append((x + bar_w / 2.0 + depth_dx / 2.0, y + depth_dy - 6.0))
+        bar_layer.append(
+            f'      <g class="bar-rise" style="animation-delay:{i * 0.08:.2f}s">'
+            f"{side}{front}{top}"
+            f'<animateTransform attributeName="transform" type="translate" from="0 18" to="0 0" dur="0.7s" begin="{i * 0.08:.2f}s" fill="freeze"/>'
+            f'<text x="{x + bar_w / 2.0 + 4:.1f}" y="{y + depth_dy - 10:.1f}" text-anchor="middle" class="sf-label">{_esc(val_txt)}</text>'
+            f'<text x="{x + bar_w / 2.0:.1f}" y="{chart_bottom + 20:.1f}" text-anchor="middle" class="sf-mono">{_esc(label)}</text>'
+            "</g>"
+        )
+    bar_layer.append("    </g>")
+    parts.append("\n".join(bar_layer))
+
+    # Layer 2: Crisp animated trend sparkline overlay
+    spark_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in spark_pts)
+    spark_dots = "".join(
+        f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4" fill="#FFFFFF" stroke="#0F172A" stroke-width="2"/>'
+        for px, py in spark_pts
+    )
+    parts.append(
+        '    <g class="scene-layer" data-depth="2">\n'
+        f'      <polyline points="{spark_str}" fill="none" stroke="#0F172A" stroke-width="2" '
+        'stroke-dasharray="900" stroke-dashoffset="0" class="spark-draw">\n'
+        '        <animate attributeName="stroke-dashoffset" from="900" to="0" dur="1.4s" fill="freeze"/>\n'
+        "      </polyline>\n"
+        f"      {spark_dots}\n"
+        "    </g>"
+    )
+
+    css = (
+        "    @keyframes barFade { from { opacity: 0.25; } to { opacity: 1; } }\n"
+        "    .bar-rise { animation: barFade 0.7s ease-out both; }"
+    )
+    return _svg_shell(
+        skill="tinycharts",
+        sentence=sentence,
+        badge="TINYCHARTS",
+        subtitle=f"ISOMETRIC DATA VISUALIZATION // {n} SERIES POINTS // EXACT LABELS",
+        css_extra=css,
+        defs_extra="",
+        body="\n".join(parts),
+        footer_right=f"SERIES: {n} // UNIT: {unit or 'RAW'} // MODE: 2D-ISO",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Skill 6: seecode (2D isometric)
+# ---------------------------------------------------------------------------
+
+def _extract_code_nodes(sentence: str) -> list[str]:
+    words = re.findall(r"[A-Za-z][A-Za-z0-9_.\-]{1,18}", sentence)
+    nodes: list[str] = []
+    seen: set[str] = set()
+    for w in words:
+        low = w.lower().strip("._-")
+        if not low or low in _STOPWORDS or low in seen or len(low) < 2:
+            continue
+        seen.add(low)
+        nodes.append(low[:14])
+        if len(nodes) >= 6:
+            break
+    defaults = ["cli", "router", "engine", "gates", "ledger", "proof"]
+    for d in defaults:
+        if len(nodes) >= 6:
+            break
+        if d not in seen:
+            nodes.append(d)
+            seen.add(d)
+    return nodes[:6]
+
+
+def _render_seecode_svg(sentence: str) -> str:
+    nodes = _extract_code_nodes(sentence)
+    planes = [
+        ("LAYER 01 // ENTRY & ROUTING", 128.0, "#E0F2FE", "#0284C7", nodes[0:2]),
+        ("LAYER 02 // CORE EXECUTION", 242.0, "#ECFDF5", "#059669", nodes[2:4]),
+        ("LAYER 03 // STATE & VERIFY", 356.0, "#FEF3C7", "#D97706", nodes[4:6]),
+    ]
+
+    node_centers: list[tuple[float, float]] = []
+    parts: list[str] = []
+
+    for p_idx, (plane_title, py, fill, stroke, plane_nodes) in enumerate(planes):
+        # Skewed isometric plane slab
+        slab = f"96,{py - 28:.1f} 676,{py - 28:.1f} 718,{py + 32:.1f} 138,{py + 32:.1f}"
+        layer_items = [
+            f'    <g class="scene-layer" data-depth="{p_idx}">',
+            f'      <polygon points="{slab}" fill="{fill}" stroke="{stroke}" stroke-width="1.4" opacity="0.92"/>',
+            f'      <text x="120" y="{py - 12:.1f}" class="sf-mono">{_esc(plane_title)}</text>',
+        ]
+        for n_idx, mod_name in enumerate(plane_nodes):
+            nx = 278.0 + n_idx * 224.0 + p_idx * 14.0
+            ny = py + 4.0
+            node_centers.append((nx, ny))
+            layer_items.append(
+                f'      <rect x="{nx - 70:.1f}" y="{ny - 18:.1f}" width="140" height="36" rx="6" '
+                f'fill="#FFFFFF" stroke="{stroke}" stroke-width="1.8"/>'
+                f'      <circle cx="{nx - 54:.1f}" cy="{ny:.1f}" r="5" fill="{stroke}"/>'
+                f'      <text x="{nx + 6:.1f}" y="{ny + 4:.1f}" text-anchor="middle" class="sf-label">{_esc(mod_name)}</text>'
+            )
+        layer_items.append("    </g>")
+        parts.append("\n".join(layer_items))
+
+    # Layer 3: Directed call-graph edges + animated data packets
+    edges = [(0, 1), (0, 2), (1, 3), (2, 3), (2, 4), (3, 5), (4, 5)]
+    edge_items: list[str] = ['    <g class="scene-layer" data-depth="3">']
+    for e_idx, (u, v) in enumerate(edges):
+        x1, y1 = node_centers[u]
+        x2, y2 = node_centers[v]
+        mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0 - 10.0
+        edge_items.append(
+            f'      <path d="M {x1:.1f} {y1:.1f} Q {mx:.1f} {my:.1f} {x2:.1f} {y2:.1f}" '
+            'fill="none" stroke="#334155" stroke-width="1.6" stroke-dasharray="6 4" class="packet-edge">'
+            f'<animate attributeName="stroke-dashoffset" from="30" to="0" dur="1.5s" repeatCount="indefinite"/>'
+            "</path>"
+        )
+        edge_items.append(
+            f'      <circle r="4.2" fill="#0F172A">'
+            f'<animate attributeName="cx" values="{x1:.1f};{mx:.1f};{x2:.1f}" dur="2.1s" begin="{e_idx * 0.25:.2f}s" repeatCount="indefinite"/>'
+            f'<animate attributeName="cy" values="{y1:.1f};{my:.1f};{y2:.1f}" dur="2.1s" begin="{e_idx * 0.25:.2f}s" repeatCount="indefinite"/>'
+            "</circle>"
+        )
+    edge_items.append("    </g>")
+    parts.append("\n".join(edge_items))
+
+    css = (
+        "    @keyframes packetFlow { to { stroke-dashoffset: -30; } }\n"
+        "    .packet-edge { animation: packetFlow 1.5s linear infinite; }"
+    )
+    return _svg_shell(
+        skill="seecode",
+        sentence=sentence,
+        badge="SEECODE",
+        subtitle="3D-LAYERED CODE ARCHITECTURE & CALL GRAPH // LIVE DATA PACKETS",
+        css_extra=css,
+        defs_extra="",
+        body="\n".join(parts),
+        footer_right=f"MODULES: {len(nodes)} // EDGES: {len(edges)} // MODE: 2D-ISO",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Skill 7: anima (3D)
+# ---------------------------------------------------------------------------
+
+def _render_anima_svg(sentence: str) -> str:
+    low = sentence.lower()
+    if any(k in low for k in ("mitosis", "meiosis", "division")):
+        mode_sub = "CELLULAR MITOSIS // SPINDLE & CHROMATID SEPARATION"
+        phases = ("01 PROPHASE", "02 METAPHASE", "03 ANAPHASE", "04 TELOPHASE")
+    elif any(k in low for k in ("neuron", "neural", "spike", "synapse")):
+        mode_sub = "NEURAL ACTION POTENTIAL // AXON DEPOLARIZATION WAVE"
+        phases = ("01 RESTING -70mV", "02 DEPOLARIZE +40mV", "03 REPOLARIZE", "04 SYNAPTIC RELEASE")
+    else:
+        mode_sub = "DNA DOUBLE HELIX // BASE-PAIR UNWINDING & REPLICATION"
+        phases = ("01 HELICASE UNWIND", "02 BASE PAIRING A-T/G-C", "03 LEADING STRAND", "04 PROOFREAD")
+
+    # Render an animated 3D-projected double helix with depth-sorted beads & rungs
+    steps = 12
+    strand_a_pts: list[tuple[float, float]] = []
+    strand_b_pts: list[tuple[float, float]] = []
+    rungs: list[str] = []
+    beads: list[str] = []
+
+    pair_colors = ("#0EA5E9", "#10B981", "#F59E0B", "#EC4899")
+    for i in range(steps):
+        x = 112.0 + i * 38.0
+        angle = i * 0.58
+        amp = 62.0
+        ya = 252.0 + math.sin(angle) * amp
+        yb = 252.0 - math.sin(angle) * amp
+        strand_a_pts.append((x, ya))
+        strand_b_pts.append((x, yb))
+        depth_scale = 0.78 + 0.28 * ((math.cos(angle) + 1.0) / 2.0)
+        r_a = round(8.5 * depth_scale, 1)
+        r_b = round(8.5 * (1.84 - depth_scale), 1)
+        col = pair_colors[i % len(pair_colors)]
+
+        rungs.append(
+            f'      <line x1="{x:.1f}" y1="{ya:.1f}" x2="{x:.1f}" y2="{yb:.1f}" '
+            f'stroke="{col}" stroke-width="3.2" stroke-linecap="round" opacity="0.85">'
+            f'<animate attributeName="opacity" values="0.45;1;0.45" dur="2.6s" begin="{i * 0.16:.2f}s" repeatCount="indefinite"/>'
+            "</line>"
+        )
+        beads.append(
+            f'      <circle cx="{x:.1f}" cy="{ya:.1f}" r="{r_a}" fill="#0284C7" stroke="#0F172A" stroke-width="1.2">'
+            f'<animate attributeName="cy" values="{ya:.1f};{yb:.1f};{ya:.1f}" dur="4.8s" begin="{i * 0.12:.2f}s" repeatCount="indefinite"/>'
+            "</circle>"
+            f'      <circle cx="{x:.1f}" cy="{yb:.1f}" r="{r_b}" fill="#E11D48" stroke="#0F172A" stroke-width="1.2">'
+            f'<animate attributeName="cy" values="{yb:.1f};{ya:.1f};{yb:.1f}" dur="4.8s" begin="{i * 0.12:.2f}s" repeatCount="indefinite"/>'
+            "</circle>"
+        )
+
+    phase_cards: list[str] = []
+    for p_i, phase in enumerate(phases):
+        py = 114 + p_i * 78
+        col = pair_colors[p_i % len(pair_colors)]
+        phase_cards.append(
+            f'      <rect x="576" y="{py}" width="186" height="54" rx="5" fill="#FFFFFF" stroke="#CBD5E1"/>'
+            f'      <rect x="576" y="{py}" width="5" height="54" rx="2" fill="{col}"/>'
+            f'      <circle cx="596" cy="{py + 27}" r="5" fill="{col}" class="phase-dot">'
+            f'<animate attributeName="opacity" values="0.3;1;0.3" dur="3.2s" begin="{p_i * 0.8:.1f}s" repeatCount="indefinite"/>'
+            "</circle>"
+            f'      <text x="610" y="{py + 24}" class="sf-label">{_esc(phase)}</text>'
+            f'      <text x="610" y="{py + 40}" class="sf-mono">KEYFRAME STAGE {p_i + 1}/4</text>'
+        )
+
+    body = (
+        '    <g class="scene-layer" data-depth="0">\n'
+        f'      <polyline points="{_pts(strand_a_pts)}" fill="none" stroke="#94A3B8" stroke-width="2" stroke-dasharray="6 4"/>\n'
+        f'      <polyline points="{_pts(strand_b_pts)}" fill="none" stroke="#94A3B8" stroke-width="2" stroke-dasharray="6 4"/>\n'
+        "    </g>\n"
+        '    <g class="scene-layer" data-depth="1">\n'
+        + "\n".join(rungs) + "\n"
+        "    </g>\n"
+        '    <g class="scene-layer" data-depth="2">\n'
+        + "\n".join(beads) + "\n"
+        "    </g>\n"
+        '    <g class="scene-layer" data-depth="3">\n'
+        + "\n".join(phase_cards) + "\n"
+        "    </g>"
+    )
+
+    css = (
+        "    @keyframes phasePulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.12); } }\n"
+        "    .phase-dot { transform-box: fill-box; transform-origin: center; animation: phasePulse 3.2s ease-in-out infinite; }"
+    )
+    return _svg_shell(
+        skill="anima",
+        sentence=sentence,
+        badge="3D ANIMA",
+        subtitle=mode_sub,
+        css_extra=css,
+        defs_extra="",
+        body=body,
+        footer_right="PHASES: 4 // HELIX: WATERTIGHT // MODE: 3D",
+    )
+
+
+_SVG_RENDERERS = {
+    "teardown": _render_teardown_svg,
+    "anatomy": _render_anatomy_svg,
+    "factory-skill": _render_factory_svg,
+    "machine": _render_machine_svg,
+    "tinycharts": _render_tinycharts_svg,
+    "seecode": _render_seecode_svg,
+    "anima": _render_anima_svg,
+}
+
+
+# ---------------------------------------------------------------------------
+# Offline-safety, HTML5 viewer, and receipt verification
+# ---------------------------------------------------------------------------
+
+def _check_offline_safe(svg: str, html_doc: str) -> tuple[bool, list[str]]:
+    """Reject any external http:// or https:// URLs except the SVG XML namespace."""
+    violations: list[str] = []
+    for label, blob in (("svg", svg), ("html", html_doc)):
+        for match in _URL_RE.finditer(blob):
+            url = match.group(0).rstrip(".,;:")
+            if url not in _ALLOWED_XML_URLS:
+                violations.append(f"external URL forbidden in {label}: {url}")
+    return len(violations) == 0, violations
+
+
+def _build_html_viewer(
+    *,
+    skill: str,
+    sentence: str,
+    svg: str,
+    svg_sha256: str,
+    is_3d: bool,
+    mesh_contract: dict[str, Any] | None,
+    verdict: str,
+) -> str:
+    safe_title = _esc(_short_title(sentence, 72))
+    safe_sentence = _esc(sentence)
+    safe_skill = _esc(skill)
+    safe_verdict = _esc(verdict.upper())
+
+    if is_3d and mesh_contract is not None:
+        st = mesh_contract["stats"]
+        mesh_rows = (
+            f"<tr><th>Watertight 3D</th><td>{'YES' if st['watertight'] else 'NO'}</td></tr>"
+            f"<tr><th>Vertices</th><td>{st['vertices']}</td></tr>"
+            f"<tr><th>Triangles</th><td>{st['triangles']}</td></tr>"
+            f"<tr><th>Volume</th><td>{st['volume']}</td></tr>"
+            f"<tr><th>Bounding Box</th><td>{_esc(str(st['bbox']))}</td></tr>"
+        )
+    else:
+        mesh_rows = "<tr><th>3D Mesh</th><td>N/A (2D isometric skill)</td></tr>"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Rattle Scene // {safe_skill} // {safe_title}</title>
+  <style>
+    :root {{
+      --bg: #f4f6f9;
+      --card: #ffffff;
+      --ink: #0f172a;
+      --muted: #475569;
+      --border: #cbd5e1;
+      --accent: #0284c7;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--ink);
+      font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    }}
+    .shell {{
+      max-width: 1120px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 1fr 300px;
+      gap: 16px;
+      align-items: start;
+    }}
+    @media (max-width: 920px) {{
+      .shell {{ grid-template-columns: 1fr; }}
+    }}
+    .panel {{
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+    }}
+    .stage svg {{
+      width: 100%;
+      height: auto;
+      display: block;
+    }}
+    .controls {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }}
+    .controls label {{
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }}
+    button {{
+      background: var(--ink);
+      color: #ffffff;
+      border: none;
+      border-radius: 5px;
+      padding: 7px 12px;
+      font: 600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      cursor: pointer;
+    }}
+    button.secondary {{
+      background: #e2e8f0;
+      color: var(--ink);
+    }}
+    h2 {{
+      margin: 0 0 8px 0;
+      font-size: 13px;
+      letter-spacing: 0.4px;
+      text-transform: uppercase;
+      color: var(--muted);
+    }}
+    .prompt {{
+      font-size: 13px;
+      margin: 0 0 12px 0;
+      word-break: break-word;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }}
+    th, td {{
+      text-align: left;
+      padding: 6px 4px;
+      border-bottom: 1px solid #e2e8f0;
+      vertical-align: top;
+      word-break: break-all;
+    }}
+    th {{ color: var(--muted); width: 42%; }}
+    .badge {{
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: #0f172a;
+      color: #ffffff;
+      font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }}
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <section class="panel">
+      <div class="stage" id="stage">{svg}</div>
+      <div class="controls">
+        <label for="explode-slider">
+          Explode / Layer Offset
+          <input id="explode-slider" type="range" min="0" max="100" value="0"/>
+          <span id="explode-val">0%</span>
+        </label>
+        <button id="toggle-anim" type="button">Pause Animation</button>
+        <button id="reset-view" class="secondary" type="button">Reset</button>
+      </div>
+    </section>
+    <aside class="panel">
+      <h2>Scene Receipt &amp; Mesh Stats</h2>
+      <p class="prompt">{safe_sentence}</p>
+      <table>
+        <tr><th>Skill</th><td><span class="badge">{safe_skill}</span></td></tr>
+        <tr><th>Verdict</th><td>{safe_verdict}</td></tr>
+        <tr><th>Offline-Safe</th><td>TRUE (ZERO-CDN)</td></tr>
+        {mesh_rows}
+        <tr><th>SVG SHA-256</th><td>{_esc(svg_sha256)}</td></tr>
+      </table>
+    </aside>
+  </main>
+  <script>
+    (function () {{
+      var svg = document.querySelector("#stage svg");
+      var slider = document.getElementById("explode-slider");
+      var valLabel = document.getElementById("explode-val");
+      var toggleBtn = document.getElementById("toggle-anim");
+      var resetBtn = document.getElementById("reset-view");
+      var paused = false;
+
+      function applyExplode(pct) {{
+        valLabel.textContent = pct + "%";
+        if (!svg) return;
+        var layers = svg.querySelectorAll(".scene-layer");
+        for (var i = 0; i < layers.length; i++) {{
+          var depth = parseFloat(layers[i].getAttribute("data-depth") || "0");
+          var dy = -depth * (pct / 100) * 18;
+          layers[i].style.transform = "translateY(" + dy.toFixed(1) + "px)";
+        }}
+      }}
+
+      slider.addEventListener("input", function () {{
+        applyExplode(parseInt(slider.value, 10) || 0);
+      }});
+
+      toggleBtn.addEventListener("click", function () {{
+        paused = !paused;
+        if (svg) {{
+          svg.classList.toggle("paused", paused);
+          if (paused && typeof svg.pauseAnimations === "function") svg.pauseAnimations();
+          if (!paused && typeof svg.unpauseAnimations === "function") svg.unpauseAnimations();
+        }}
+        toggleBtn.textContent = paused ? "Resume Animation" : "Pause Animation";
+      }});
+
+      resetBtn.addEventListener("click", function () {{
+        slider.value = "0";
+        applyExplode(0);
+        if (paused) toggleBtn.click();
+      }});
+    }})();
+  </script>
+</body>
+</html>
+"""
+
+
+def _scene_is_win(
+    *,
+    is_3d: bool,
+    animated: bool,
+    offline_safe: bool,
+    svg_valid_xml: bool,
+    mesh_watertight: bool | None,
+    mesh_volume_positive: bool,
+    mesh_triangles: int | None,
+    triangle_budget: int = SCENE_TRIANGLE_BUDGET,
+) -> bool:
+    """Python mirror of the Rattle verdict core ``scene_is_win`` in rattle-scene/src/lib.rt."""
+    if not (animated and offline_safe and svg_valid_xml):
+        return False
+    if is_3d:
+        return bool(
+            mesh_watertight is True
+            and mesh_volume_positive
+            and mesh_triangles is not None
+            and 0 < mesh_triangles <= triangle_budget
+        )
+    return True
+
+
+def render_scene(
+    sentence: str,
+    *,
+    skill: str = "",
+    out_dir: Path | None = None,
+    signing_key: str = "",
+) -> dict[str, Any]:
+    """Render a one-sentence prompt into an animated SVG, offline HTML5 viewer,
+    watertight 3D mesh stats (when 3D), and an offline-verifiable SHA-256 receipt.
+    """
+    if not isinstance(sentence, str) or not sentence.strip():
+        raise ValueError("sentence must be a non-empty string")
+
+    resolved_skill = _normalize_skill(skill) if skill.strip() else route_skill(sentence)
+    is_3d = _SKILL_IS_3D[resolved_skill]
+
+    svg = _SVG_RENDERERS[resolved_skill](sentence)
+
+    # Verify SVG is valid XML and animated
+    svg_valid_xml = True
+    try:
+        ET.fromstring(svg)
+    except ET.ParseError:
+        svg_valid_xml = False
+    animated = bool(_ANIM_TAG_RE.search(svg))
+
+    # Construct and contract-check watertight 3D mesh for 3D skills
+    mesh_contract: dict[str, Any] | None = None
+    mesh_watertight: bool | None = None
+    mesh_triangles: int | None = None
+    mesh_volume_positive = False
+
+    if is_3d:
+        mesh = _build_skill_mesh(resolved_skill)
+        assert mesh is not None
+        mesh_contract = check_mesh_contract(mesh, max_triangles=SCENE_TRIANGLE_BUDGET)
+        stats = mesh_contract["stats"]
+        mesh_watertight = bool(stats["watertight"])
+        mesh_triangles = int(stats["triangles"])
+        mesh_volume_positive = float(stats["volume"]) > 0.0
+
+    svg_sha256 = _sha256_bytes(svg.encode("utf-8"))
+
+    # Preliminary verdict for display inside HTML viewer, then verify offline safety on final HTML
+    prelim_win = _scene_is_win(
+        is_3d=is_3d,
+        animated=animated,
+        offline_safe=True,
+        svg_valid_xml=svg_valid_xml,
+        mesh_watertight=mesh_watertight,
+        mesh_volume_positive=mesh_volume_positive,
+        mesh_triangles=mesh_triangles,
+    )
+    html_doc = _build_html_viewer(
+        skill=resolved_skill,
+        sentence=sentence,
+        svg=svg,
+        svg_sha256=svg_sha256,
+        is_3d=is_3d,
+        mesh_contract=mesh_contract,
+        verdict="win" if prelim_win else "rejected",
+    )
+    offline_safe, _ = _check_offline_safe(svg, html_doc)
+
+    win = _scene_is_win(
+        is_3d=is_3d,
+        animated=animated,
+        offline_safe=offline_safe,
+        svg_valid_xml=svg_valid_xml,
+        mesh_watertight=mesh_watertight,
+        mesh_volume_positive=mesh_volume_positive,
+        mesh_triangles=mesh_triangles,
+    )
+    verdict = "win" if win else "rejected"
+    html_sha256 = _sha256_bytes(html_doc.encode("utf-8"))
+
+    payload: dict[str, Any] = {
+        "schema_version": SCENE_SCHEMA_VERSION,
+        "tool": "rattle-scene",
+        "skill": resolved_skill,
+        "sentence": sentence,
+        "is_3d": is_3d,
+        "animated": animated,
+        "offline_safe": offline_safe,
+        "svg_sha256": svg_sha256,
+        "html_sha256": html_sha256,
+        "mesh_watertight": mesh_watertight,
+        "mesh_triangles": mesh_triangles,
+        "verdict": verdict,
+    }
+    canonical = _canonical_json_bytes(payload)
+    receipt: dict[str, Any] = dict(payload)
+    receipt["payload_sha256"] = _sha256_bytes(canonical)
+    if signing_key:
+        receipt["signature_hmac_sha256"] = hmac.new(
+            signing_key.encode("utf-8"), canonical, hashlib.sha256
+        ).hexdigest()
+
+    exported_files: dict[str, str] | None = None
+    if out_dir is not None:
+        target = Path(out_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        svg_path = target / f"{resolved_skill}.svg"
+        html_path = target / f"{resolved_skill}.html"
+        receipt_path = target / f"{resolved_skill}.receipt.json"
+        svg_path.write_text(svg, encoding="utf-8")
+        html_path.write_text(html_doc, encoding="utf-8")
+        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        exported_files = {
+            "svg": str(svg_path),
+            "html": str(html_path),
+            "receipt": str(receipt_path),
+        }
+
+    return {
+        "skill": resolved_skill,
+        "sentence": sentence,
+        "is_3d": is_3d,
+        "animated": animated,
+        "offline_safe": offline_safe,
+        "verdict": verdict,
+        "svg": svg,
+        "html": html_doc,
+        "mesh_contract": mesh_contract,
+        "receipt": receipt,
+        "files": exported_files,
+    }
+
+
+def verify_scene_receipt(receipt: dict[str, Any], signing_key: str = "") -> tuple[bool, list[str]]:
+    """Verify a Rattle Scene receipt completely offline using constant-time digests."""
+    if not isinstance(receipt, dict):
+        return False, ["receipt must be a JSON object"]
+
+    errors: list[str] = []
+    required_keys = (
+        "schema_version",
+        "tool",
+        "skill",
+        "sentence",
+        "is_3d",
+        "animated",
+        "offline_safe",
+        "svg_sha256",
+        "html_sha256",
+        "mesh_watertight",
+        "mesh_triangles",
+        "verdict",
+        "payload_sha256",
+    )
+    for key in required_keys:
+        if key not in receipt:
+            errors.append(f"missing required field: {key}")
+    if errors:
+        return False, errors
+
+    if receipt.get("tool") != "rattle-scene":
+        errors.append(f"unexpected tool: {receipt.get('tool')!r}")
+    if receipt.get("skill") not in SCENE_SKILLS:
+        errors.append(f"unknown skill in receipt: {receipt.get('skill')!r}")
+    if receipt.get("verdict") not in ("win", "rejected"):
+        errors.append(f"invalid verdict: {receipt.get('verdict')!r}")
+
+    expected_sha = receipt.get("payload_sha256")
+    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+        errors.append("payload_sha256 must be a 64-character hex digest")
+        return False, errors
+
+    payload = {
+        k: v
+        for k, v in receipt.items()
+        if k not in {"payload_sha256", "signature_hmac_sha256"}
+    }
+    canonical = _canonical_json_bytes(payload)
+    actual_sha = _sha256_bytes(canonical)
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        errors.append(f"payload_sha256 mismatch: expected {expected_sha}, computed {actual_sha}")
+
+    present_sig = receipt.get("signature_hmac_sha256", "")
+    if signing_key:
+        if not isinstance(present_sig, str) or not present_sig:
+            errors.append("missing signature_hmac_sha256 for provided signing key")
+        else:
+            expected_sig = hmac.new(
+                signing_key.encode("utf-8"), canonical, hashlib.sha256
+            ).hexdigest()
+            if not hmac.compare_digest(present_sig, expected_sig):
+                errors.append("signature_hmac_sha256 mismatch")
+
+    # Enforce contract invariants for 'win' verdicts
+    if receipt.get("verdict") == "win":
+        if receipt.get("animated") is not True:
+            errors.append("win verdict requires animated=True")
+        if receipt.get("offline_safe") is not True:
+            errors.append("win verdict requires offline_safe=True")
+        if receipt.get("is_3d") is True:
+            if receipt.get("mesh_watertight") is not True:
+                errors.append("3D win verdict requires mesh_watertight=True")
+            tris = receipt.get("mesh_triangles")
+            if not isinstance(tris, int) or tris <= 0 or tris > SCENE_TRIANGLE_BUDGET:
+                errors.append(f"3D win verdict requires 0 < mesh_triangles <= {SCENE_TRIANGLE_BUDGET}")
+
+    return len(errors) == 0, errors
+
+
+# ---------------------------------------------------------------------------
+# Rattle contract, .rt verdict core, scaffold, and 7-skill demo
+# ---------------------------------------------------------------------------
+
+def rattle_scene_contract_text() -> str:
+    return """# Contract: rattle-scene one-sentence-to-3D
+
+## Requires
+- effects: none
+- Input is a non-empty one-sentence prompt and an optional skill name from the 7 supported skills (teardown, anatomy, factory-skill, machine, tinycharts, seecode, anima).
+- Rendering runs exclusively on the Python 3.11+ standard library with zero external network or CDN dependencies.
+
+## Ensures
+- Routing is deterministic: the same sentence always resolves to the same skill and defaults to teardown when unmatched.
+- Generated SVG is well-formed XML with viewBox="0 0 800 480" and contains explicit CSS @keyframes or SMIL animation elements.
+- Generated HTML5 viewer embeds the SVG inline with interactive controls and zero external http:// or https:// script, link, or stylesheet URLs; any external URL is rejected under default deny.
+- All user-supplied prompt text is HTML/XML escaped prior to embedding so hostile markup cannot inject executable scripts.
+- Every 3D skill (teardown, anatomy, factory-skill, machine, anima) constructs a composite Mesh verified watertight with positive volume and triangle count within budget by check_mesh_contract; any non-watertight or zero-volume mesh is rejected.
+- Every rendered scene emits an offline-verifiable SHA-256 receipt checked via constant-time digest comparison; tampered receipts are rejected under default deny.
+- The verdict core is specified in Rattle (rattle-scene/src/lib.rt) and mirrored by the harness.
+
+## Failure modes
+- Empty prompt or unknown explicit skill: reject with ValueError before rendering.
+- Non-watertight 3D mesh, zero volume, or triangle budget overflow: verdict rejected, scene cannot ship.
+- External CDN URL detected in SVG or HTML: verdict rejected, offline_safe=False.
+- Receipt digest or HMAC signature mismatch: verify_scene_receipt returns False with diagnostic errors.
+
+## Assumptions
+- Built-in lane renders deterministic isometric animated SVG, interactive HTML5 viewer, and contract-checked watertight composite meshes without WebGL or third-party engines.
+- @assumed(review-by: 2027-01-20) Rattle .rt scaffold is not yet compiled by the research-preview toolchain.
+"""
+
+
+def rattle_scene_source_text() -> str:
+    return '''#![targets("x86_64-linux")]
+
+// Rattle Scene verdict core, written in Rattle (.rt).
+// One-sentence-to-3D under contract: a scene ships only when it is animated,
+// strictly offline-safe (zero external CDNs), and -- for 3D skills -- backed
+// by a watertight positive-volume mesh within the triangle budget.
+
+#[total]
+pub fn scene_is_win(
+    is_3d: bool,
+    animated: bool,
+    offline_safe: bool,
+    mesh_watertight: bool,
+    mesh_volume_positive: bool,
+    mesh_triangles: u32,
+    triangle_budget: u32,
+) -> bool
+    ensures win {
+        result ≡ true →
+            animated ≡ true ∧ offline_safe ≡ true ∧
+            (is_3d ≡ false ∨
+                (mesh_watertight ≡ true ∧ mesh_volume_positive ≡ true ∧
+                 mesh_triangles > 0 ∧ mesh_triangles ≤ triangle_budget))
+    }
+    ensures deny_external {
+        offline_safe ≡ false → result ≡ false
+    }
+    ensures deny_non_watertight_3d {
+        (is_3d ≡ true ∧ mesh_watertight ≡ false) → result ≡ false
+    }
+{
+    animated
+        && offline_safe
+        && (!is_3d || (mesh_watertight && mesh_volume_positive && mesh_triangles > 0 && mesh_triangles <= triangle_budget))
+}
+'''
+
+
+def scaffold_scene(repo: Path) -> list[Path]:
+    """Write contracts/rattle-scene.md, rattle-scene/src/lib.rt, and rattle-scene/README.md."""
+    root = Path(repo).resolve()
+    files = {
+        root / "contracts" / "rattle-scene.md": rattle_scene_contract_text(),
+        root / "rattle-scene" / "src" / "lib.rt": rattle_scene_source_text(),
+        root / "rattle-scene" / "README.md": (
+            "# rattle-scene\n\n"
+            "One-sentence-to-3D interactive scene lane of `software-factory` "
+            "(7 skills: `teardown`, `anatomy`, `factory-skill`, `machine`, "
+            "`tinycharts`, `seecode`, `anima`), built on the Python 3.11+ standard "
+            "library with zero external CDNs, watertight composite 3D mesh stats "
+            "via `software_factory.mesh`, and offline-verifiable SHA-256 receipts.\n"
+        ),
+    }
+    written: list[Path] = []
+    for path, text in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists() or path.read_text(encoding="utf-8", errors="ignore") != text:
+            path.write_text(text, encoding="utf-8")
+            written.append(path)
+    return written
+
+
+_DEMO_PROMPTS: tuple[tuple[str, str], ...] = (
+    (
+        "teardown",
+        "Exploded 3D teardown of a compact mirrorless camera showing optics, main PCB, battery heatsink, and magnesium chassis",
+    ),
+    (
+        "anatomy",
+        "Cross-section anatomy of a human heart showing right atrium, left ventricle, aortic arch, and pulsing arterial flow",
+    ),
+    (
+        "factory-skill",
+        "Autonomous software factory assembly line from work order intake through Neon planner, Helium and Carbon coder stations, brakes, and sealed receipt",
+    ),
+    (
+        "machine",
+        "Cutaway planetary gearbox machine with rotating spur gears, reciprocating piston shaft, and 48 Nm torque housing",
+    ),
+    (
+        "tinycharts",
+        "TinyCharts benchmark throughput comparison across Q1 18, Q2 34, Q3 52, Q4 79, and Q5 96 ops/sec",
+    ),
+    (
+        "seecode",
+        "SeeCode layered architecture call graph from cli through router, engine, gates, ledger, and proof",
+    ),
+    (
+        "anima",
+        "Animated DNA double helix bio-demo showing nucleotide base-pair unwinding and replication phases",
+    ),
+)
+
+
+def demo_scene(out_dir: Path | None = None) -> dict[str, Any]:
+    """Render all 7 skills from 7 distinct one-sentence prompts and verify every receipt & mesh."""
+    scenes: list[dict[str, Any]] = []
+    watertight_3d_count = 0
+    all_ok = True
+
+    for expected_skill, prompt in _DEMO_PROMPTS:
+        routed = route_skill(prompt)
+        rendered = render_scene(prompt, out_dir=out_dir)
+        verified, verify_errors = verify_scene_receipt(rendered["receipt"])
+        is_3d = rendered["is_3d"]
+        mesh_ok = bool(rendered["mesh_contract"] and rendered["mesh_contract"]["stats"]["watertight"])
+        if is_3d and mesh_ok:
+            watertight_3d_count += 1
+        if routed != expected_skill or rendered["verdict"] != "win" or not verified:
+            all_ok = False
+        scenes.append({
+            "expected_skill": expected_skill,
+            "routed_skill": routed,
+            "skill": rendered["skill"],
+            "sentence": prompt,
+            "is_3d": is_3d,
+            "animated": rendered["animated"],
+            "offline_safe": rendered["offline_safe"],
+            "verdict": rendered["verdict"],
+            "receipt_verified": verified,
+            "verify_errors": verify_errors,
+            "mesh_stats": rendered["mesh_contract"]["stats"] if rendered["mesh_contract"] else None,
+            "receipt": rendered["receipt"],
+            "files": rendered["files"],
+        })
+
+    return {
+        "verdict": "win" if (all_ok and len(scenes) == 7 and watertight_3d_count == 5) else "rejected",
+        "skills_rendered": len(scenes),
+        "watertight_3d_count": watertight_3d_count,
+        "scenes": scenes,
+    }

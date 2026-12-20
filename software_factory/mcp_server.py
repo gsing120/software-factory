@@ -86,6 +86,69 @@ def _tool_doctor(args: dict[str, Any]) -> dict[str, Any]:
     return _jsonable(report)
 
 
+def _tool_unslop_scan(args: dict[str, Any]) -> dict[str, Any]:
+    from .ecosystem import run_unslop_scan
+
+    target = Path(str(args.get("repo") or args.get("target") or ".")).resolve()
+    return run_unslop_scan(
+        target,
+        diff_text=str(args.get("diff_text") or ""),
+        min_score=int(args.get("min_score") if args.get("min_score") is not None else 80),
+        force_fallback=bool(args.get("force_fallback", False)),
+    )
+
+
+def _tool_browse_page(args: dict[str, Any]) -> dict[str, Any]:
+    from .browse import browse_target
+
+    return browse_target(
+        str(args["target"]),
+        mode=str(args.get("mode") or "fetch"),
+        allow_network=bool(args.get("allow_network", True)),
+        allow_private_hosts=bool(args.get("allow_private_hosts", False)),
+    )
+
+
+def _tool_shield_scan(args: dict[str, Any]) -> dict[str, Any]:
+    from .shield import scan_path, scan_text
+
+    if args.get("text") is not None:
+        filename = str(args.get("filename") or "<input>")
+        findings = scan_text(str(args["text"]), filename=filename)
+        return {
+            "tool": "rattle-shield",
+            "filename": filename,
+            "findings_count": len(findings),
+            "findings": findings,
+            "verdict": "pass" if not findings else "blocked",
+        }
+    target = Path(str(args.get("target") or args.get("repo") or ".")).resolve()
+    return scan_path(
+        target,
+        fail_under=int(args.get("fail_under") if args.get("fail_under") is not None else 80),
+    )
+
+
+def _tool_scene_render(args: dict[str, Any]) -> dict[str, Any]:
+    from .scene import render_scene
+
+    res = render_scene(
+        str(args["sentence"]),
+        skill=str(args.get("skill") or ""),
+    )
+    return {
+        "skill": res["skill"],
+        "sentence": res["sentence"],
+        "is_3d": res["is_3d"],
+        "animated": res["animated"],
+        "offline_safe": res["offline_safe"],
+        "verdict": res["verdict"],
+        "mesh_contract": res["mesh_contract"],
+        "receipt": res["receipt"],
+        "svg": res["svg"],
+    }
+
+
 TOOLS: dict[str, dict[str, Any]] = {
     "recall_query": {
         "description": "Semantic search over a repo's contracts, docs, lessons and code, in-process under a 10ms budget. Ask in your own words before editing.",
@@ -135,6 +198,44 @@ TOOLS: dict[str, dict[str, Any]] = {
         "inputSchema": {"type": "object", "properties": {
             "repo": {"type": "string", "default": "."}}},
         "handler": _tool_doctor,
+    },
+    "unslop_scan": {
+        "description": "Optional-first rattle-unslop anti-slop scan over a repo, path, or unified diff (falls back to stdlib scanner if rattle-unslop is absent).",
+        "inputSchema": {"type": "object", "properties": {
+            "repo": {"type": "string", "default": "."},
+            "target": {"type": "string"},
+            "diff_text": {"type": "string", "default": ""},
+            "min_score": {"type": "integer", "default": 80},
+            "force_fallback": {"type": "boolean", "default": False}}},
+        "handler": _tool_unslop_scan,
+    },
+    "browse_page": {
+        "description": "Rattle Browse headless stdlib page inspector (fetch, extract, links, forms) with SSRF/XSS/prompt-injection brakes and a per-page SHA-256 proof receipt.",
+        "inputSchema": {"type": "object", "properties": {
+            "target": {"type": "string"},
+            "mode": {"type": "string", "enum": ["fetch", "extract", "links", "forms"], "default": "fetch"},
+            "allow_network": {"type": "boolean", "default": True},
+            "allow_private_hosts": {"type": "boolean", "default": False}},
+            "required": ["target"]},
+        "handler": _tool_browse_page,
+    },
+    "shield_scan": {
+        "description": "Rattle Shield securitymaxxing static scanner for XSS sinks, insecure uploads, unverified webhooks, hardcoded secrets, and missing authz with root-cause fixes and SHA-256 receipt.",
+        "inputSchema": {"type": "object", "properties": {
+            "target": {"type": "string", "default": "."},
+            "repo": {"type": "string"},
+            "text": {"type": "string"},
+            "filename": {"type": "string", "default": "<input>"},
+            "fail_under": {"type": "integer", "default": 80}}},
+        "handler": _tool_shield_scan,
+    },
+    "scene_render": {
+        "description": "Rattle Scene one-sentence-to-3D generator across 7 skills (teardown, anatomy, factory-skill, machine, tinycharts, seecode, anima) with animated offline SVG, watertight 3D mesh stats, and SHA-256 receipt.",
+        "inputSchema": {"type": "object", "properties": {
+            "sentence": {"type": "string"},
+            "skill": {"type": "string", "default": ""}},
+            "required": ["sentence"]},
+        "handler": _tool_scene_render,
     },
 }
 

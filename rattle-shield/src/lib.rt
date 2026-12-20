@@ -1,0 +1,35 @@
+#![targets("x86_64-linux")]
+
+// Rattle Shield verdict core, written in Rattle (.rt).
+// Deterministic securitymaxxing gate: a target passes only when there are zero
+// critical findings, score >= fail_under, at least one file is scanned, and
+// constant-time receipt digest verification succeeds.
+
+#[total]
+pub fn shield_is_pass(
+    score: u32,
+    fail_under: u32,
+    critical_findings: u32,
+    files_scanned: u32,
+    receipt_verified: bool,
+) -> bool
+    ensures pass {
+        result ≡ true →
+            critical_findings ≡ 0 ∧ score ≥ fail_under ∧
+            files_scanned > 0 ∧ receipt_verified ≡ true
+    }
+    ensures block_on_critical {
+        critical_findings > 0 → result ≡ false
+    }
+    ensures block_on_score {
+        score < fail_under → result ≡ false
+    }
+    ensures default_deny_empty {
+        files_scanned ≡ 0 → result ≡ false
+    }
+    ensures default_deny_unverified {
+        receipt_verified ≡ false → result ≡ false
+    }
+{
+    critical_findings == 0 && score >= fail_under && files_scanned > 0 && receipt_verified
+}

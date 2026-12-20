@@ -52,6 +52,45 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(len(responses), 2)
         self.assertFalse(responses[1]["result"]["isError"])
 
+    def test_new_ecosystem_and_lane_mcp_tools(self):
+        listed = handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
+        names = {t["name"] for t in listed["result"]["tools"]}
+        self.assertTrue({"unslop_scan", "browse_page", "shield_scan", "scene_render"}.issubset(names))
+
+        # unslop_scan on clean diff
+        diff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ a/a.py\n@@ -0,0 +1,2 @@\n+def add(a: int, b: int) -> int:\n+    return a + b\n"
+        r_unslop = handle_message({"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                                   "params": {"name": "unslop_scan", "arguments": {"diff_text": diff}}})
+        self.assertFalse(r_unslop["result"]["isError"])
+        self.assertTrue(r_unslop["result"]["structuredContent"]["ok"])
+
+        # browse_page on inline HTML
+        html = "<html><head><title>Demo</title></head><body><h1>Hi</h1><a href='https://example.com'>Ok</a></body></html>"
+        r_browse = handle_message({"jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                                   "params": {"name": "browse_page",
+                                              "arguments": {"target": html, "mode": "links", "allow_network": False}}})
+        self.assertFalse(r_browse["result"]["isError"])
+        self.assertEqual(r_browse["result"]["structuredContent"]["verdict"], "win")
+        self.assertIn("payload_sha256", r_browse["result"]["structuredContent"]["receipt"])
+
+        # shield_scan on XSS sink
+        r_shield = handle_message({"jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                                   "params": {"name": "shield_scan",
+                                              "arguments": {"text": "el.innerHTML = userInput;\n", "filename": "app.js"}}})
+        self.assertFalse(r_shield["result"]["isError"])
+        self.assertEqual(r_shield["result"]["structuredContent"]["verdict"], "blocked")
+        self.assertGreaterEqual(r_shield["result"]["structuredContent"]["findings_count"], 1)
+
+        # scene_render on 3D teardown prompt
+        r_scene = handle_message({"jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                                  "params": {"name": "scene_render",
+                                             "arguments": {"sentence": "Exploded teardown of a compact drone camera"}}})
+        self.assertFalse(r_scene["result"]["isError"])
+        sc = r_scene["result"]["structuredContent"]
+        self.assertEqual(sc["verdict"], "win")
+        self.assertTrue(sc["mesh_contract"]["stats"]["watertight"])
+        self.assertIn("<svg", sc["svg"])
+
 
 if __name__ == "__main__":
     unittest.main()

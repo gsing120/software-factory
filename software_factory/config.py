@@ -297,6 +297,8 @@ class GateConfig:
     ban_packs: tuple[str, ...] = ("agent-hygiene", "python-stdlib", "ts-react")
     rules_file: str = ".factory/rules.toml"
     diff_weakening_guard: bool = True
+    unslop_guard: bool = False
+    unslop_min_score: int = 80
 
 
 @dataclass
@@ -424,6 +426,8 @@ class FactoryConfig:
             ban_packs=ban_packs,
             rules_file=str(gates_tbl.get("rules_file", ".factory/rules.toml")),
             diff_weakening_guard=bool(gates_tbl.get("diff_weakening_guard", True)),
+            unslop_guard=bool(gates_tbl.get("unslop_guard", False)),
+            unslop_min_score=int(gates_tbl.get("unslop_min_score", 80)),
         )
         return cls(
             mode=str(factory_tbl.get("mode", "light")).lower(),
@@ -473,6 +477,11 @@ class FactoryConfig:
             lines.append("rattle_guard = true")
         if self.gates.fastlane_guard:
             lines.append("fastlane_guard = true")
+        if self.gates.unslop_guard:
+            lines.append("unslop_guard = true")
+            lines.append(f"unslop_min_score = {self.gates.unslop_min_score}")
+        elif self.gates.unslop_min_score != 80:
+            lines.append(f"unslop_min_score = {self.gates.unslop_min_score}")
         lines.append("")
         for tier, profile in self.models.items():
             lines.extend(

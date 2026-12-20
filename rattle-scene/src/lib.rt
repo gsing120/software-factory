@@ -1,0 +1,35 @@
+#![targets("x86_64-linux")]
+
+// Rattle Scene verdict core, written in Rattle (.rt).
+// One-sentence-to-3D under contract: a scene ships only when it is animated,
+// strictly offline-safe (zero external CDNs), and -- for 3D skills -- backed
+// by a watertight positive-volume mesh within the triangle budget.
+
+#[total]
+pub fn scene_is_win(
+    is_3d: bool,
+    animated: bool,
+    offline_safe: bool,
+    mesh_watertight: bool,
+    mesh_volume_positive: bool,
+    mesh_triangles: u32,
+    triangle_budget: u32,
+) -> bool
+    ensures win {
+        result ≡ true →
+            animated ≡ true ∧ offline_safe ≡ true ∧
+            (is_3d ≡ false ∨
+                (mesh_watertight ≡ true ∧ mesh_volume_positive ≡ true ∧
+                 mesh_triangles > 0 ∧ mesh_triangles ≤ triangle_budget))
+    }
+    ensures deny_external {
+        offline_safe ≡ false → result ≡ false
+    }
+    ensures deny_non_watertight_3d {
+        (is_3d ≡ true ∧ mesh_watertight ≡ false) → result ≡ false
+    }
+{
+    animated
+        && offline_safe
+        && (!is_3d || (mesh_watertight && mesh_volume_positive && mesh_triangles > 0 && mesh_triangles <= triangle_budget))
+}

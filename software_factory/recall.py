@@ -72,6 +72,8 @@ class RecallIndex:
         self._idf: dict[str, float] = {}
         self._vectors: list[dict[str, float]] = []
         self._postings: dict[str, list[int]] = defaultdict(list)
+        self._token_sets: list[frozenset[str]] = []
+        self._source_multipliers: list[float] = []
 
     def add(self, source: str, text: str) -> None:
         for chunk in _chunk_text(text):
@@ -92,10 +94,20 @@ class RecallIndex:
         self._idf = {f: math.log(1 + total / (1 + count)) for f, count in df.items()}
         self._vectors = []
         self._postings = defaultdict(list)
+        self._token_sets = []
+        self._source_multipliers = []
         for idx, feats in enumerate(raw_vectors):
             vector = {f: (1 + math.log(c)) * self._idf.get(f, 0.0) for f, c in feats.items()}
             norm = math.sqrt(sum(v * v for v in vector.values())) or 1.0
             self._vectors.append({f: v / norm for f, v in vector.items()})
+            self._token_sets.append(frozenset(self.chunks[idx]["tokens"]))
+            source = self.chunks[idx]["source"]
+            if source.startswith("contracts/") or source.startswith("docs/"):
+                self._source_multipliers.append(1.25)
+            elif source.startswith("tests/") or "/test_" in source:
+                self._source_multipliers.append(0.55)
+            else:
+                self._source_multipliers.append(1.0)
             for feat in feats:
                 self._postings[feat].append(idx)
         return self
@@ -107,27 +119,40 @@ class RecallIndex:
         for token in query_tokens:
             expanded.extend(_SYNONYMS.get(token, ()))
         qfeats = _features(expanded)
-        qvector = {f: (1 + math.log(c)) * self._idf.get(f, 0.5) for f, c in qfeats.items()}
+        idf = self._idf
+        qvector = {f: (1 + math.log(c)) * idf.get(f, 0.5) for f, c in qfeats.items()}
         qnorm = math.sqrt(sum(v * v for v in qvector.values())) or 1.0
-        qvector = {f: v / qnorm for f, v in qvector.items()}
+        q_items = [(f, v / qnorm) for f, v in qvector.items()]
+        postings = self._postings
         candidates: set[int] = set()
         for token in set(expanded):
-            candidates.update(self._postings.get(token, ()))
+            hits_for_token = postings.get(token)
+            if hits_for_token:
+                candidates.update(hits_for_token)
         if not candidates:
             for feat in qfeats:
-                candidates.update(self._postings.get(feat, ()))
+                hits_for_feat = postings.get(feat)
+                if hits_for_feat:
+                    candidates.update(hits_for_feat)
+        vectors = self._vectors
+        token_sets = self._token_sets
+        multipliers = self._source_multipliers
+        exact_weight = 0.35 / max(len(query_tokens), 1)
         scored = []
         for idx in candidates:
-            vector = self._vectors[idx]
-            cosine = sum(weight * vector.get(feat, 0.0) for feat, weight in qvector.items())
-            chunk_tokens = set(self.chunks[idx]["tokens"])
-            exact = sum(1 for t in query_tokens if t in chunk_tokens) / max(len(query_tokens), 1)
-            score = cosine + 0.35 * exact
-            source = self.chunks[idx]["source"]
-            if source.startswith("contracts/") or source.startswith("docs/"):
-                score *= 1.25
-            elif source.startswith("tests/") or "/test_" in source:
-                score *= 0.55
+            vector = vectors[idx]
+            v_get = vector.get
+            cosine = 0.0
+            for feat, weight in q_items:
+                val = v_get(feat)
+                if val is not None:
+                    cosine += weight * val
+            tset = token_sets[idx]
+            exact_hits = 0
+            for t in query_tokens:
+                if t in tset:
+                    exact_hits += 1
+            score = (cosine + exact_weight * exact_hits) * multipliers[idx]
             if score > 0:
                 scored.append((score, idx))
         scored.sort(key=lambda item: (-item[0], item[1]))

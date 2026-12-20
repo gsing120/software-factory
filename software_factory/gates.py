@@ -14,7 +14,12 @@ from typing import Any
 
 from .bans import BanReport, check_bans
 from .config import GateConfig
-from .ecosystem import format_weakening_findings, review_diff_weakening
+from .ecosystem import (
+    format_unslop_findings,
+    format_weakening_findings,
+    review_diff_weakening,
+    run_unslop_scan,
+)
 from .models import GateResult, ProofArtifact, Receipt, ReviewVerdict, TokenUsage, WorkOrder
 from .proof import verify_proof_artifacts
 
@@ -95,6 +100,60 @@ def check_diff_weakening(
     return GateResult(
         name="diff_weakening_guard",
         command=f"ecosystem-review:{source}",
+        exit_code=0,
+        passed=True,
+        duration_s=duration,
+        output_tail=ok_msg,
+        output_sha256=_sha256_bytes(ok_msg.encode("utf-8")),
+    )
+
+
+def check_unslop_gate(
+    worktree_path: Path,
+    diff_text: str = "",
+    *,
+    min_score: int = 80,
+    force_fallback: bool = False,
+) -> GateResult:
+    """Delegate anti-slop audit to rattle-unslop (optional-first, stdlib fallback)."""
+    start = time.monotonic()
+    root = Path(worktree_path).resolve()
+    report = run_unslop_scan(
+        root,
+        diff_text=diff_text,
+        min_score=min_score,
+        force_fallback=force_fallback,
+    )
+    duration = time.monotonic() - start
+    source = str(report.get("source", "internal-fallback"))
+    score = int(report.get("score", 0))
+    verdict = str(report.get("verdict", "slop"))
+    findings_count = int(report.get("findings_count", len(report.get("findings") or [])))
+    formatted = format_unslop_findings(report)
+    if not report.get("ok", True):
+        header = (
+            f"UNSLOP GUARD FAILED ({source}): score {score}/100 < {min_score} "
+            f"(verdict={verdict}, {findings_count} finding(s))."
+        )
+        body = "\n".join(f"- {line}" for line in formatted)
+        msg = f"{header}\n{body}" if body else header
+        tail = msg[-MAX_OUTPUT_TAIL_CHARS:]
+        return GateResult(
+            name="unslop_guard",
+            command=f"ecosystem-unslop:{source}",
+            exit_code=1,
+            passed=False,
+            duration_s=duration,
+            output_tail=tail,
+            output_sha256=_sha256_bytes(msg.encode("utf-8")),
+        )
+    ok_msg = (
+        f"Unslop guard passed ({source}; score={score}/100 >= {min_score}, "
+        f"verdict={verdict}, {findings_count} finding(s))"
+    )
+    return GateResult(
+        name="unslop_guard",
+        command=f"ecosystem-unslop:{source}",
         exit_code=0,
         passed=True,
         duration_s=duration,
@@ -408,6 +467,17 @@ def run_all_gates(
             ban_report_out.append(ban_rep)
         results.append(ban_res)
         if not ban_res.passed:
+            return False, results
+
+    # Deterministic anti-slop guard (rattle-unslop optional-first, stdlib fallback)
+    if gate_config.unslop_guard:
+        unslop_res = check_unslop_gate(
+            worktree_path,
+            diff_text=diff_text,
+            min_score=gate_config.unslop_min_score,
+        )
+        results.append(unslop_res)
+        if not unslop_res.passed:
             return False, results
 
     # Fastlane brake: an optimization receipt that is not a proven win blocks.
