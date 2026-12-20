@@ -1,0 +1,36 @@
+#![targets("x86_64-linux")]
+
+// Rattle Rune-UI verdict core, written in Rattle (.rt).
+// A headless UI ships only when it rendered, was inspected, has no overflow,
+// no contrast failures, no duplicate keys, and its screenshot diff is in budget.
+
+#[total]
+pub fn rune_ui_is_win(
+    rendered: bool,
+    inspected: bool,
+    overflow_count: u32,
+    contrast_failures: u32,
+    duplicate_keys: u32,
+    diff_pct_x100: u32,
+    diff_budget_pct_x100: u32,
+) -> bool
+    ensures win {
+        result ≡ true →
+            rendered ≡ true ∧ inspected ≡ true ∧
+            overflow_count ≡ 0 ∧ contrast_failures ≡ 0 ∧ duplicate_keys ≡ 0 ∧
+            diff_pct_x100 ≤ diff_budget_pct_x100
+    }
+    ensures deny_overflow {
+        overflow_count > 0 → result ≡ false
+    }
+    ensures deny_uninspected {
+        inspected ≡ false → result ≡ false
+    }
+{
+    rendered
+        && inspected
+        && overflow_count == 0
+        && contrast_failures == 0
+        && duplicate_keys == 0
+        && diff_pct_x100 <= diff_budget_pct_x100
+}

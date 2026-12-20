@@ -1,0 +1,75 @@
+#![targets("x86_64-linux")]
+
+// Rattle Cloth verdict core, written in Rattle (.rt).
+// XPBD cloth and soft-body simulation inspired by NeDO (concept only, no
+// code or weights copied): a run wins only when strain and volume error stay
+// within budget, no residual penetration remains, deterministic replay is
+// identical, and the receipt verifies while tampering is detected. The
+// learned corrector is deterministic ridge regression, not a neural network.
+
+#[total]
+pub fn cloth_is_win(
+    max_strain_bps: u32,
+    strain_budget_bps: u32,
+    max_penetration_milli: u32,
+    volume_error_bps: u32,
+    volume_budget_bps: u32,
+    replay_identical: bool,
+    receipt_verified: bool,
+    tamper_detected: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            strain_budget_bps > 0 ∧
+            max_strain_bps <= strain_budget_bps ∧
+            max_penetration_milli <= 1 ∧
+            volume_budget_bps > 0 ∧
+            volume_error_bps <= volume_budget_bps ∧
+            replay_identical ≡ true ∧
+            receipt_verified ≡ true ∧
+            tamper_detected ≡ true
+    }
+    ensures strain_budget_required {
+        strain_budget_bps ≡ 0 ∨ max_strain_bps > strain_budget_bps → result ≡ false
+    }
+    ensures no_residual_penetration {
+        max_penetration_milli > 1 → result ≡ false
+    }
+    ensures volume_budget_required {
+        volume_budget_bps ≡ 0 ∨ volume_error_bps > volume_budget_bps → result ≡ false
+    }
+    ensures replay_and_receipt_required {
+        replay_identical ≡ false ∨ receipt_verified ≡ false ∨ tamper_detected ≡ false →
+            result ≡ false
+    }
+{
+    strain_budget_bps > 0
+        && max_strain_bps <= strain_budget_bps
+        && max_penetration_milli <= 1
+        && volume_budget_bps > 0
+        && volume_error_bps <= volume_budget_bps
+        && replay_identical
+        && receipt_verified
+        && tamper_detected
+}
+
+#[total]
+pub fn corrector_is_honest(
+    is_neural_network: bool,
+    pretrained_weights: bool,
+    external_training_data: bool,
+    sample_count: u32,
+) -> bool
+    ensures honest_labelling {
+        result ≡ true →
+            is_neural_network ≡ false ∧
+            pretrained_weights ≡ false ∧
+            external_training_data ≡ false ∧
+            sample_count > 0
+    }
+    ensures no_neural_claim {
+        is_neural_network ≡ true ∨ pretrained_weights ≡ true → result ≡ false
+    }
+{
+    !is_neural_network && !pretrained_weights && !external_training_data && sample_count > 0
+}

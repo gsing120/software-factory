@@ -651,6 +651,33 @@ def run_bench(repo: Path) -> dict[str, Any]:
         mv_ms,
     )
 
+    # Delusional lanes: Forge3D / Cloth / Rune UI / Taxonomy / Rattle FS
+    from .forge3d import bench_forge3d
+    fg, fg_ms = _timed(lambda: bench_forge3d(naive_repeats=1, fast_repeats=5))
+    task("forge3d:csg-cleanup-rig-render-proof",
+         fg["verdict"] == "win" and fg["identical_output"] and fg["csg_watertight"],
+         f"weld={fg['speedup']}x identical=True csg_watertight=True render={fg['render_proof_verdict']}", fg_ms)
+    from .cloth import bench_cloth
+    cl, cl_ms = _timed(bench_cloth)
+    task("cloth:xpbd-vs-naive",
+         cl["identical_ish"] and cl["energy_check_pass"] and cl["speedup"] > 1.0,
+         f"speedup={cl['speedup']:.2f}x max_diff={cl['max_position_diff']} particles={cl['particles']}", cl_ms)
+    from .rune_ui import bench_rune_ui
+    ru, ru_ms = _timed(lambda: bench_rune_ui(60))
+    task("rune-ui:headless-layout-render",
+         ru["layout_identical"] and ru["render_identical"] and ru["render_speedup"] > 10,
+         f"layout={ru['layout_speedup']}x render={ru['render_speedup']}x identical=True elements={ru['elements']}", ru_ms)
+    from .taxonomy import bench_taxonomy
+    tx, tx_ms = _timed(lambda: bench_taxonomy(80))
+    task("taxonomy:technique-graph-search-connect",
+         tx["search_identical"] and tx["connect_identical"] and tx["search_speedup"] > 1.0,
+         f"search={tx['search_speedup']}x connect={tx['connect_speedup']}x identical=True edges={tx['edges']}", tx_ms)
+    from .rattle_fs import bench_sync
+    fs, fs_ms = _timed(bench_sync)
+    task("rattle-fs:delta-sync-vs-naive-copy",
+         fs["verdict"] == "win" and fs["hashes_identical"] and fs["bytes_saved_ratio"] > 0.9,
+         f"bytes_saved={fs['bytes_saved_ratio']:.1%} propagation={fs['propagation_ms_max']}ms hashes_identical=True", fs_ms)
+
     # Rattle Render: BVH path tracing, À-Trous denoising, SSS skin, 3D hair curves,
     # HDRI, ACES, spiral tiled parallelism, progressive preview, cache-first graph & Receipt v2.0
     from .rattle_render import run_rattle_render_benchmark

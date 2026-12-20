@@ -1,0 +1,85 @@
+#![targets("x86_64-linux")]
+
+// Rattle-FS verdict core, written in Rattle (.rt).
+// One shared workspace for every agent: delta sync must move strictly
+// fewer bytes than naive full-copy sync, both sides must land on the
+// identical tree hash, change propagation must stay under the 500 ms
+// budget, and the receipt must verify while tampering is detected.
+
+#[total]
+pub fn fs_is_win(
+    naive_bytes: u64,
+    delta_bytes: u64,
+    hashes_equal: bool,
+    propagation_ms: u32,
+    receipt_verified: bool,
+    tamper_detected: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            delta_bytes < naive_bytes ∧
+            hashes_equal ≡ true ∧
+            propagation_ms < 500 ∧
+            receipt_verified ≡ true ∧
+            tamper_detected ≡ true
+    }
+    ensures must_save_bytes {
+        delta_bytes >= naive_bytes → result ≡ false
+    }
+    ensures identical_final_hash {
+        hashes_equal ≡ false → result ≡ false
+    }
+    ensures propagation_budget {
+        propagation_ms >= 500 → result ≡ false
+    }
+    ensures receipt_required {
+        receipt_verified ≡ false ∨ tamper_detected ≡ false → result ≡ false
+    }
+{
+    delta_bytes < naive_bytes
+        && hashes_equal
+        && propagation_ms < 500
+        && receipt_verified
+        && tamper_detected
+}
+
+#[total]
+pub fn lease_blocks(
+    lease_live: bool,
+    lease_exclusive: bool,
+    same_agent: bool,
+    paths_overlap: bool,
+) -> bool
+    ensures own_lease_never_blocks {
+        same_agent ≡ true → result ≡ false
+    }
+    ensures expired_never_blocks {
+        lease_live ≡ false → result ≡ false
+    }
+    ensures shared_never_blocks_write {
+        lease_exclusive ≡ false → result ≡ false
+    }
+    ensures disjoint_never_blocks {
+        paths_overlap ≡ false → result ≡ false
+    }
+{
+    lease_live && lease_exclusive && !same_agent && paths_overlap
+}
+
+#[total]
+pub fn range_is_minimal(
+    chunks_touched: u64,
+    chunks_total: u64,
+    bytes_fetched: u64,
+    file_size: u64,
+) -> bool
+    ensures never_touch_more_than_total {
+        result ≡ true → chunks_touched <= chunks_total
+    }
+    ensures partial_range_fetches_less {
+        result ≡ true ∧ chunks_touched < chunks_total → bytes_fetched < file_size
+    }
+{
+    chunks_touched <= chunks_total
+        && (chunks_touched == chunks_total || bytes_fetched < file_size)
+}

@@ -1,0 +1,32 @@
+#![targets("x86_64-linux")]
+
+// Rattle Taxonomy verdict core, written in Rattle (.rt).
+// A taxonomy run ships only when every image classified, hits carry
+// evidence, images actually connect, and no KB technique is orphaned.
+
+#[total]
+pub fn taxonomy_is_win(
+    classified: u32,
+    total: u32,
+    evidence_hits: u32,
+    connections: u32,
+    orphan_techniques: u32,
+) -> bool
+    ensures win {
+        result ≡ true →
+            total > 0 ∧ classified ≡ total ∧ evidence_hits > 0 ∧
+            connections > 0 ∧ orphan_techniques ≡ 0
+    }
+    ensures deny_orphans {
+        orphan_techniques > 0 → result ≡ false
+    }
+    ensures deny_unclassified {
+        classified < total → result ≡ false
+    }
+{
+    total > 0
+        && classified == total
+        && evidence_hits > 0
+        && connections > 0
+        && orphan_techniques == 0
+}

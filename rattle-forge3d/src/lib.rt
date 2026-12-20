@@ -1,0 +1,58 @@
+#![targets("x86_64-linux")]
+
+// Rattle Forge3D verdict core, written in Rattle (.rt).
+// 3D-without-Blender lane inspired by Sculta (GPL-3.0, external only),
+// Jolteon, Hullyeah, and BoneDry; independent MIT implementation.
+// A forge result ships only when cleanup and CSG are watertight,
+// selectors resolve, snapshot/undo is exact, rig weights validate,
+// the clip bakes, the render proof wins, exports land, and the
+// bench output is identical to the naive reference.
+
+#[total]
+pub fn forge3d_is_win(
+    cleanup_watertight: bool,
+    csg_watertight: bool,
+    selectors_nonempty: bool,
+    snapshot_undo_ok: bool,
+    rig_weights_valid: bool,
+    clip_baked: bool,
+    render_proof_win: bool,
+    exports_ok: bool,
+    bench_identical: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            cleanup_watertight ≡ true ∧
+            csg_watertight ≡ true ∧
+            selectors_nonempty ≡ true ∧
+            snapshot_undo_ok ≡ true ∧
+            rig_weights_valid ≡ true ∧
+            clip_baked ≡ true ∧
+            render_proof_win ≡ true ∧
+            exports_ok ≡ true ∧
+            bench_identical ≡ true
+    }
+    ensures deny_broken_geometry {
+        (cleanup_watertight ≡ false ∨
+         csg_watertight ≡ false ∨
+         selectors_nonempty ≡ false ∨
+         snapshot_undo_ok ≡ false) → result ≡ false
+    }
+    ensures deny_broken_rig_render_or_bench {
+        (rig_weights_valid ≡ false ∨
+         clip_baked ≡ false ∨
+         render_proof_win ≡ false ∨
+         exports_ok ≡ false ∨
+         bench_identical ≡ false) → result ≡ false
+    }
+{
+    cleanup_watertight
+        && csg_watertight
+        && selectors_nonempty
+        && snapshot_undo_ok
+        && rig_weights_valid
+        && clip_baked
+        && render_proof_win
+        && exports_ok
+        && bench_identical
+}

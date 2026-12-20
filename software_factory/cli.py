@@ -2356,6 +2356,34 @@ def _cmd_trace(args: argparse.Namespace) -> int:
             print(f"  error x{error['hit_count']} [{error['category']}] {error['lesson']}")
     return 0 if report["verdict"] == "win" else 1
 
+def _cmd_delusional_lane(args: argparse.Namespace) -> int:
+    import json as _json
+    lane, cmd = args.lane, args.lane_cmd
+    if lane == "forge":
+        from . import forge3d as m
+        fn = {"demo": m.demo_forge3d, "bench": lambda: m.bench_forge3d(naive_repeats=1, fast_repeats=5),
+              "inventory": m.completeness_inventory}[cmd]
+    elif lane == "cloth":
+        from . import cloth as m
+        fn = {"demo": m.demo_cloth, "bench": m.bench_cloth, "inventory": m.completeness_inventory}[cmd]
+    elif lane == "rune":
+        from . import rune_ui as m
+        fn = {"demo": m.demo_rune_ui, "bench": lambda: m.bench_rune_ui(60),
+              "inventory": m.completeness_inventory}[cmd]
+    elif lane == "taxonomy":
+        from . import taxonomy as m
+        fn = {"demo": m.demo_taxonomy, "bench": lambda: m.bench_taxonomy(80),
+              "inventory": m.completeness_inventory}[cmd]
+    else:
+        from . import rattle_fs as m
+        fn = {"demo": m.demo_fs, "bench": m.bench_sync,
+              "inventory": lambda: m.RattleFS().completeness_inventory()}[cmd]
+    result = fn()
+    print(_json.dumps(result, indent=2, default=str)[:8000])
+    verdict = result.get("verdict") if isinstance(result, dict) else None
+    return 0 if verdict in (None, "win") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sf",
@@ -2986,6 +3014,20 @@ def build_parser() -> argparse.ArgumentParser:
         pt.add_argument("--repo", default=".")
         pt.add_argument("--json", action="store_true")
     p_trace.set_defaults(func=_cmd_trace)
+
+    for lane, help_text in (
+        ("forge", "Rattle Forge3D: CSG/cleanup/rig/render-proof 3D without Blender"),
+        ("cloth", "Rattle Cloth: XPBD cloth/soft-body, NeDO-inspired"),
+        ("rune", "Rattle Rune UI: headless declarative UI agents can inspect"),
+        ("taxonomy", "Rattle Taxonomy: visual technique graph"),
+        ("fs", "Rattle FS: shared versioned agent filesystem"),
+    ):
+        p_lane = sub.add_parser(lane, help=help_text)
+        lane_sub = p_lane.add_subparsers(dest="lane_cmd", required=True)
+        for name in ("demo", "bench", "inventory"):
+            pl = lane_sub.add_parser(name, help=f"{lane} {name}")
+            pl.add_argument("--json", action="store_true")
+        p_lane.set_defaults(func=_cmd_delusional_lane, lane=lane)
 
     p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
     p_demo.add_argument("--dir", default="")
