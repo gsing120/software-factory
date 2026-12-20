@@ -707,6 +707,13 @@ def _cmd_demo(args: argparse.Namespace) -> int:
             temp_ctx.cleanup()
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from .mcp_server import TOOLS, serve
+    if getattr(args, "list_tools", False):
+        print(json.dumps(sorted(TOOLS), indent=2))
+        return 0
+    return serve()
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sf",
@@ -859,6 +866,10 @@ def build_parser() -> argparse.ArgumentParser:
         pr.add_argument("--repo", default=".")
         pr.add_argument("--json", action="store_true")
     p_recall.set_defaults(func=_cmd_recall)
+
+    p_mcp = sub.add_parser("mcp", help="MCP server: factory brakes as tools for any agent (stdio)")
+    p_mcp.add_argument("--list-tools", action="store_true", help="Print tool names and exit")
+    p_mcp.set_defaults(func=_cmd_mcp)
 
     p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
     p_demo.add_argument("--dir", default="")
