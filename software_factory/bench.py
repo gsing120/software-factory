@@ -368,7 +368,7 @@ def run_bench(repo: Path) -> dict[str, Any]:
         ms,
     )
 
-    from .teardown import demo_teardown
+    from .teardown import demo_teardown, inventory_repo
     teardown_demo, ms = _timed(lambda: demo_teardown(repo))
     td_p = teardown_demo["proof_numbers"]
     td_c = teardown_demo["checks"]
@@ -384,6 +384,20 @@ def run_bench(repo: Path) -> dict[str, Any]:
         f"edges={td_p['call_graph_edges']}({td_p['resolved_call_edges']} resolved) "
         f"flow={td_p['data_flow_hops']} clean_room=True",
         ms,
+    )
+
+    td_inv, inv_ms = _timed(lambda: inventory_repo(repo))
+    inv_m = td_inv["metrics"]
+    task(
+        "teardown:inventory-and-surface",
+        td_inv["verdict"] == "win"
+        and inv_m["features_count"] >= 10
+        and inv_m["cli_flags_count"] >= 20
+        and inv_m["enums_count"] >= 5
+        and inv_m["copied_source_lines"] == 0,
+        f"features={inv_m['features_count']} cli_flags={inv_m['cli_flags_count']} "
+        f"enums={inv_m['enums_count']} constants={inv_m['constants_count']}",
+        inv_ms,
     )
 
     from .decay import demo_decay
@@ -608,6 +622,34 @@ def run_bench(repo: Path) -> dict[str, Any]:
             f"sha={str(mcp_sc.get('payload_sha256') or '')[:12]}...",
             mcp_ms,
         )
+
+    from .head_morph import demo_head_morph
+    hm_demo, hm_ms = _timed(lambda: demo_head_morph(seed=7))
+    hm_pf = hm_demo["photo_fit"]
+    task(
+        "human:head-morph-and-photo-fit",
+        hm_demo["verdict"] == "win"
+        and bool(hm_pf.get("receipt_verified"))
+        and hm_demo["openxr_channel_count"] == 68
+        and hm_demo["udim_tile_count"] == 7,
+        f"sliders={hm_demo['identity_slider_count']} openxr=68 udim=7 "
+        f"iou={hm_pf['metrics']['silhouette_iou']} delta_e={hm_pf['metrics']['palette_delta_e']}",
+        hm_ms,
+    )
+
+    from .multiview import demo_multiview
+    mv_demo, mv_ms = _timed(demo_multiview)
+    mv_v = mv_demo["verification"]
+    task(
+        "multiview:capture-and-recon-contracts",
+        mv_demo["verdict"] == "win"
+        and bool(mv_v.get("receipt_verified"))
+        and all(mv_v["gates"].values())
+        and mv_v["visual_hull"]["points_count"] >= 4,
+        f"cams={mv_demo['capture']['camera_count']} hull_pts={mv_v['visual_hull']['points_count']} "
+        f"gates=5/5 receipt_verified=True",
+        mv_ms,
+    )
 
     # Rattle Render: BVH path tracing, À-Trous denoising, SSS skin, 3D hair curves,
     # HDRI, ACES, spiral tiled parallelism, progressive preview, cache-first graph & Receipt v2.0

@@ -1090,6 +1090,7 @@ def _cmd_teardown(args: argparse.Namespace) -> int:
         build_rebuild_work_order,
         demo_teardown,
         extract_contract,
+        inventory_repo,
         scaffold_teardown,
     )
 
@@ -1128,12 +1129,45 @@ def _cmd_teardown(args: argparse.Namespace) -> int:
             print(f"  work_order={result['work_order_id']} contract={result['contract_path']} sha256={result['receipt_sha256'][:16]}...")
         return 0 if result["verdict"] == "win" else 1
 
+    if args.teardown_cmd == "inventory":
+        try:
+            inv = inventory_repo(
+                Path(args.repo).resolve(),
+                max_features=args.max_features,
+                include_vendor=args.include_vendor,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.out:
+            out_path = Path(args.out).resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(inv, indent=2), encoding="utf-8")
+        if args.json:
+            print(json.dumps(inv, indent=2))
+        else:
+            m = inv["metrics"]
+            print(
+                f"Rattle Teardown inventory: verdict={inv['verdict']} | source_files={m['source_files']} "
+                f"features={m['features_count']} cli_flags={m['cli_flags_count']} enums={m['enums_count']} "
+                f"({m['enum_members_count']} members) constants={m['constants_count']} "
+                f"config_classes={m['config_classes_count']} vendored_skipped={len(inv['vendored_dirs'])} "
+                f"minified_skipped={len(inv['minified_files'])} ({m['analysis_ms']}ms)"
+            )
+            for f in inv["features"][:25]:
+                print(
+                    f"  [{f['kind']:<7}] {f['path']} files={f['files']} "
+                    f"symbols={', '.join(f['sample_symbols'][:4])}"
+                )
+        return 0 if inv["verdict"] == "win" else 1
+
     repo = Path(args.repo).resolve()
     try:
         feature_map = analyze_feature(
             repo,
             args.feature,
             max_files=getattr(args, "max_files", 2000),
+            include_vendor=getattr(args, "include_vendor", False),
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1153,12 +1187,15 @@ def _cmd_teardown(args: argparse.Namespace) -> int:
                 f"files={m['matched_files']} entry_points={m['entry_points_count']} "
                 f"symbols={m['symbols_count']} call_edges={m['call_edges_count']} "
                 f"({m['resolved_edges_count']} resolved) data_flow={m['data_flow_edges_count']} "
-                f"third_party={m['external_third_party_count']} ({m['analysis_ms']}ms)"
+                f"third_party={m['external_third_party_count']} cli_flags={m['cli_flags_count']} "
+                f"enum_members={m['enum_members_count']} constants={m['constants_count']} ({m['analysis_ms']}ms)"
             )
             for f in feature_map["files"][:10]:
                 print(f"  [{f['role']:<10}] {f['path']} ({f['language']}, {f['symbol_count']} symbols, sha256={f['sha256'][:12]}...)")
             for ep in feature_map["entry_points"][:10]:
                 print(f"  entry [{ep['kind']}] {ep['name']} -> {ep['file']}:{ep['line']}")
+            for hint in feature_map.get("suggested_features", [])[:5]:
+                print(f"  suggestion [{hint['kind']}] {hint['feature']}")
             print(f"  receipt={feature_map['receipt']['payload_sha256'][:16]}... | {feature_map['license_notice']}")
         return 0 if feature_map["verdict"] == "win" else 1
 
@@ -1704,6 +1741,124 @@ def _cmd_human(args: argparse.Namespace) -> int:
             _print_human_pack_summary(result, label="match")
         return 0 if result.get("verdict") == "win" else 1
 
+    if cmd == "morph":
+        from .head_morph import (
+            HeadMorphSliders,
+            RattleExpressionSampler,
+            RattleIdentitySampler,
+            UPSTREAM_ATTRIBUTION,
+            demo_head_morph,
+            slider_catalog,
+        )
+
+        if args.demo:
+            result = demo_head_morph(seed=args.seed)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                pf = result["photo_fit"]
+                print(
+                    f"Rattle Head Morph demo: verdict={result['verdict']} "
+                    f"sliders={result['identity_slider_count']} openxr={result['openxr_channel_count']} "
+                    f"udim={result['udim_tile_count']} iou={pf['metrics']['silhouette_iou']} "
+                    f"delta_e={pf['metrics']['palette_delta_e']} ({result['elapsed_ms']}ms)"
+                )
+            return 0 if result["verdict"] == "win" else 1
+
+        if args.catalog:
+            cat = slider_catalog()
+            if args.json:
+                print(json.dumps(cat, indent=2))
+            else:
+                print(
+                    f"Rattle Head Morph catalog: identity_sliders={cat['identity_slider_count']} "
+                    f"facs={cat['facs_channel_count']} openxr={cat['openxr_channel_count']} "
+                    f"udim_tiles={len(cat['udim_tiles'])}"
+                )
+            return 0
+
+        expr_sampler = RattleExpressionSampler()
+        id_sampler = RattleIdentitySampler()
+        expr_weights: dict[str, float] = {}
+        try:
+            if args.blend:
+                blend_map: dict[str, float] = {}
+                for item in args.blend:
+                    if "=" not in item:
+                        raise ValueError(f"Expected NAME=WEIGHT for --blend, got {item!r}")
+                    k, v = item.split("=", 1)
+                    blend_map[k.strip()] = float(v.strip())
+                expr_weights = expr_sampler.blend_expressions(blend_map, seed=args.seed)
+            elif args.expression:
+                expr_weights = expr_sampler.sample_expression(args.expression, num_samples=1, seed=args.seed)[0]
+
+            ident_sliders: dict[str, float] = {}
+            dna_patch: dict[str, Any] = {}
+            if args.presentation and args.palette:
+                sampled = id_sampler.sample_identity(args.presentation, args.palette, num_samples=1, seed=args.seed)[0]
+                ident_sliders.update(sampled["morph"].identity)
+                dna_patch = sampled["dna_patch"]
+            for item in args.slider or []:
+                if "=" not in item:
+                    raise ValueError(f"Expected SLIDER=SIGMA for --slider, got {item!r}")
+                k, v = item.split("=", 1)
+                ident_sliders[k.strip()] = float(v.strip())
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        morph = HeadMorphSliders(identity=ident_sliders, expression=expr_weights)
+        payload = {
+            "tool": "rattle-head-morph",
+            "verdict": "win",
+            "morph_hash": morph.morph_hash,
+            "morph": morph.to_dict(),
+            "openxr_weights": morph.openxr_weights(),
+            "dna_patch": dna_patch,
+            "attribution": UPSTREAM_ATTRIBUTION,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"Rattle Head Morph: verdict=win morph_hash={payload['morph_hash']} "
+                f"active_facs={len(morph.expression)} openxr={len(payload['openxr_weights'])}"
+            )
+        return 0
+
+    if cmd == "fit":
+        from .head_morph import (
+            PhotoFitObservation,
+            PhotoFitRequest,
+            PhotoFitScenario,
+            RattlePhotoFitter,
+            demo_head_morph,
+        )
+
+        if args.demo or not args.ref:
+            res = demo_head_morph(seed=args.seed)["photo_fit"]
+        else:
+            obs = [PhotoFitObservation(image_path=Path(p).resolve()) for p in args.ref]
+            req = PhotoFitRequest(
+                observations=obs,
+                scenario=PhotoFitScenario(args.scenario),
+                base_sentence=args.prompt,
+                max_iters=args.max_iters,
+                signing_key=args.signing_key,
+            )
+            res = RattlePhotoFitter().fit(req)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            m = res.get("metrics") or {}
+            print(
+                f"Rattle Photo-Fit: verdict={res['verdict']} scenario={res.get('scenario')} "
+                f"stages={m.get('stages_executed', 0)} steps={m.get('total_steps', 0)} "
+                f"iou={m.get('silhouette_iou')} delta_e={m.get('palette_delta_e')} "
+                f"receipt_verified={res.get('receipt_verified')}"
+            )
+        return 0 if res.get("verdict") == "win" else 1
+
     if cmd == "render":
         t0 = time.perf_counter()
         dna_file = Path(args.dna).resolve()
@@ -1846,6 +2001,140 @@ def _cmd_human(args: argparse.Namespace) -> int:
         if errors:
             print(f"  errors: {errors}")
     return 0 if ok else 1
+
+
+def _cmd_multiview(args: argparse.Namespace) -> int:
+    from .multiview import (
+        MultiviewContractError,
+        build_camera_grid,
+        capture_human_multiview,
+        demo_multiview,
+        evaluate_reconstruction_contract,
+        preset_frontal_24_2layers,
+        preset_orbit_24,
+        preset_orbit_48_3layers,
+        preset_orbit_6,
+        resolve_view_plan,
+        scaffold_multiview_contracts,
+    )
+
+    cmd = args.multiview_cmd
+
+    def _select_plan() -> Any:
+        preset = getattr(args, "preset", "") or ""
+        if preset == "orbit6":
+            return preset_orbit_6()
+        if preset == "orbit24":
+            return preset_orbit_24()
+        if preset == "orbit48":
+            return preset_orbit_48_3layers()
+        if preset == "frontal24":
+            return preset_frontal_24_2layers()
+        pitches = [int(x.strip()) for x in str(getattr(args, "layer_pitches", "15")).split(",") if x.strip()]
+        return resolve_view_plan(
+            views_per_layer=int(getattr(args, "views_per_layer", 6)),
+            layer_pitches=pitches,
+            start_yaw=int(getattr(args, "start_yaw", 0)),
+            yaw_span=int(getattr(args, "yaw_span", 360)),
+            external_reference_count=int(getattr(args, "external_refs", 0)),
+        )
+
+    if cmd == "scaffold":
+        written = scaffold_multiview_contracts(Path(args.repo).resolve())
+        payload = {"verdict": "win", "written": [str(p) for p in written]}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Rattle Multiview scaffold: verdict=win written={len(written)}")
+        return 0
+
+    if cmd == "plan":
+        try:
+            plan = _select_plan()
+            cams = build_camera_grid(plan, image_width=args.width, image_height=args.height)
+        except (MultiviewContractError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        payload = {
+            "tool": "rattle-multiview",
+            "mode": "plan",
+            "verdict": "win",
+            "view_plan": plan.to_dict(),
+            "num_target_views": plan.num_target_views,
+            "num_groups": plan.num_groups,
+            "rcp_camera_ids": list(plan.rcp_camera_ids),
+            "cameras": [c.to_dict() for c in cams],
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"Rattle Multiview plan: verdict=win views={plan.num_target_views} "
+                f"layers={plan.num_layers} groups={plan.num_groups} rcp={plan.enable_rcp}"
+            )
+        return 0
+
+    if cmd == "capture":
+        try:
+            plan = _select_plan()
+            res = capture_human_multiview(
+                args.sentence,
+                view_plan=plan,
+                out_dir=Path(args.out).resolve(),
+                image_width=args.width,
+                image_height=args.height,
+                num_frames=args.frames,
+                overwrite=args.overwrite,
+                signing_key=args.signing_key,
+            )
+        except (MultiviewContractError, FileExistsError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(
+                f"Rattle Multiview capture: verdict={res['verdict']} cameras={res['camera_count']} "
+                f"frames={res['frame_count']} fingerprint={res['dataset_fingerprint'][:16]}... "
+                f"({res['elapsed_ms']}ms)"
+            )
+        return 0 if res["verdict"] == "win" else 1
+
+    if cmd == "verify":
+        res = evaluate_reconstruction_contract(
+            Path(args.data_dir).resolve(),
+            recipe={"steps": args.steps, "voxel_size": args.voxel_size},
+            carve_hull=not args.no_hull,
+            voxel_size=args.voxel_size,
+            signing_key=args.signing_key,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            g = res["gates"]
+            print(
+                f"Rattle Multiview verify: verdict={res['verdict']} "
+                f"C1={g['C1_cameras']} C2={g['C2_dataset']} C3={g['C3_recipe']} "
+                f"C4={g['C4_visual_hull']} C5={g['C5_receipt']} "
+                f"hull_pts={res['visual_hull'].get('points_count', 0)} ({res['elapsed_ms']}ms)"
+            )
+        return 0 if res["verdict"] == "win" else 1
+
+    # demo
+    res = demo_multiview(
+        out_dir=Path(args.out).resolve() if args.out else None,
+        signing_key=args.signing_key,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        v = res["verification"]
+        print(
+            f"Rattle Multiview demo: verdict={res['verdict']} cameras={res['capture']['camera_count']} "
+            f"hull_pts={v['visual_hull']['points_count']} receipt_verified={v['receipt_verified']} "
+            f"({res['elapsed_ms']}ms)"
+        )
+    return 0 if res["verdict"] == "win" else 1
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
@@ -2289,8 +2578,16 @@ def build_parser() -> argparse.ArgumentParser:
     ptd_analyze.add_argument("repo", nargs="?", default=".", help="Target repository directory")
     ptd_analyze.add_argument("--feature", required=True, help="Feature name or slug to dissect")
     ptd_analyze.add_argument("--max-files", type=int, default=2000)
+    ptd_analyze.add_argument("--include-vendor", action="store_true", help="Also analyze vendored trees (vendor/, third_party/)")
     ptd_analyze.add_argument("--out", default="", help="Optional output JSON path")
     ptd_analyze.add_argument("--json", action="store_true")
+
+    ptd_inventory = td_sub.add_parser("inventory", help="Enumerate candidate features, CLI flags, enums and constants of a repository without a feature name")
+    ptd_inventory.add_argument("repo", nargs="?", default=".", help="Target repository directory")
+    ptd_inventory.add_argument("--max-features", type=int, default=120)
+    ptd_inventory.add_argument("--include-vendor", action="store_true")
+    ptd_inventory.add_argument("--out", default="", help="Optional output JSON path")
+    ptd_inventory.add_argument("--json", action="store_true")
 
     ptd_contract = td_sub.add_parser("contract", help="Extract a clean-room Rattle contract draft from feature behavior")
     ptd_contract.add_argument("repo", nargs="?", default=".", help="Target repository directory")
@@ -2469,6 +2766,31 @@ def build_parser() -> argparse.ArgumentParser:
     phm_demo.add_argument("--tex-res", type=int, default=128)
     phm_demo.add_argument("--json", action="store_true")
 
+    phm_morph = human_sub.add_parser("morph", help="Rattle Head Morph: 26 parametric sliders, 20-class semantic sampling & OpenXR 68 weights")
+    phm_morph.add_argument("--catalog", action="store_true", help="Show slider catalog, UDIM 1001-1007 tiles & OpenXR channels")
+    phm_morph.add_argument("--expression", default="", help="Semantic expression class (e.g. happy, surprise, wink_left)")
+    phm_morph.add_argument("--blend", action="append", default=[], help="Blend expression NAME=WEIGHT (repeatable)")
+    phm_morph.add_argument("--presentation", default="", help="Identity presentation axis (feminine, masculine, androgynous)")
+    phm_morph.add_argument("--palette", default="", help="Identity palette prior (asian, white, black, middle_eastern, south_asian, latin_american)")
+    phm_morph.add_argument("--slider", action="append", default=[], help="Explicit identity slider SLIDER=SIGMA in [-3, 3] (repeatable)")
+    phm_morph.add_argument("--seed", type=int, default=7)
+    phm_morph.add_argument("--demo", action="store_true", help="Run end-to-end head morph + semantic sampling + photo-fit demo")
+    phm_morph.add_argument("--json", action="store_true")
+
+    phm_fit = human_sub.add_parser("fit", help="Rattle Photo-Fit: multi-stage photo-fit optimization interface over image/video scenarios")
+    phm_fit.add_argument("--ref", action="append", default=[], help="Reference portrait PNG path (repeatable)")
+    phm_fit.add_argument(
+        "--scenario",
+        choices=["single_person_image", "single_person_images", "independent_images", "single_person_video"],
+        default="single_person_image",
+    )
+    phm_fit.add_argument("--prompt", default="", help="Optional supplemental natural-language description")
+    phm_fit.add_argument("--max-iters", type=int, default=10)
+    phm_fit.add_argument("--seed", type=int, default=7)
+    phm_fit.add_argument("--signing-key", default="")
+    phm_fit.add_argument("--demo", action="store_true")
+    phm_fit.add_argument("--json", action="store_true")
+
     phm_scaffold = human_sub.add_parser(
         "scaffold",
         aliases=["plan"],
@@ -2477,6 +2799,54 @@ def build_parser() -> argparse.ArgumentParser:
     phm_scaffold.add_argument("--repo", default=".")
     phm_scaffold.add_argument("--json", action="store_true")
     p_human.set_defaults(func=_cmd_human)
+
+    p_mv = sub.add_parser("multiview", help="Rattle Multiview: multi-view capture interface, OpenCV calibration & 4D reconstruction contracts")
+    mv_sub = p_mv.add_subparsers(dest="multiview_cmd", required=True)
+
+    pmv_plan = mv_sub.add_parser("plan", help="Validate a multi-view capture plan and emit calibrated OpenCV cameras")
+    pmv_plan.add_argument("--preset", choices=["orbit6", "orbit24", "orbit48", "frontal24"], default="")
+    pmv_plan.add_argument("--views-per-layer", type=int, default=6)
+    pmv_plan.add_argument("--layer-pitches", default="15", help="Comma-separated integer pitches in [-15, 45]")
+    pmv_plan.add_argument("--start-yaw", type=int, default=0)
+    pmv_plan.add_argument("--yaw-span", type=int, default=360)
+    pmv_plan.add_argument("--external-refs", type=int, default=0)
+    pmv_plan.add_argument("--width", type=int, default=96)
+    pmv_plan.add_argument("--height", type=int, default=144)
+    pmv_plan.add_argument("--json", action="store_true")
+
+    pmv_cap = mv_sub.add_parser("capture", help="Capture calibrated multi-view RGB + foreground mask dataset via Tier-0 stdlib renderer")
+    pmv_cap.add_argument("sentence", help="Natural-language subject description")
+    pmv_cap.add_argument("--out", required=True, help="Output dataset directory")
+    pmv_cap.add_argument("--preset", choices=["orbit6", "orbit24", "orbit48", "frontal24"], default="orbit6")
+    pmv_cap.add_argument("--views-per-layer", type=int, default=6)
+    pmv_cap.add_argument("--layer-pitches", default="15")
+    pmv_cap.add_argument("--start-yaw", type=int, default=0)
+    pmv_cap.add_argument("--yaw-span", type=int, default=360)
+    pmv_cap.add_argument("--external-refs", type=int, default=0)
+    pmv_cap.add_argument("--width", type=int, default=96)
+    pmv_cap.add_argument("--height", type=int, default=144)
+    pmv_cap.add_argument("--frames", type=int, default=1)
+    pmv_cap.add_argument("--overwrite", action="store_true")
+    pmv_cap.add_argument("--signing-key", default="")
+    pmv_cap.add_argument("--json", action="store_true")
+
+    pmv_ver = mv_sub.add_parser("verify", help="Verify C1-C5 reconstruction contracts, visual hull & Receipt v2.0 on a capture dataset")
+    pmv_ver.add_argument("data_dir", help="Path to multi-view capture dataset")
+    pmv_ver.add_argument("--steps", type=int, default=1000)
+    pmv_ver.add_argument("--voxel-size", type=float, default=0.09)
+    pmv_ver.add_argument("--no-hull", action="store_true")
+    pmv_ver.add_argument("--signing-key", default="")
+    pmv_ver.add_argument("--json", action="store_true")
+
+    pmv_demo = mv_sub.add_parser("demo", help="Run end-to-end Tier-0 multi-view capture, visual-hull carving & C1-C5 contract verification demo")
+    pmv_demo.add_argument("--out", default="")
+    pmv_demo.add_argument("--signing-key", default="")
+    pmv_demo.add_argument("--json", action="store_true")
+
+    pmv_scaf = mv_sub.add_parser("scaffold", help="Scaffold contracts/rattle-multiview.md and rattle-multiview-lane/src/lib.rt")
+    pmv_scaf.add_argument("--repo", default=".")
+    pmv_scaf.add_argument("--json", action="store_true")
+    p_mv.set_defaults(func=_cmd_multiview)
 
     p_render = sub.add_parser("render", help="Rattle Render: pure-stdlib SAH BVH path tracer, denoiser, SSS, hair curves, HDRI, ACES & benchmarks")
     render_sub = p_render.add_subparsers(dest="render_cmd", required=True)

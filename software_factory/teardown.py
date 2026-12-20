@@ -429,6 +429,474 @@ def _call_name(node: ast.AST) -> tuple[str, str]:
     return "", "direct_call"
 
 
+# ---------------------------------------------------------------------------
+# Morphology-aware feature matching (sampler/sampling, fitter/fitting, ...)
+# ---------------------------------------------------------------------------
+
+_STEM_SUFFIXES = (
+    "ations", "ation", "ables", "able", "ings", "ing", "ers", "er", "ors", "or",
+    "ions", "ion", "ed", "es", "s",
+)
+_UNDOUBLE = frozenset("bdfgmnprt")
+
+
+def _stem_token(token: str) -> str:
+    """Tiny deterministic stemmer: sampler/sampling/samples -> sampl, fitter/fitting -> fit."""
+    tok = token.lower()
+    for suffix in _STEM_SUFFIXES:
+        if tok.endswith(suffix) and len(tok) - len(suffix) >= 3:
+            if suffix == "s" and tok.endswith("ss"):
+                continue
+            tok = tok[: -len(suffix)]
+            break
+    if len(tok) > 3 and tok.endswith("e"):
+        tok = tok[:-1]
+    if len(tok) >= 4 and tok[-1] == tok[-2] and tok[-1] in _UNDOUBLE:
+        tok = tok[:-1]
+    return tok
+
+
+_NAME_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _stem_set(text: str) -> frozenset[str]:
+    """Stems of every camelCase/snake_case/path token in ``text``."""
+    cached = _STEM_SET_CACHE.get(text)
+    if cached is not None:
+        return cached
+    spaced = _CAMEL_SPLIT_RE.sub(r"\1 \2", text)
+    result = frozenset(_stem_token(t) for t in _NAME_SPLIT_RE.split(spaced.lower()) if len(t) >= 2)
+    if len(_STEM_SET_CACHE) > 20000:
+        _STEM_SET_CACHE.clear()
+    _STEM_SET_CACHE[text] = result
+    return result
+
+
+_STEM_SET_CACHE: dict[str, frozenset[str]] = {}
+
+
+# ---------------------------------------------------------------------------
+# Vendored / minified source detection
+# ---------------------------------------------------------------------------
+
+_VENDOR_DIRS = frozenset({"vendor", "vendors", "third_party", "thirdparty", "site-packages", "bower_components"})
+_MINIFIED_LINE_LEN = 1500
+
+
+def _looks_minified(rel_posix: str, text: str, language: str) -> bool:
+    """True for bundled/minified JS/TS (wasm glue, rerun viewer, *.min.js) that is not readable source."""
+    if language == "python":
+        return False
+    low = rel_posix.lower()
+    if low.endswith((".min.js", ".min.mjs", ".bundle.js")):
+        return True
+    return any(len(line) > _MINIFIED_LINE_LEN for line in text.splitlines())
+
+
+# ---------------------------------------------------------------------------
+# Contract surface extraction: CLI flags, enums, constants, config schemas
+# ---------------------------------------------------------------------------
+
+_ENUM_BASES = ("Enum", "IntEnum", "StrEnum", "Flag", "IntFlag")
+_SURFACE_CAP = 400
+_MAX_PRIMARY_FILES = 80
+_VALUE_CAP = 160
+
+
+def _empty_surface() -> dict[str, list[dict[str, Any]]]:
+    return {"cli_flags": [], "enums": [], "constants": [], "config_classes": []}
+
+
+def _const_fold(node: ast.AST) -> Any:
+    """Evaluate literal expressions (including simple numeric arithmetic and container wrappers); raise ValueError otherwise."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)):
+        left, right = _const_fold(node.left), _const_fold(node.right)
+        if isinstance(left, (int, float)) and isinstance(right, (int, float)) and not isinstance(left, bool):
+            try:
+                if isinstance(node.op, ast.Add):
+                    return left + right
+                if isinstance(node.op, ast.Sub):
+                    return left - right
+                if isinstance(node.op, ast.Mult):
+                    return left * right
+                if isinstance(node.op, ast.Div):
+                    return left / right
+                return left ** right if abs(right) <= 64 else 0
+            except (ZeroDivisionError, OverflowError):
+                raise ValueError("unfoldable") from None
+        raise ValueError("unfoldable")
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        items = [_const_fold(e) for e in node.elts]
+        return tuple(items) if isinstance(node, ast.Tuple) else (items if isinstance(node, ast.List) else set(items))
+    if isinstance(node, ast.Dict):
+        if any(k is None for k in node.keys):
+            raise ValueError("dict unpack")
+        return {_const_fold(k): _const_fold(v) for k, v in zip(node.keys, node.values)}
+    if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
+        cname = _base_name(node.func)
+        if cname in {"frozenset", "set", "tuple", "list", "immutabledict", "dict"}:
+            inner = _const_fold(node.args[0])
+            if cname in {"frozenset", "set"} and isinstance(inner, (tuple, list, set)):
+                return tuple(sorted(inner, key=repr))
+            if cname == "tuple" and isinstance(inner, (tuple, list, set)):
+                return tuple(inner)
+            if cname == "list" and isinstance(inner, (tuple, list, set)):
+                return list(inner)
+            if cname in {"immutabledict", "dict"} and isinstance(inner, dict):
+                return inner
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        raise ValueError("not literal") from None
+
+
+def _literal_text(node: ast.AST | None) -> str | None:
+    """Short canonical text of a literal node, or None when it is not a pure literal."""
+    if node is None:
+        return None
+    try:
+        value = _const_fold(node)
+    except ValueError:
+        return None
+    text = repr(value)
+    return text if len(text) <= _VALUE_CAP else text[: _VALUE_CAP - 3] + "..."
+
+
+def _field_default_text(node: ast.AST | None) -> str | None:
+    """Extract default text for dataclass/pytree/Pydantic fields including field(default=...) wrappers."""
+    if node is None:
+        return None
+    lit = _literal_text(node)
+    if lit is not None:
+        return lit
+    if isinstance(node, ast.Call) and _base_name(node.func) in {"field", "Field"}:
+        kw = {k.arg: k.value for k in node.keywords if k.arg}
+        if "default" in kw:
+            return _literal_text(kw["default"]) or _safe_unparse(kw["default"])[:_VALUE_CAP]
+        if "default_factory" in kw:
+            return f"<factory:{_safe_unparse(kw['default_factory'])[:60]}>"
+        if node.args:
+            return _literal_text(node.args[0]) or _safe_unparse(node.args[0])[:_VALUE_CAP]
+    return None
+
+
+def _extract_literal_members(node: ast.AST | None) -> list[dict[str, str]]:
+    """Extract literal string/int choices from a typing.Literal[...] annotation or alias."""
+    if not isinstance(node, ast.Subscript):
+        return []
+    if _base_name(node.value) != "Literal":
+        return []
+    elts = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+    members: list[dict[str, str]] = []
+    for elt in elts[:64]:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, (str, int, bool)):
+            members.append({"name": str(elt.value), "value": repr(elt.value)})
+    return members
+
+
+def _symbolic_mapping_text(node: ast.AST | None) -> str | None:
+    """Render a dict or immutabledict({...}) whose keys may be Enum/symbol attributes."""
+    target = node
+    if isinstance(node, ast.Call) and _base_name(node.func) in {"immutabledict", "dict"} and len(node.args) == 1:
+        target = node.args[0]
+    if not isinstance(target, ast.Dict) or not target.keys:
+        return None
+    pairs: list[str] = []
+    for k, v in zip(target.keys, target.values):
+        if k is None:
+            return None
+        kt = _literal_text(k) or _safe_unparse(k)
+        vt = _literal_text(v) or _safe_unparse(v)
+        if not kt or not vt:
+            return None
+        pairs.append(f"{kt}: {vt}")
+    rendered = "{" + ", ".join(pairs) + "}"
+    return rendered if len(rendered) <= _VALUE_CAP * 2 else rendered[: _VALUE_CAP * 2 - 3] + "..."
+
+
+def _base_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Name):
+        return node.id
+    return ""
+
+
+def _flag_help(call: ast.Call) -> str:
+    for kw in call.keywords:
+        if kw.arg == "help" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            return " ".join(kw.value.value.split())[:100]
+    return ""
+
+
+def _extract_python_surface(tree: ast.Module, rel_path: str) -> dict[str, list[dict[str, Any]]]:
+    """Extract the declarative interface surface of a module (facts, never implementation bodies).
+
+    Covers argparse/click/absl/Fire (direct & command-dict) CLI flags, Enum members,
+    typing.Literal[...] vocabularies, module constants (scalars, frozenset/tuple sets,
+    literal/enum-keyed mappings, and literal-kwarg config structs), and
+    dataclass/NamedTuple/TypedDict/BaseModel/attrs/Protocol field defaults.
+    """
+    surface = _empty_surface()
+    funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    module_dict_consts: dict[str, dict[str, Any]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            funcs[node.name] = node
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if node.value is not None:
+                try:
+                    folded = _const_fold(node.value)
+                except ValueError:
+                    folded = None
+                if isinstance(folded, dict):
+                    for tgt in targets:
+                        if isinstance(tgt, ast.Name):
+                            module_dict_consts[tgt.id] = folded
+
+    def _flag_entry(flag: str, kind: str, line: int, *, default: str | None = None, ftype: str = "",
+                    choices: str | None = None, required: bool = False, help_text: str = "") -> None:
+        surface["cli_flags"].append({
+            "flag": flag, "kind": kind, "default": default, "type": ftype, "choices": choices,
+            "required": required, "help": help_text, "file": rel_path, "line": line,
+        })
+
+    def _fn_flags(
+        fn: ast.FunctionDef | ast.AsyncFunctionDef,
+        kind: str,
+        line: int,
+        *,
+        subcmd: str = "",
+    ) -> None:
+        positional = list(fn.args.posonlyargs) + list(fn.args.args)
+        defaults: list[ast.AST | None] = [None] * (len(positional) - len(fn.args.defaults)) + list(fn.args.defaults)
+        pairs = list(zip(positional, defaults)) + list(zip(fn.args.kwonlyargs, fn.args.kw_defaults))
+        prefix = f"[{subcmd}] " if subcmd else ""
+        for arg, default in pairs:
+            if arg.arg in {"self", "cls"}:
+                continue
+            _flag_entry(
+                f"--{arg.arg}", kind, line,
+                default=_literal_text(default), ftype=_safe_unparse(arg.annotation),
+                required=default is None,
+                help_text=(prefix + f"arg of {fn.name}") if subcmd else "",
+            )
+
+    def _resolve_fire_targets(
+        arg_node: ast.AST,
+        enclosing: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    ) -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
+        """Resolve Fire(fn) directly or Fire(var) via command dict / conditional assignments."""
+        out: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+        seen_names: set[str] = set()
+
+        def _add(subcmd: str, name: str) -> None:
+            if name in funcs and name not in seen_names:
+                seen_names.add(name)
+                out.append((subcmd, funcs[name]))
+
+        if isinstance(arg_node, ast.Name):
+            if arg_node.id in funcs:
+                _add("", arg_node.id)
+            elif enclosing is not None:
+                # Inspect local command dicts and variable assignments in the enclosing function.
+                local_dicts: dict[str, list[tuple[str, str]]] = {}
+                for sub in ast.walk(enclosing):
+                    if isinstance(sub, ast.Assign):
+                        if isinstance(sub.value, ast.Dict):
+                            entries: list[tuple[str, str]] = []
+                            for k, v in zip(sub.value.keys, sub.value.values):
+                                if isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(v, ast.Name):
+                                    entries.append((k.value, v.id))
+                            if entries:
+                                for tgt in sub.targets:
+                                    if isinstance(tgt, ast.Name):
+                                        local_dicts[tgt.id] = entries
+                        for tgt in sub.targets:
+                            if isinstance(tgt, ast.Name) and tgt.id == arg_node.id:
+                                for inner in ast.walk(sub.value):
+                                    if isinstance(inner, ast.Name):
+                                        if inner.id in funcs:
+                                            _add("", inner.id)
+                                        elif inner.id in local_dicts:
+                                            for cmd_name, fn_name in local_dicts[inner.id]:
+                                                _add(cmd_name, fn_name)
+        elif isinstance(arg_node, ast.Dict):
+            for k, v in zip(arg_node.keys, arg_node.values):
+                if isinstance(k, ast.Constant) and isinstance(k.value, str) and isinstance(v, ast.Name):
+                    _add(k.value, v.id)
+        return out
+
+    # Track Fire calls inside top-level functions (for indirect dispatch) and module body
+    def _scan_calls(root_node: ast.AST, enclosing: ast.FunctionDef | ast.AsyncFunctionDef | None) -> None:
+        for node in ast.walk(root_node):
+            if isinstance(node, ast.Call):
+                func = node.func
+                fname = _base_name(func)
+                lineno = getattr(node, "lineno", 1)
+                if fname == "add_argument":
+                    names = [a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+                    long_names = [n for n in names if n.startswith("--")] or [n for n in names if n.startswith("-")]
+                    if not long_names and names:
+                        long_names = names[:1]
+                    kw = {k.arg: k.value for k in node.keywords if k.arg}
+                    for name in long_names[:1]:
+                        _flag_entry(
+                            name, "argparse", lineno,
+                            default=_literal_text(kw.get("default")),
+                            ftype=_safe_unparse(kw.get("type")),
+                            choices=_literal_text(kw.get("choices")),
+                            required=isinstance(kw.get("required"), ast.Constant) and bool(kw["required"].value),
+                            help_text=_flag_help(node),
+                        )
+                elif fname.startswith("DEFINE_") and node.args and isinstance(node.args[0], ast.Constant) \
+                        and isinstance(node.args[0].value, str):
+                    default_node = node.args[1] if len(node.args) > 1 else next(
+                        (k.value for k in node.keywords if k.arg == "default"), None
+                    )
+                    help_text = ""
+                    if len(node.args) > 2 and isinstance(node.args[2], ast.Constant) and isinstance(node.args[2].value, str):
+                        help_text = " ".join(node.args[2].value.split())[:100]
+                    else:
+                        help_text = _flag_help(node)
+                    _flag_entry(
+                        f"--{node.args[0].value}", "absl", lineno,
+                        default=_literal_text(default_node), ftype=fname[len("DEFINE_"):].lower(), help_text=help_text,
+                    )
+                elif fname == "Fire" and node.args:
+                    for subcmd, target_fn in _resolve_fire_targets(node.args[0], enclosing):
+                        _fn_flags(target_fn, "fire", lineno, subcmd=subcmd)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for deco in node.decorator_list:
+                    if isinstance(deco, ast.Call) and _base_name(deco.func) in {"option", "argument"}:
+                        names = [a.value for a in deco.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+                        long_names = [n for n in names if n.startswith("--")] or names[:1]
+                        kw = {k.arg: k.value for k in deco.keywords if k.arg}
+                        for name in long_names[:1]:
+                            _flag_entry(
+                                name, "click", getattr(deco, "lineno", 1),
+                                default=_literal_text(kw.get("default")), ftype=_safe_unparse(kw.get("type")),
+                                help_text=_flag_help(deco),
+                            )
+
+    for top in tree.body:
+        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _scan_calls(top, top)
+        else:
+            _scan_calls(top, None)
+            # Detect dynamic `__signature__` augmentation from a module dict constant (e.g. DEFAULTS.items())
+            if isinstance(top, ast.Assign):
+                is_sig_assign = any(
+                    isinstance(t, ast.Attribute) and t.attr == "__signature__"
+                    for t in top.targets
+                )
+                if is_sig_assign:
+                    for inner in ast.walk(top.value):
+                        if isinstance(inner, ast.Name) and inner.id in module_dict_consts:
+                            for key, val in module_dict_consts[inner.id].items():
+                                if isinstance(key, str):
+                                    vtxt = repr(val)
+                                    _flag_entry(
+                                        f"--{key}", "fire", getattr(top, "lineno", 1),
+                                        default=vtxt if len(vtxt) <= _VALUE_CAP else vtxt[: _VALUE_CAP - 3] + "...",
+                                        help_text=f"dynamic signature param from {inner.id}",
+                                    )
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            base_names = [_base_name(b) for b in node.bases]
+            deco_text = [_safe_unparse(d) for d in node.decorator_list]
+            if any(b in _ENUM_BASES for b in base_names):
+                members: list[dict[str, Any]] = []
+                for item in node.body:
+                    if isinstance(item, ast.Assign):
+                        for tgt in item.targets:
+                            if isinstance(tgt, ast.Name) and not tgt.id.startswith("_"):
+                                members.append({"name": tgt.id, "value": _literal_text(item.value) or "<auto>"})
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) \
+                            and not item.target.id.startswith("_") and item.value is not None:
+                        members.append({"name": item.target.id, "value": _literal_text(item.value) or "<auto>"})
+                surface["enums"].append({
+                    "name": node.name, "bases": base_names, "members": members[:96],
+                    "file": rel_path, "line": node.lineno,
+                })
+            elif (
+                any("dataclass" in d or "attrs.define" in d or "attr.s" in d or d.endswith("define") for d in deco_text)
+                or any(b in {"NamedTuple", "TypedDict", "BaseModel", "Protocol"} for b in base_names)
+            ):
+                fields_out: list[dict[str, Any]] = []
+                for item in node.body:
+                    if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        fields_out.append({
+                            "name": item.target.id,
+                            "annotation": _safe_unparse(item.annotation)[:60],
+                            "default": _field_default_text(item.value),
+                        })
+                        lit_members = _extract_literal_members(item.annotation)
+                        if lit_members:
+                            surface["enums"].append({
+                                "name": f"{node.name}.{item.target.id}",
+                                "bases": ["Literal"],
+                                "members": lit_members,
+                                "file": rel_path,
+                                "line": getattr(item, "lineno", node.lineno),
+                            })
+                surface["config_classes"].append({
+                    "name": node.name, "fields": fields_out[:80], "file": rel_path, "line": node.lineno,
+                })
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            value = node.value
+            for tgt in targets:
+                if not isinstance(tgt, ast.Name):
+                    continue
+                lit_members = _extract_literal_members(value)
+                if lit_members:
+                    surface["enums"].append({
+                        "name": tgt.id, "bases": ["Literal"], "members": lit_members,
+                        "file": rel_path, "line": getattr(node, "lineno", 1),
+                    })
+                    continue
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", tgt.id):
+                    continue
+                if tgt.id in {"TOOLS", "__all__"}:
+                    continue
+                text = _literal_text(value)
+                if text is not None:
+                    shape = "literal"
+                    try:
+                        folded_val = _const_fold(value)
+                        if isinstance(folded_val, tuple) and folded_val and all(isinstance(x, str) for x in folded_val):
+                            shape = "vocabulary"
+                    except ValueError:
+                        pass
+                    surface["constants"].append({
+                        "name": tgt.id, "value": text, "shape": shape, "file": rel_path,
+                        "line": getattr(node, "lineno", 1),
+                    })
+                elif isinstance(value, ast.Call) and _base_name(value.func)[:1].isupper():
+                    kwargs = {k.arg: _literal_text(k.value) for k in value.keywords if k.arg}
+                    kwargs = {k: v for k, v in kwargs.items() if v is not None}
+                    rendered = ", ".join(f"{k}={v}" for k, v in kwargs.items())
+                    surface["constants"].append({
+                        "name": tgt.id,
+                        "value": f"{_base_name(value.func)}({rendered})"[:_VALUE_CAP * 2],
+                        "shape": "struct", "file": rel_path, "line": getattr(node, "lineno", 1),
+                    })
+                else:
+                    sym_map = _symbolic_mapping_text(value)
+                    if sym_map is not None:
+                        surface["constants"].append({
+                            "name": tgt.id, "value": sym_map, "shape": "mapping", "file": rel_path,
+                            "line": getattr(node, "lineno", 1),
+                        })
+
+    for key in surface:
+        surface[key] = surface[key][:_SURFACE_CAP]
+    return surface
+
+
 def _analyze_python_file(
     rel_path: str,
     text: str,
@@ -463,6 +931,7 @@ def _analyze_python_file(
             "parse_errors": parse_errors,
             "cli_parsers": [],
             "mcp_tools": [],
+            "surface": _empty_surface(),
         }
 
     stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
@@ -805,6 +1274,7 @@ def _analyze_python_file(
         "parse_errors": parse_errors,
         "cli_parsers": cli_parsers,
         "mcp_tools": mcp_tools,
+        "surface": _extract_python_surface(tree, rel_path),
     }
 
 
@@ -1103,11 +1573,16 @@ def _analyze_js_ts_file(rel_path: str, text: str, language: str) -> dict[str, An
         "parse_errors": [],
         "cli_parsers": [],
         "mcp_tools": [],
+        "surface": _empty_surface(),
     }
 
 
 def _symbol_matches_tokens(name: str, slug: str, tokens: list[str], variants: set[str]) -> bool:
     low = name.lower()
+    if tokens:
+        tok_stems = {_stem_token(t) for t in tokens}
+        if tok_stems <= _stem_set(name):
+            return True
     if slug in low or slug.replace("-", "_") in low or slug.replace("-", "") in low:
         return True
     if tokens and all(t in low for t in tokens):
@@ -1123,11 +1598,18 @@ def analyze_feature(
     *,
     max_files: int = 2000,
     signing_key: str = "",
+    include_vendor: bool = False,
 ) -> dict[str, Any]:
     """Dissect a named feature in a repository into a proof-backed Feature Map.
 
     Read-only analysis using Python AST + JS/TS regex. Never modifies target files
     and never copies proprietary implementation source bodies into the output.
+
+    Matching is morphology-aware (``sampler``/``sampling``, ``fitter``/``fitting``),
+    treats a directory named after the feature as the feature's home package,
+    skips vendored trees and minified bundles (reported under ``evidence``),
+    and surfaces the declarative contract (CLI flags, enum members, constants,
+    config defaults) under ``contract_surface``.
     """
     start = time.perf_counter()
     root = Path(repo).resolve()
@@ -1163,7 +1645,10 @@ def analyze_feature(
             "external_deps": {"stdlib": [], "third_party": [], "internal": [], "by_file": {}},
             "effects": ["none"],
             "failure_modes": [],
-            "evidence": {"contract_files": [], "rattle_files": [], "test_files": []},
+            "evidence": {"contract_files": [], "doc_files": [], "rattle_files": [], "test_files": [],
+                         "vendored_dirs": [], "minified_files": []},
+            "contract_surface": _empty_surface(),
+            "suggested_features": [],
             "metrics": {
                 "files_scanned": 0,
                 "matched_files": 0,
@@ -1188,11 +1673,24 @@ def analyze_feature(
     evidence_contracts: list[str] = []
     evidence_rattle: list[str] = []
     evidence_tests: list[str] = []
+    evidence_docs: list[str] = []
+    doc_headings: list[dict[str, Any]] = []
+    vendored_dirs: list[str] = []
+    minified_files: list[str] = []
     read_errors: list[str] = []
+    tok_stems = {_stem_token(t) for t in tokens}
 
     files_scanned = 0
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in _SKIP_DIRS:
+                continue
+            if d.lower() in _VENDOR_DIRS and not include_vendor:
+                vendored_dirs.append((Path(dirpath) / d).relative_to(root).as_posix())
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         if files_scanned >= max_files:
             break
         dir_p = Path(dirpath)
@@ -1204,17 +1702,34 @@ def analyze_feature(
             ext = path.suffix.lower()
             rel_lower = rel.lower()
 
-            # Collect contract/rattle evidence matching feature tokens
-            if ext == ".md" and ("contracts/" in rel_lower or "docs/" in rel_lower):
-                if any(v in rel_lower for v in variants):
-                    evidence_contracts.append(rel)
-                else:
-                    try:
-                        head = path.read_text(encoding="utf-8", errors="ignore")[:800].lower()
-                        if slug in head or (tokens and all(t in head for t in tokens)):
-                            evidence_contracts.append(rel)
-                    except OSError as exc:
-                        read_errors.append(f"{rel}: {exc}")
+            # Collect contract/doc evidence matching feature tokens (any Markdown, not only docs/)
+            if ext == ".md":
+                is_contract_dir = "contracts/" in rel_lower or "docs/" in rel_lower
+                bucket = evidence_contracts if is_contract_dir else evidence_docs
+                try:
+                    md_text = path.read_text(encoding="utf-8", errors="ignore")[:400_000]
+                except OSError as exc:
+                    read_errors.append(f"{rel}: {exc}")
+                    continue
+                md_low = md_text.lower()
+                headings = [
+                    (idx, line.lstrip("#").strip())
+                    for idx, line in enumerate(md_text.splitlines(), start=1)
+                    if line.startswith("#")
+                ]
+                heading_hits = [
+                    (idx, h) for idx, h in headings
+                    if tok_stems and tok_stems <= _stem_set(h)
+                ]
+                if (
+                    any(v in rel_lower for v in variants)
+                    or slug in md_low[:800]
+                    or (tokens and all(t in md_low[:800] for t in tokens))
+                    or heading_hits
+                ):
+                    bucket.append(rel)
+                    for idx, h in heading_hits[:6]:
+                        doc_headings.append({"file": rel, "line": idx, "heading": h[:100]})
                 continue
             if ext == ".rt":
                 if any(v in rel_lower for v in variants):
@@ -1239,6 +1754,9 @@ def analyze_feature(
                 continue
 
             lang = _detect_language(path)
+            if _looks_minified(rel, text, lang):
+                minified_files.append(rel)
+                continue
             file_meta[rel] = {
                 "path": rel,
                 "stem": path.stem.lower(),
@@ -1264,11 +1782,13 @@ def analyze_feature(
 
     # Pass 1: parse only files matching feature tokens in path or content
     primary_files: list[tuple[float, str]] = []
+    home_files: set[str] = set()
     for rel, meta in file_meta.items():
         stem = meta["stem"]
         path_low = rel.lower()
         text_low = meta["text_lower"]
-        if not any(v in path_low or v in text_low for v in variants):
+        path_stems = _stem_set(rel)
+        if not (any(v in path_low or v in text_low for v in variants) or (tok_stems & path_stems)):
             continue
         parsed = _ensure_parsed(rel)
         score = 0.0
@@ -1276,9 +1796,14 @@ def analyze_feature(
         if stem in variants or slug in stem or slug.replace("-", "_") in stem:
             score += 12.0
         else:
-            stem_hits = sum(1 for t in tokens if t in path_low)
+            stem_hits = sum(1 for t in tokens if t in path_low or _stem_token(t) in path_stems)
             if stem_hits:
                 score += 4.0 * stem_hits
+
+        # A directory named after the feature is the feature's home package.
+        if tok_stems and any(tok_stems <= _stem_set(d) for d in path_low.split("/")[:-1]):
+            score += 6.0
+            home_files.add(rel)
 
         sym_matches = sum(
             1 for s in parsed["symbols"]
@@ -1304,6 +1829,11 @@ def analyze_feature(
         primary_set = {rel for sc, rel in primary_files if sc >= 6.0}
     else:
         primary_set = {rel for sc, rel in primary_files[:8]}
+    # Every file of a feature-named package belongs to the feature (bounded to keep output reviewable).
+    primary_set |= {rel for sc, rel in primary_files if rel in home_files and sc >= 6.0}
+    if len(primary_set) > _MAX_PRIMARY_FILES:
+        ranked_primary = [rel for sc, rel in primary_files if rel in primary_set][:_MAX_PRIMARY_FILES]
+        primary_set = set(ranked_primary)
 
     # Pass 2: expand 1 hop to find entrypoints/integrations importing or calling primary modules
     primary_stems = {file_meta[r]["stem"] for r in primary_set}
@@ -1357,6 +1887,7 @@ def analyze_feature(
     selected_call_edges: list[CallEdge] = []
     selected_data_flow: list[DataFlowEdge] = []
     selected_failures: list[dict[str, Any]] = []
+    selected_surface = _empty_surface()
     deps_stdlib: set[str] = set()
     deps_third_party: set[str] = set()
     deps_internal: set[str] = set()
@@ -1439,6 +1970,25 @@ def analyze_feature(
         selected_data_flow.extend(kept_df)
         selected_failures.extend(kept_fails)
 
+        file_surface = parsed.get("surface") or _empty_surface()
+        if role == "primary":
+            for key in selected_surface:
+                selected_surface[key].extend(file_surface.get(key, []))
+        else:
+            # Consumer files contribute flags whose name/help/path mention the feature,
+            # or top-level Fire/click/absl entry scripts (e.g. inference.py, reconstruct.py)
+            # that directly invoke a primary module.
+            is_top_cli = "/" not in rel
+            file_matches_feature = bool(tok_stems and tok_stems <= _stem_set(rel))
+            for flag in file_surface.get("cli_flags", []):
+                flag_matches = bool(
+                    tok_stems and tok_stems <= _stem_set(f"{flag['flag']} {flag['help']}")
+                )
+                if flag_matches or file_matches_feature or (
+                    is_top_cli and flag["kind"] in {"fire", "click", "absl"}
+                ):
+                    selected_surface["cli_flags"].append(flag)
+
         for s in kept_syms:
             for eff in s.effects:
                 if eff != "none":
@@ -1500,6 +2050,8 @@ def analyze_feature(
             seen_ep.add(k)
             final_eps.append(ep)
 
+    selected_surface = _dedupe_surface(selected_surface)
+    surface_counts = _surface_counts(selected_surface)
     elapsed_ms = round((time.perf_counter() - start) * 1000, 3)
 
     # Build canonical receipt over proof metrics and file hashes
@@ -1519,6 +2071,9 @@ def analyze_feature(
         "stdlib_deps": sorted(deps_stdlib),
         "copied_source_lines": 0,
         "file_hashes": file_hashes,
+        "contract_surface_counts": surface_counts,
+        "vendored_dirs_skipped": len(vendored_dirs),
+        "minified_files_skipped": len(minified_files),
     }
     receipt = build_teardown_receipt(receipt_payload, signing_key=signing_key)
     receipt_ok, receipt_errs = verify_teardown_receipt(receipt, signing_key=signing_key)
@@ -1539,6 +2094,13 @@ def analyze_feature(
         reasons.append(f"no symbols extracted for feature {feature!r}")
     if not receipt_ok:
         reasons.extend(receipt_errs)
+    suggestions = (
+        _suggest_features(root, tokens, tok_stems, doc_headings, file_meta)
+        if (not file_entries or not win)
+        else []
+    )
+    if suggestions:
+        reasons.append("did you mean: " + ", ".join(s_["feature"] for s_ in suggestions[:5]))
     if win:
         reasons.append(
             f"mapped {len(file_entries)} file(s), {len(final_eps)} entry point(s), "
@@ -1571,8 +2133,14 @@ def analyze_feature(
             "contract_files": sorted(set(evidence_contracts)),
             "rattle_files": sorted(set(evidence_rattle)),
             "test_files": sorted(set(evidence_tests)),
+            "doc_files": sorted(set(evidence_docs)),
+            "doc_headings": doc_headings[:40],
+            "vendored_dirs": sorted(set(vendored_dirs)),
+            "minified_files": sorted(set(minified_files)),
             "read_errors": read_errors,
         },
+        "contract_surface": selected_surface,
+        "suggested_features": suggestions,
         "metrics": {
             "files_scanned": files_scanned,
             "matched_files": len(file_entries),
@@ -1584,6 +2152,234 @@ def analyze_feature(
             "data_flow_edges_count": len(selected_data_flow),
             "external_third_party_count": len(deps_third_party),
             "stdlib_deps_count": len(deps_stdlib),
+            "cli_flags_count": surface_counts["cli_flags"],
+            "enums_count": surface_counts["enums"],
+            "enum_members_count": surface_counts["enum_members"],
+            "constants_count": surface_counts["constants"],
+            "config_classes_count": surface_counts["config_classes"],
+            "vendored_dirs_skipped": len(vendored_dirs),
+            "minified_files_skipped": len(minified_files),
+            "copied_source_lines": 0,
+            "analysis_ms": elapsed_ms,
+        },
+        "license_notice": LICENSE_AND_IP_RULE,
+        "receipt": receipt,
+    }
+
+
+def _surface_counts(surface: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
+    return {
+        "cli_flags": len(surface["cli_flags"]),
+        "enums": len(surface["enums"]),
+        "enum_members": sum(len(e["members"]) for e in surface["enums"]),
+        "constants": len(surface["constants"]),
+        "config_classes": len(surface["config_classes"]),
+    }
+
+
+def _dedupe_surface(surface: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    out = _empty_surface()
+    seen: set[tuple[Any, ...]] = set()
+    for key, items in surface.items():
+        for item in items:
+            ident = (key, item.get("file"), item.get("line"), item.get("flag") or item.get("name"))
+            if ident in seen:
+                continue
+            seen.add(ident)
+            out[key].append(item)
+        out[key].sort(key=lambda it: (it.get("file", ""), it.get("line", 0)))
+    return out
+
+
+_GENERIC_FEATURE_STEMS = frozenset({"init", "main", "util", "test", "base", "common", "type", "typ", "src", "lib", "core", "model"})
+
+
+def _suggest_features(
+    root: Path,
+    tokens: list[str],
+    tok_stems: set[str],
+    doc_headings: list[dict[str, Any]],
+    file_meta: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Rank candidate feature names (packages/modules) that overlap the query's stems."""
+    scored: dict[str, dict[str, Any]] = {}
+    for rel in file_meta:
+        parts = rel.lower().split("/")
+        candidates = [(p_, "package") for p_ in parts[:-1]] + [(Path(parts[-1]).stem, "module")]
+        for name, kind in candidates:
+            stems = _stem_set(name) - _GENERIC_FEATURE_STEMS
+            overlap = len(stems & tok_stems)
+            if not overlap:
+                continue
+            cur = scored.setdefault(name, {"feature": name, "kind": kind, "overlap": overlap, "files": 0})
+            cur["files"] += 1
+            cur["overlap"] = max(cur["overlap"], overlap)
+    ranked = sorted(scored.values(), key=lambda d: (-d["overlap"], -d["files"], d["feature"]))
+    suggestions = ranked[:8]
+    for h in doc_headings[:3]:
+        suggestions.append({"feature": h["heading"], "kind": "doc_heading", "overlap": 1, "files": 0})
+    return suggestions
+
+
+def inventory_repo(
+    repo: Path | str,
+    *,
+    max_files: int = 4000,
+    max_features: int = 120,
+    include_vendor: bool = False,
+    signing_key: str = "",
+) -> dict[str, Any]:
+    """Enumerate candidate features of a repository without needing a feature name.
+
+    ``analyze_feature`` answers "how does feature X work"; ``inventory_repo`` answers
+    "what features exist" so a manual read is no longer needed to know what to ask.
+    Candidates are packages (directories with >= 2 source files) and rich modules
+    (>= 3 public symbols or any CLI flag / enum), each with file counts, sample public
+    symbols, and contract-surface counts, plus global CLI flags and doc headings.
+    """
+    start = time.perf_counter()
+    root = Path(repo).resolve()
+    if not root.is_dir():
+        raise ValueError(f"repository directory not found: {root}")
+    local_roots = _local_python_roots(root)
+    vendored_dirs: list[str] = []
+    minified_files: list[str] = []
+    test_files = 0
+    modules: dict[str, dict[str, Any]] = {}
+    doc_headings: list[dict[str, Any]] = []
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        kept: list[str] = []
+        for d in sorted(dirnames):
+            if d in _SKIP_DIRS:
+                continue
+            if d.lower() in _VENDOR_DIRS and not include_vendor:
+                vendored_dirs.append((Path(dirpath) / d).relative_to(root).as_posix())
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+        for fname in sorted(filenames):
+            path = Path(dirpath) / fname
+            rel = path.relative_to(root).as_posix()
+            ext = path.suffix.lower()
+            if ext == ".md":
+                try:
+                    md_text = path.read_text(encoding="utf-8", errors="ignore")[:200_000]
+                except OSError:
+                    continue
+                for idx, line in enumerate(md_text.splitlines(), start=1):
+                    if line.startswith(("# ", "## ")) and len(doc_headings) < 120:
+                        doc_headings.append({"file": rel, "line": idx, "heading": line.lstrip("#").strip()[:100]})
+                continue
+            if ext not in SUPPORTED_EXTENSIONS or scanned >= max_files:
+                continue
+            scanned += 1
+            if _is_test_path(rel):
+                test_files += 1
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            lang = _detect_language(path)
+            if _looks_minified(rel, text, lang):
+                minified_files.append(rel)
+                continue
+            parsed = (
+                _analyze_python_file(rel, text, local_roots)
+                if lang == "python"
+                else _analyze_js_ts_file(rel, text, lang)
+            )
+            surface = parsed.get("surface") or _empty_surface()
+            public = [
+                sym.name for sym in parsed["symbols"]
+                if sym.exported and "." not in sym.name and not sym.name.startswith("_")
+            ]
+            modules[rel] = {
+                "path": rel,
+                "language": lang,
+                "lines": len(text.splitlines()),
+                "public_symbols": public,
+                "surface": surface,
+                "sha256": _sha256_text(text),
+            }
+
+    features: dict[str, dict[str, Any]] = {}
+    dir_files: dict[str, list[str]] = {}
+    for rel in modules:
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            dir_files.setdefault("/".join(parts[:depth]), []).append(rel)
+    for dir_rel, files in dir_files.items():
+        if len(files) < 2:
+            continue
+        syms = [s_ for f in files for s_ in modules[f]["public_symbols"]]
+        surf = _empty_surface()
+        for f in files:
+            for key in surf:
+                surf[key].extend(modules[f]["surface"].get(key, []))
+        features[dir_rel] = {
+            "feature": Path(dir_rel).name, "path": dir_rel, "kind": "package",
+            "files": len(files), "lines": sum(modules[f]["lines"] for f in files),
+            "sample_symbols": syms[:6], "surface": _surface_counts(surf),
+        }
+    for rel, meta in modules.items():
+        counts = _surface_counts(meta["surface"])
+        if len(meta["public_symbols"]) >= 3 or counts["cli_flags"] or counts["enums"]:
+            stem = Path(rel).stem
+            if stem == "__init__":
+                continue
+            features[rel] = {
+                "feature": stem, "path": rel, "kind": "module", "files": 1, "lines": meta["lines"],
+                "sample_symbols": meta["public_symbols"][:6], "surface": counts,
+            }
+    ranked = sorted(
+        features.values(),
+        key=lambda f: (-(f["files"] * 2 + f["surface"]["cli_flags"] + f["surface"]["enums"] * 2), f["path"]),
+    )[:max_features]
+    cli_entrypoints = sorted({
+        flag["file"] for meta in modules.values() for flag in meta["surface"]["cli_flags"]
+    })
+    total_surface = _empty_surface()
+    for meta in modules.values():
+        for key in total_surface:
+            total_surface[key].extend(meta["surface"].get(key, []))
+    totals = _surface_counts(total_surface)
+    elapsed_ms = round((time.perf_counter() - start) * 1000, 3)
+    receipt = build_teardown_receipt(
+        {
+            "repo": str(root),
+            "mode": "inventory",
+            "source_files": len(modules),
+            "test_files": test_files,
+            "features_count": len(ranked),
+            "contract_surface_counts": totals,
+            "vendored_dirs_skipped": len(vendored_dirs),
+            "minified_files_skipped": len(minified_files),
+            "copied_source_lines": 0,
+            "file_hashes": {rel: meta["sha256"] for rel, meta in sorted(modules.items())},
+        },
+        signing_key=signing_key,
+    )
+    return {
+        "tool": "rattle-teardown",
+        "mode": "inventory",
+        "repo": str(root),
+        "verdict": "win" if ranked else "rejected",
+        "features": ranked,
+        "cli_entrypoints": cli_entrypoints,
+        "doc_headings": doc_headings,
+        "vendored_dirs": sorted(vendored_dirs),
+        "minified_files": sorted(minified_files),
+        "metrics": {
+            "source_files": len(modules),
+            "test_files": test_files,
+            "features_count": len(ranked),
+            "cli_flags_count": totals["cli_flags"],
+            "enums_count": totals["enums"],
+            "enum_members_count": totals["enum_members"],
+            "constants_count": totals["constants"],
+            "config_classes_count": totals["config_classes"],
             "copied_source_lines": 0,
             "analysis_ms": elapsed_ms,
         },
@@ -1652,6 +2448,23 @@ def extract_contract(
         ensures_lines.append(
             f"- Implementation remains zero-dependency using standard library primitives ({', '.join(stdlib_deps[:10]) or 'stdlib'})."
         )
+    surface = feature_map.get("contract_surface") or {}
+    flags = surface.get("cli_flags") or []
+    if flags:
+        flag_text = ", ".join(
+            f"{f['flag']}" + (f" (default {f['default']})" if f.get("default") not in (None, "") else "")
+            for f in flags[:12]
+        )
+        requires_lines.append(f"- CLI/config surface accepts {len(flags)} observed flag(s): {flag_text}.")
+    for enum in (surface.get("enums") or [])[:6]:
+        labels = ", ".join(m["name"] for m in enum["members"][:16])
+        ensures_lines.append(f"- Enumeration `{enum['name']}` exposes exactly the observed labels: {labels}.")
+    for const in (surface.get("constants") or [])[:10]:
+        if const.get("shape") == "literal" and len(const["value"]) <= 60:
+            ensures_lines.append(f"- Observed fixed setting `{const['name']}` = {const['value']} is preserved or explicitly versioned.")
+    for cfg in (surface.get("config_classes") or [])[:6]:
+        names = ", ".join(f["name"] for f in cfg["fields"][:16])
+        ensures_lines.append(f"- Config schema `{cfg['name']}` preserves observed fields and defaults: {names}.")
     ensures_lines.append(
         "- Clean-room verification passes: unit tests and acceptance commands verify behavior end-to-end with zero copied proprietary code and an offline-verifiable SHA-256 receipt."
     )

@@ -160,7 +160,151 @@ def _tool_teardown_analyze(args: dict[str, Any]) -> dict[str, Any]:
         repo,
         str(args["feature"]),
         max_files=int(args.get("max_files") or 2000),
+        include_vendor=bool(args.get("include_vendor", False)),
     )
+
+
+def _tool_teardown_inventory(args: dict[str, Any]) -> dict[str, Any]:
+    from .teardown import inventory_repo
+
+    repo = Path(str(args.get("repo") or ".")).resolve()
+    return inventory_repo(
+        repo,
+        max_features=int(args.get("max_features") or 120),
+        include_vendor=bool(args.get("include_vendor", False)),
+    )
+
+
+def _tool_human_head_morph(args: dict[str, Any]) -> dict[str, Any]:
+    from .head_morph import (
+        HeadMorphSliders,
+        RattleExpressionSampler,
+        RattleIdentitySampler,
+        UPSTREAM_ATTRIBUTION,
+        demo_head_morph,
+        slider_catalog,
+    )
+
+    if args.get("demo"):
+        return demo_head_morph(seed=int(args.get("seed") or 7))
+    if args.get("catalog"):
+        return slider_catalog()
+
+    expr_sampler = RattleExpressionSampler()
+    id_sampler = RattleIdentitySampler()
+    seed = int(args.get("seed") or 0)
+
+    expr_weights: dict[str, float] = {}
+    if args.get("blend_expressions"):
+        expr_weights = expr_sampler.blend_expressions(dict(args["blend_expressions"]), seed=seed)
+    elif args.get("expression"):
+        expr_weights = expr_sampler.sample_expression(str(args["expression"]), num_samples=1, seed=seed)[0]
+
+    ident_sliders: dict[str, float] = dict(args.get("identity_sliders") or {})
+    dna_patch: dict[str, Any] = {}
+    if args.get("presentation") and args.get("palette"):
+        sampled = id_sampler.sample_identity(
+            str(args["presentation"]),
+            str(args["palette"]),
+            num_samples=1,
+            seed=seed,
+        )[0]
+        base_sliders = dict(sampled["morph"].identity)
+        base_sliders.update(ident_sliders)
+        ident_sliders = base_sliders
+        dna_patch = sampled["dna_patch"]
+
+    morph = HeadMorphSliders(
+        identity=ident_sliders,
+        expression=expr_weights,
+        pose=dict(args.get("pose") or {}),
+    )
+    return {
+        "tool": "rattle-head-morph",
+        "verdict": "win",
+        "morph_hash": morph.morph_hash,
+        "morph": morph.to_dict(),
+        "openxr_weights": morph.openxr_weights(),
+        "dna_patch": dna_patch,
+        "attribution": UPSTREAM_ATTRIBUTION,
+    }
+
+
+def _tool_human_photo_fit(args: dict[str, Any]) -> dict[str, Any]:
+    from .head_morph import (
+        PhotoFitObservation,
+        PhotoFitRequest,
+        PhotoFitScenario,
+        RattlePhotoFitter,
+        demo_head_morph,
+    )
+
+    if args.get("demo") or not args.get("reference_images"):
+        return demo_head_morph(seed=int(args.get("seed") or 7))["photo_fit"]
+
+    obs = [PhotoFitObservation(image_path=Path(str(p)).resolve()) for p in args["reference_images"]]
+    scenario = PhotoFitScenario(str(args.get("scenario") or "single_person_image"))
+    req = PhotoFitRequest(
+        observations=obs,
+        scenario=scenario,
+        base_sentence=str(args.get("sentence") or ""),
+        max_iters=int(args.get("max_iters") or 10),
+        signing_key=str(args.get("signing_key") or ""),
+    )
+    return RattlePhotoFitter().fit(req)
+
+
+def _tool_multiview_capture_verify(args: dict[str, Any]) -> dict[str, Any]:
+    from .multiview import (
+        capture_human_multiview,
+        demo_multiview,
+        evaluate_reconstruction_contract,
+        resolve_view_plan,
+    )
+
+    if args.get("demo"):
+        return demo_multiview(signing_key=str(args.get("signing_key") or ""))
+
+    if args.get("data_dir") and not args.get("sentence"):
+        return evaluate_reconstruction_contract(
+            Path(str(args["data_dir"])).resolve(),
+            recipe=dict(args["recipe"]) if args.get("recipe") else None,
+            previous_recipe=dict(args["previous_recipe"]) if args.get("previous_recipe") else None,
+            carve_hull=bool(args.get("carve_hull", True)),
+            voxel_size=float(args.get("voxel_size") or 0.09),
+            signing_key=str(args.get("signing_key") or ""),
+        )
+
+    plan = resolve_view_plan(
+        views_per_layer=int(args.get("views_per_layer") or 6),
+        layer_pitches=tuple(int(p) for p in (args.get("layer_pitches") or [15])),
+        start_yaw=int(args.get("start_yaw") or 0),
+        yaw_span=int(args.get("yaw_span") or 360),
+        external_reference_count=int(args.get("external_reference_count") or 0),
+    )
+    out_dir = (
+        Path(str(args["out_dir"])).resolve()
+        if args.get("out_dir")
+        else Path(tempfile.mkdtemp(prefix="sf_mcp_multiview_")) / "capture"
+    )
+    cap = capture_human_multiview(
+        str(args.get("sentence") or "32-year-old engineer, studio neutral pose"),
+        view_plan=plan,
+        out_dir=out_dir,
+        image_width=int(args.get("width") or 96),
+        image_height=int(args.get("height") or 144),
+        num_frames=int(args.get("frames") or 1),
+        overwrite=True,
+        signing_key=str(args.get("signing_key") or ""),
+    )
+    ver = evaluate_reconstruction_contract(
+        out_dir,
+        recipe=dict(args["recipe"]) if args.get("recipe") else None,
+        carve_hull=bool(args.get("carve_hull", True)),
+        voxel_size=float(args.get("voxel_size") or 0.09),
+        signing_key=str(args.get("signing_key") or ""),
+    )
+    return {"capture": cap, "verification": ver, "verdict": ver["verdict"]}
 
 
 def _tool_decay_context(args: dict[str, Any]) -> dict[str, Any]:
@@ -671,13 +815,69 @@ TOOLS: dict[str, dict[str, Any]] = {
         "handler": _tool_scene_render,
     },
     "teardown_analyze": {
-        "description": "Rattle Teardown clean-room feature dissection: maps entry points, files, symbols, call graph edges (Python AST + JS/TS regex), data flow, and external deps with an offline-verifiable SHA-256 receipt. Analyze only code you have legal rights to inspect.",
+        "description": "Rattle Teardown clean-room feature dissection: maps entry points, files, symbols, call graph edges (Python AST + JS/TS regex), data flow, contract surface (CLI flags, enums, constants, config classes), and external deps with an offline-verifiable SHA-256 receipt. Analyze only code you have legal rights to inspect.",
         "inputSchema": {"type": "object", "properties": {
             "feature": {"type": "string"},
             "repo": {"type": "string", "default": "."},
-            "max_files": {"type": "integer", "default": 2000}},
+            "max_files": {"type": "integer", "default": 2000},
+            "include_vendor": {"type": "boolean", "default": False}},
             "required": ["feature"]},
         "handler": _tool_teardown_analyze,
+    },
+    "teardown_inventory": {
+        "description": "Rattle Teardown repository inventory: enumerate candidate features, CLI entrypoints/flags, enums, Literal vocabularies, constants, config schemas, doc headings, and skipped vendored/minified trees without needing a feature name.",
+        "inputSchema": {"type": "object", "properties": {
+            "repo": {"type": "string", "default": "."},
+            "max_features": {"type": "integer", "default": 120},
+            "include_vendor": {"type": "boolean", "default": False}}},
+        "handler": _tool_teardown_inventory,
+    },
+    "human_head_morph": {
+        "description": "Rattle Head Morph (clean-room stdlib, inspired by Google GNM, Apache-2.0): inspect/apply 26 parametric head morph sliders, 20-class semantic expression & identity sampling/blending, Mari UDIM 1001-1007 mapping, and 68-channel OpenXR blendshapes.",
+        "inputSchema": {"type": "object", "properties": {
+            "catalog": {"type": "boolean", "default": False},
+            "demo": {"type": "boolean", "default": False},
+            "expression": {"type": "string"},
+            "blend_expressions": {"type": "object"},
+            "presentation": {"type": "string"},
+            "palette": {"type": "string"},
+            "identity_sliders": {"type": "object"},
+            "pose": {"type": "object"},
+            "seed": {"type": "integer", "default": 0}}},
+        "handler": _tool_human_head_morph,
+    },
+    "human_photo_fit": {
+        "description": "Rattle Photo-Fit (clean-room stdlib, inspired by Google GNM Prediction, Apache-2.0): multi-stage photo-fit optimization interface over single/multi-image or video scenarios with warmup-cosine schedules, fitted HeadMorphSliders + HumanDNA + OpenXR weights, and Receipt v2.0.",
+        "inputSchema": {"type": "object", "properties": {
+            "reference_images": {"type": "array", "items": {"type": "string"}},
+            "scenario": {"type": "string", "enum": ["single_person_image", "single_person_images", "independent_images", "single_person_video"], "default": "single_person_image"},
+            "sentence": {"type": "string", "default": ""},
+            "max_iters": {"type": "integer", "default": 10},
+            "signing_key": {"type": "string", "default": ""},
+            "demo": {"type": "boolean", "default": False}}},
+        "handler": _tool_human_photo_fit,
+    },
+    "multiview_capture_verify": {
+        "description": "Rattle Multiview (clean-room stdlib, inspired by Ant Research 4DAnyone, Apache-2.0): validated multi-view capture planning, calibrated OpenCV dataset rendering, pure-stdlib visual-hull carving, and C1-C5 reconstruction & resume-invariance contract verification with Receipt v2.0.",
+        "inputSchema": {"type": "object", "properties": {
+            "demo": {"type": "boolean", "default": False},
+            "data_dir": {"type": "string"},
+            "sentence": {"type": "string"},
+            "out_dir": {"type": "string"},
+            "views_per_layer": {"type": "integer", "default": 6},
+            "layer_pitches": {"type": "array", "items": {"type": "integer"}},
+            "start_yaw": {"type": "integer", "default": 0},
+            "yaw_span": {"type": "integer", "default": 360},
+            "external_reference_count": {"type": "integer", "default": 0},
+            "width": {"type": "integer", "default": 96},
+            "height": {"type": "integer", "default": 144},
+            "frames": {"type": "integer", "default": 1},
+            "recipe": {"type": "object"},
+            "previous_recipe": {"type": "object"},
+            "carve_hull": {"type": "boolean", "default": True},
+            "voxel_size": {"type": "number", "default": 0.09},
+            "signing_key": {"type": "string", "default": ""}}},
+        "handler": _tool_multiview_capture_verify,
     },
     "decay_context": {
         "description": "Rattle Decay (Caudal context-pollution brake): compute decayed attention scores over context items or repo ledger, evict stale threads while preserving frequent topics, and return token savings with a SHA-256 receipt.",
