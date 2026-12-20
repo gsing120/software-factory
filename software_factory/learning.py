@@ -115,10 +115,20 @@ def heal_report(repo: Path) -> dict[str, Any]:
     actions = []
     for lesson in lessons:
         verdict = classify_failure(f"{lesson.signature} {lesson.lesson}")
+        precedent = None
+        try:
+            from .recall import cached_index
+            hits = [h for h in cached_index(repo).query(lesson.lesson, top_k=4)["hits"]
+                    if not h["source"].startswith(".factory/")]
+            if hits:
+                precedent = {"source": hits[0]["source"], "score": hits[0]["score"]}
+        except Exception:
+            precedent = None
         actions.append({
             "lesson_id": lesson.id, "hit_count": lesson.hit_count,
             "category": verdict["category"], "heal_action": verdict["heal_action"],
             "auto_apply": verdict["auto_apply"], "needs_human": verdict["needs_human"],
+            "recalled_precedent": precedent,
         })
     state_path = repo / ".factory" / "state.json"
     state = {}

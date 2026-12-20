@@ -50,3 +50,41 @@ class RecallTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecallImprovesFactoryTests(unittest.TestCase):
+    def _repo(self, tmp):
+        repo = Path(tmp)
+        (repo / "contracts").mkdir()
+        (repo / "contracts" / "money.md").write_text(
+            "# Money contract\n\nTransfers conserve total balance. "
+            "Invalid amounts are rejected and balances remain unchanged.\n")
+        (repo / "src").mkdir()
+        (repo / "src" / "pay.py").write_text("def pay():\n    return True\n")
+        return repo
+
+    def test_coder_prompt_recalls_governing_contract(self):
+        from software_factory.context import pack_coder_prompt
+        from software_factory.models import WorkOrder
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            order = WorkOrder(id="WO-1", title="Fix payment transfer balances",
+                              description="conserve total balance on transfer",
+                              scope_files=["src/pay.py"])
+            prompt, _ = pack_coder_prompt(repo, order, [], max_tokens=4000)
+            self.assertIn("Recalled Factory Memory", prompt)
+            self.assertIn("contracts/money.md", prompt)
+            self.assertIn("conserve total balance", prompt)
+
+    def test_heal_report_recalls_precedent(self):
+        from software_factory.learning import heal_report
+        from software_factory.ledger import FactoryLedger
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            ledger = FactoryLedger(repo / ".factory")
+            ledger.record_lesson("transfer balance changed on invalid amount",
+                                 ["src/pay.py"],
+                                 "Transfer changed balances on invalid amount; conserve total")
+            report = heal_report(repo)
+            self.assertEqual(report["actions"][0]["recalled_precedent"]["source"],
+                             "contracts/money.md")

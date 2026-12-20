@@ -22,6 +22,22 @@ query under 10 ms on the indexed corpus, checked by `sf recall bench`.
 Measured Dec 20, 2026 on this repo: 563 chunks, median 1.55 ms,
 p95 2.52 ms, verdict win.
 
+## How it improves the factory itself
+
+Recall is not a side tool. It is wired into the core loops:
+
+- **Coder prompts:** every work order prompt carries a Recalled Factory
+  Memory section with the most relevant contracts, lessons, and docs for
+  that order, found semantically in milliseconds instead of loading the
+  whole repo or hoping the agent guesses. Retries also recall against the
+  failing gate output.
+- **Cold review:** the independent reviewer receives recalled governing
+  standards alongside the diff, still with zero coder reasoning.
+- **Self-healing:** every heal action carries a recalled precedent, the
+  contract or doc that governs that failure class.
+- **One shared index:** built once per corpus version and reused by every
+  loop in-process, so memory gets cheaper as more loops run.
+
 ## Commands
 
 ```bash

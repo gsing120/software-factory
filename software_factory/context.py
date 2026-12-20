@@ -137,6 +137,23 @@ def _format_lessons(lessons: list[FailureLesson]) -> str:
     return "\n".join(lines)
 
 
+def _recalled_memory(repo_root: Path, order: WorkOrder, extra: str = "") -> str:
+    """Semantic recall of relevant contracts/lessons/docs for this order."""
+    try:
+        from .recall import recall_context
+    except ImportError:
+        return ""
+    query = " ".join([order.title, order.description,
+                      " ".join(order.acceptance_criteria),
+                      " ".join(order.scope_files), extra])
+    text, _hits = recall_context(
+        repo_root, query, top_k=4,
+        exclude_sources=set(order.scope_files),
+        max_chars=2400,
+    )
+    return text
+
+
 def _format_order_header(order: WorkOrder) -> str:
     lines = [
         f"## Work Order {order.id}: {order.title}",
@@ -188,6 +205,13 @@ def pack_coder_prompt(
 
     if relevant_lessons:
         sections.append(_format_lessons(relevant_lessons))
+
+    recalled = _recalled_memory(
+        repo_root, order,
+        extra=(retry_context or {}).get("gate_failure", ""),
+    )
+    if recalled:
+        sections.append(recalled)
 
     if retry_context is not None:
         # Diff-only compressed retry prompt
@@ -252,6 +276,7 @@ def pack_cold_review_prompt(
     gate_results: list[GateResult],
     standards_text: str,
     max_tokens: int,
+    recalled_standards: str = "",
 ) -> tuple[str, int]:
     """Build a strictly isolated cold review prompt.
 
@@ -270,6 +295,8 @@ def pack_cold_review_prompt(
     ]
     if standards_text.strip():
         sections.append(f"## Repository Standards\n{truncate_to_tokens(standards_text.strip(), 1200)}")
+    if recalled_standards.strip():
+        sections.append(truncate_to_tokens(recalled_standards.strip(), 700))
 
     used = estimate_tokens("\n\n".join(sections))
     diff_budget = max(500, max_tokens - used - 120)

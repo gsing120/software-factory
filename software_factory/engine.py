@@ -404,12 +404,22 @@ class FactoryEngine:
                 with self._state_lock:
                     order.attempts.append(record)
                     rev_route = choose_reviewer_route(order, self.config)
+                try:
+                    from .recall import recall_context as _recall_context
+                    _recalled, _ = _recall_context(
+                        self.repo_root,
+                        f"{order.title} {order.description} contract ensures standards",
+                        top_k=3, max_chars=1800,
+                    )
+                except Exception:
+                    _recalled = ""
                 review_prompt, _ = pack_cold_review_prompt(
                     order=order,
                     diff_text=diff_text,
                     gate_results=gate_results,
                     standards_text=standards_text,
                     max_tokens=rev_route.profile.max_prompt_tokens,
+                    recalled_standards=_recalled,
                 )
                 rev_res = self.runner.run(
                     prompt=review_prompt,

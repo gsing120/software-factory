@@ -282,3 +282,68 @@ def demo_recall(repo: Path) -> dict[str, Any]:
             for r in bench["results"]
         ],
     }
+
+
+_INDEX_CACHE: dict[str, tuple[float, RecallIndex]] = {}
+
+
+def _corpus_signature(repo: Path) -> float:
+    latest = 0.0
+    for pattern in ("contracts/*.md", "docs/*.md", "README.md", "AGENTS.md",
+                    ".factory/LESSONS.md", ".factory/memory.jsonl",
+                    "software_factory/*.py"):
+        for path in repo.glob(pattern):
+            if path.is_file():
+                latest = max(latest, path.stat().st_mtime)
+    return latest
+
+
+def cached_index(repo: Path) -> RecallIndex:
+    """Index once per corpus version; every loop reuses it in-process."""
+    repo = Path(repo).resolve()
+    signature = _corpus_signature(repo)
+    cached = _INDEX_CACHE.get(str(repo))
+    if cached is None or cached[0] != signature:
+        index = index_repo(repo)
+        _INDEX_CACHE[str(repo)] = (signature, index)
+        return index
+    return cached[1]
+
+
+def recall_context(
+    repo: Path,
+    query: str,
+    *,
+    top_k: int = 4,
+    exclude_sources: set[str] | None = None,
+    max_chars: int = 2400,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Formatted recalled-memory section for agent prompts.
+
+    This is how Recall improves the factory itself: every coder, reviewer,
+    and healing loop starts from the most relevant contracts, lessons, and
+    docs instead of rediscovering them or loading the whole repo.
+    """
+    try:
+        index = cached_index(repo)
+    except OSError:
+        return "", []
+    if not index.chunks or not query.strip():
+        return "", []
+    result = index.query(query, top_k=top_k + len(exclude_sources or ()))
+    hits = [h for h in result["hits"]
+            if h["source"] not in (exclude_sources or set())][:top_k]
+    if not hits:
+        return "", []
+    lines = ["## Recalled Factory Memory (semantic search, "
+             f"{result['latency_ms']}ms over {result['corpus_chunks']} chunks)"]
+    size = len(lines[0])
+    kept = []
+    for hit in hits:
+        block = f"- [{hit['source']}] {hit['snippet']}"
+        if size + len(block) > max_chars and kept:
+            break
+        lines.append(block)
+        size += len(block)
+        kept.append(hit)
+    return "\n".join(lines), kept
