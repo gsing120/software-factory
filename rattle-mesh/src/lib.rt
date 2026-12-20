@@ -2,23 +2,25 @@
 
 // Rattle Mesh verdict core, written in Rattle (.rt).
 // Agent-first 3D modeling under contract: a model ships only when it is
-// watertight, has positive volume, and stays inside the triangle budget.
+// watertight, outward-oriented with positive signed volume, and stays
+// inside the triangle budget.
 
 #[total]
 pub fn mesh_is_win(
     watertight: bool,
     volume_positive: bool,
+    outward_oriented: bool,
     triangles: u32,
     triangle_budget: u32,
 ) -> bool
     ensures win {
         result ≡ true →
             watertight ≡ true ∧ volume_positive ≡ true ∧
-            triangles ≤ triangle_budget
+            outward_oriented ≡ true ∧ triangles ≤ triangle_budget
     }
     ensures lose {
-        watertight ≡ false → result ≡ false
+        (watertight ≡ false ∨ outward_oriented ≡ false) → result ≡ false
     }
 {
-    watertight && volume_positive && triangles <= triangle_budget
+    watertight && volume_positive && outward_oriented && triangles <= triangle_budget
 }

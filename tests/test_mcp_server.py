@@ -206,6 +206,126 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(ld["checks"]["forged_done_rejected"])
         self.assertGreater(ld["checks"]["heal_lessons_recorded"], 0)
 
+    def test_human_mcp_tools(self):
+        import tempfile
+        from pathlib import Path
+
+        listed = handle_message({"jsonrpc": "2.0", "id": 40, "method": "tools/list", "params": {}})
+        names = {t["name"] for t in listed["result"]["tools"]}
+        self.assertTrue(
+            {"human_create", "human_match", "human_render", "human_verify"}.issubset(names)
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            create_dir = root / "created"
+            render_dir = root / "rendered"
+            match_dir = root / "matched"
+
+            # 1. human_create
+            r_create = handle_message({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "human_create",
+                    "arguments": {
+                        "sentence": "34-year-old Kenyan astrophysicist, warm confident smile, coiled short hair, charcoal wool blazer over rust turtleneck, Rembrandt studio portrait",
+                        "out_dir": str(create_dir),
+                        "tier": "auto",
+                        "subdiv_level": 1,
+                        "texture_res": 128,
+                        "outfits": 5,
+                        "expressions": 10,
+                    },
+                },
+            })
+            self.assertFalse(r_create["result"]["isError"], r_create)
+            hc = r_create["result"]["structuredContent"]
+            self.assertEqual(hc["verdict"], "win")
+            self.assertTrue(hc["receipt_verified"])
+            self.assertIn("quality_report", hc)
+            self.assertIn("files", hc)
+            self.assertGreater(hc["timing_s"], 0.0)
+            dna_path = hc["files"]["dna"]
+            receipt_path = hc["files"]["receipt"]
+            self.assertTrue(Path(dna_path).is_file())
+            self.assertTrue(Path(receipt_path).is_file())
+
+            # 2. human_render
+            r_render = handle_message({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "human_render",
+                    "arguments": {
+                        "dna_path": dna_path,
+                        "pose": "a_pose",
+                        "expression": "warm_smile",
+                        "light": "rembrandt",
+                        "camera": "85mm_portrait",
+                        "out_dir": str(render_dir),
+                    },
+                },
+            })
+            self.assertFalse(r_render["result"]["isError"], r_render)
+            hr = r_render["result"]["structuredContent"]
+            self.assertEqual(hr["verdict"], "win")
+            self.assertIn("quality_report", hr)
+            self.assertIn("files", hr)
+            self.assertGreater(hr["timing_s"], 0.0)
+            rendered_png = hr["files"]["render"]
+            self.assertTrue(Path(rendered_png).is_file())
+
+            # 3. human_verify (with verify_proofs=True)
+            r_verify = handle_message({
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": "human_verify",
+                    "arguments": {
+                        "receipt_path": receipt_path,
+                        "verify_proofs": True,
+                    },
+                },
+            })
+            self.assertFalse(r_verify["result"]["isError"], r_verify)
+            hv = r_verify["result"]["structuredContent"]
+            self.assertTrue(hv["verified"])
+            self.assertTrue(hv["receipt_verified"])
+            self.assertEqual(hv["verdict"], "win")
+            self.assertTrue(hv["offline_safe"])
+            self.assertIn("quality_report", hv)
+            self.assertIn("files", hv)
+            self.assertGreaterEqual(hv["timing_s"], 0.0)
+
+            # 4. human_match on the rendered portrait PNG
+            r_match = handle_message({
+                "jsonrpc": "2.0",
+                "id": 44,
+                "method": "tools/call",
+                "params": {
+                    "name": "human_match",
+                    "arguments": {
+                        "reference_images": [rendered_png],
+                        "sentence": "studio portrait, charcoal wool blazer",
+                        "out_dir": str(match_dir),
+                        "subdiv_level": 1,
+                        "texture_res": 128,
+                    },
+                },
+            })
+            self.assertFalse(r_match["result"]["isError"], r_match)
+            hm = r_match["result"]["structuredContent"]
+            self.assertEqual(hm["verdict"], "win")
+            self.assertTrue(hm["receipt_verified"])
+            self.assertIsNotNone(hm.get("ref_report"))
+            self.assertIn("quality_report", hm)
+            self.assertIn("files", hm)
+            self.assertGreater(hm["timing_s"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

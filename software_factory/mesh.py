@@ -7,10 +7,13 @@ implementation of that idea, written around a Rattle contract. Sculta itself
 is never copied or bundled; when installed, the factory can route hard CSG
 booleans to it as an external engine process (see ``sf model doctor``).
 
-Built-in subset, honestly scoped: box/cyl/sphere/cone primitives, bevel
-(chamfered box), shell (open-top hollow box), translate/scale, and linear /
-radial patterns. Every result must satisfy the mesh contract: watertight
-manifold edges, positive volume, triangle budget, deterministic export.
+Built-in subset, honestly scoped: box/cyl/sphere/cone/ellipsoid/frustum/
+elliptical_frustum/capsule primitives, bevel (chamfered box), shell (open-top
+hollow box), winding-safe translate/scale/rotate/mirror transforms, linear /
+radial patterns, smooth vertex normals, PBR MaterialSpec, multi-part MeshPart,
+and deterministic STL / OBJ+MTL / binary glTF 2.0 (GLB) exports. Every result
+must satisfy the mesh contract: watertight manifold edges, outward orientation
+with positive signed volume, triangle budget, deterministic export.
 """
 
 from __future__ import annotations
@@ -40,6 +43,50 @@ class Mesh:
         self.vertices.extend((x + offset[0], y + offset[1], z + offset[2]) for x, y, z in other.vertices)
         self.triangles.extend((a + base, b + base, c + base) for a, b, c in other.triangles)
 
+
+# ---------------------------------------------------------------------------
+# Winding, orientation & manifold helpers
+# ---------------------------------------------------------------------------
+
+def signed_volume(mesh: Mesh) -> float:
+    """Compute exact signed volume of a closed triangle mesh (positive = outward normals)."""
+    vol = 0.0
+    verts = mesh.vertices
+    for a, b, c in mesh.triangles:
+        ax, ay, az = verts[a]
+        bx, by, bz = verts[b]
+        cx, cy, cz = verts[c]
+        vol += (
+            ax * (by * cz - bz * cy)
+            - ay * (bx * cz - bz * cx)
+            + az * (bx * cy - by * cx)
+        ) / 6.0
+    return vol
+
+
+def orient_outward(mesh: Mesh) -> Mesh:
+    """Return a copy of ``mesh`` guaranteed to have positive outward triangle winding."""
+    verts = list(mesh.vertices)
+    if signed_volume(mesh) < 0.0:
+        tris = [(a, c, b) for a, b, c in mesh.triangles]
+    else:
+        tris = list(mesh.triangles)
+    return Mesh(vertices=verts, triangles=tris, kind=mesh.kind, dims=mesh.dims)
+
+
+def count_non_manifold_edges(mesh: Mesh) -> int:
+    """Count edges not shared by exactly 2 triangles."""
+    edges: dict[tuple[int, int], int] = {}
+    for a, b, c in mesh.triangles:
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edges[key] = edges.get(key, 0) + 1
+    return sum(1 for count in edges.values() if count != 2)
+
+
+# ---------------------------------------------------------------------------
+# Watertight outward-oriented primitives
+# ---------------------------------------------------------------------------
 
 def _quad(mesh: Mesh, a: int, b: int, c: int, d: int) -> None:
     mesh.triangles.append((a, b, c))
@@ -154,6 +201,7 @@ def cyl_mesh(radius: float, height: float, segments: int = 32) -> Mesh:
 
 
 def sphere_mesh(radius: float, segments: int = 24) -> Mesh:
+    """Watertight outward-oriented UV sphere centered at origin."""
     mesh = Mesh(kind="sphere", dims=(radius,))
     rings = max(4, segments // 2)
     top = 0
@@ -174,14 +222,14 @@ def sphere_mesh(radius: float, segments: int = 24) -> Mesh:
         return 1 + (r - 1) * segments + (i % segments)
 
     for i in range(segments):
-        mesh.triangles.append((top, ring_vertex(1, i + 1), ring_vertex(1, i)))
-        mesh.triangles.append((bottom, ring_vertex(rings - 1, i), ring_vertex(rings - 1, i + 1)))
+        mesh.triangles.append((top, ring_vertex(1, i), ring_vertex(1, i + 1)))
+        mesh.triangles.append((bottom, ring_vertex(rings - 1, i + 1), ring_vertex(rings - 1, i)))
     for r in range(1, rings - 1):
         for i in range(segments):
             a, b = ring_vertex(r, i), ring_vertex(r, i + 1)
             c, d = ring_vertex(r + 1, i + 1), ring_vertex(r + 1, i)
-            mesh.triangles.append((a, b, c))
-            mesh.triangles.append((a, c, d))
+            mesh.triangles.append((a, d, c))
+            mesh.triangles.append((a, c, b))
     return mesh
 
 
@@ -200,28 +248,415 @@ def cone_mesh(radius: float, height: float, segments: int = 32) -> Mesh:
     return mesh
 
 
+def ellipsoid_mesh(rx: float, ry: float, rz: float, segments: int = 24) -> Mesh:
+    """Watertight outward-oriented ellipsoid centered at origin."""
+    if rx <= 0 or ry <= 0 or rz <= 0:
+        raise ValueError("ellipsoid radii must be positive")
+    if segments < 4:
+        raise ValueError("segments must be >= 4")
+    unit = sphere_mesh(1.0, segments=segments)
+    scaled = scale_mesh(unit, rx, ry, rz)
+    scaled.kind = "ellipsoid"
+    scaled.dims = (rx, ry, rz)
+    return scaled
+
+
+def elliptical_frustum_mesh(
+    rx_bottom: float,
+    ry_bottom: float,
+    rx_top: float,
+    ry_top: float,
+    height: float,
+    segments: int = 24,
+) -> Mesh:
+    """Watertight outward-oriented tapered elliptical cylinder centered at origin along Z."""
+    if min(rx_bottom, ry_bottom, rx_top, ry_top, height) <= 0:
+        raise ValueError("frustum dimensions must be positive")
+    if segments < 3:
+        raise ValueError("segments must be >= 3")
+    mesh = Mesh(kind="elliptical-frustum", dims=(rx_bottom, ry_bottom, rx_top, ry_top, height))
+    hz = height / 2.0
+    for i in range(segments):
+        a = 2.0 * math.pi * i / segments
+        ca, sa = math.cos(a), math.sin(a)
+        mesh.vertices.append((rx_bottom * ca, ry_bottom * sa, -hz))
+        mesh.vertices.append((rx_top * ca, ry_top * sa, hz))
+    bottom = len(mesh.vertices)
+    mesh.vertices.append((0.0, 0.0, -hz))
+    top = len(mesh.vertices)
+    mesh.vertices.append((0.0, 0.0, hz))
+
+    for i in range(segments):
+        j = (i + 1) % segments
+        _quad(mesh, 2 * i, 2 * j, 2 * j + 1, 2 * i + 1)
+        mesh.triangles.append((bottom, 2 * j, 2 * i))
+        mesh.triangles.append((top, 2 * i + 1, 2 * j + 1))
+    return mesh
+
+
+def frustum_mesh(r_bottom: float, r_top: float, height: float, segments: int = 24) -> Mesh:
+    """Watertight outward-oriented circular tapered cylinder centered at origin along Z."""
+    mesh = elliptical_frustum_mesh(r_bottom, r_bottom, r_top, r_top, height, segments=segments)
+    mesh.kind = "frustum"
+    mesh.dims = (r_bottom, r_top, height)
+    return mesh
+
+
+def capsule_mesh(radius: float, length: float, segments: int = 24, rings: int = 8) -> Mesh:
+    """Watertight outward-oriented capsule centered at origin along Z.
+
+    ``length`` is the cylindrical shaft length between the two hemispherical caps
+    (total Z height is ``length + 2 * radius``).
+    """
+    if radius <= 0:
+        raise ValueError("capsule radius must be positive")
+    if length < 0:
+        raise ValueError("capsule length must be non-negative")
+    if segments < 4:
+        raise ValueError("segments must be >= 4")
+    if length == 0.0:
+        m = sphere_mesh(radius, segments=segments)
+        m.kind = "capsule"
+        m.dims = (radius, 0.0)
+        return m
+
+    hemi_rings = max(2, rings // 2)
+    hz = length / 2.0
+    mesh = Mesh(kind="capsule", dims=(radius, length))
+
+    top = 0
+    mesh.vertices.append((0.0, 0.0, hz + radius))
+
+    # Top hemisphere: phi from (pi/2)/hemi_rings to pi/2 (inclusive -> top equator at z=+hz)
+    for r in range(1, hemi_rings + 1):
+        phi = (math.pi / 2.0) * r / hemi_rings
+        sin_p = math.sin(phi)
+        cos_p = math.cos(phi)
+        for i in range(segments):
+            theta = 2.0 * math.pi * i / segments
+            mesh.vertices.append((
+                radius * sin_p * math.cos(theta),
+                radius * sin_p * math.sin(theta),
+                hz + radius * cos_p,
+            ))
+
+    # Bottom hemisphere: phi from pi/2 (bottom equator at z=-hz) to pi - (pi/2)/hemi_rings
+    for r in range(0, hemi_rings):
+        phi = (math.pi / 2.0) + (math.pi / 2.0) * r / hemi_rings
+        sin_p = math.sin(phi)
+        cos_p = math.cos(phi)
+        for i in range(segments):
+            theta = 2.0 * math.pi * i / segments
+            mesh.vertices.append((
+                radius * sin_p * math.cos(theta),
+                radius * sin_p * math.sin(theta),
+                -hz + radius * cos_p,
+            ))
+
+    bottom = len(mesh.vertices)
+    mesh.vertices.append((0.0, 0.0, -hz - radius))
+
+    total_rings = 2 * hemi_rings
+
+    def ring_vertex(r: int, i: int) -> int:
+        return 1 + r * segments + (i % segments)
+
+    for i in range(segments):
+        mesh.triangles.append((top, ring_vertex(0, i), ring_vertex(0, i + 1)))
+        mesh.triangles.append((bottom, ring_vertex(total_rings - 1, i + 1), ring_vertex(total_rings - 1, i)))
+
+    for r in range(total_rings - 1):
+        for i in range(segments):
+            a, b = ring_vertex(r, i), ring_vertex(r, i + 1)
+            c, d = ring_vertex(r + 1, i + 1), ring_vertex(r + 1, i)
+            mesh.triangles.append((a, d, c))
+            mesh.triangles.append((a, c, b))
+
+    return mesh
+
+
+# ---------------------------------------------------------------------------
+# Winding-safe mesh transforms
+# ---------------------------------------------------------------------------
+
+def translate_mesh(mesh: Mesh, dx: float, dy: float, dz: float) -> Mesh:
+    """Return a copy of ``mesh`` translated by ``(dx, dy, dz)``."""
+    return Mesh(
+        vertices=[(x + dx, y + dy, z + dz) for x, y, z in mesh.vertices],
+        triangles=list(mesh.triangles),
+        kind=mesh.kind,
+        dims=mesh.dims,
+    )
+
+
+def scale_mesh(mesh: Mesh, sx: float, sy: float, sz: float) -> Mesh:
+    """Scale mesh along (x, y, z), flipping winding on reflection (negative determinant)."""
+    verts = [(x * sx, y * sy, z * sz) for x, y, z in mesh.vertices]
+    if sx * sy * sz < 0.0:
+        tris = [(a, c, b) for a, b, c in mesh.triangles]
+    else:
+        tris = list(mesh.triangles)
+    return Mesh(vertices=verts, triangles=tris, kind=mesh.kind, dims=mesh.dims)
+
+
+def rotate_mesh(mesh: Mesh, rx_deg: float = 0.0, ry_deg: float = 0.0, rz_deg: float = 0.0) -> Mesh:
+    """Rotate mesh around X, then Y, then Z axes (angles in degrees)."""
+    rx = math.radians(rx_deg)
+    ry = math.radians(ry_deg)
+    rz = math.radians(rz_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+
+    out: list[Vec] = []
+    for x, y, z in mesh.vertices:
+        if rx_deg:
+            y, z = y * cx - z * sx, y * sx + z * cx
+        if ry_deg:
+            x, z = x * cy + z * sy, -x * sy + z * cy
+        if rz_deg:
+            x, y = x * cz - y * sz, x * sz + y * cz
+        out.append((x, y, z))
+    return Mesh(vertices=out, triangles=list(mesh.triangles), kind=mesh.kind, dims=mesh.dims)
+
+
+def mirror_mesh(mesh: Mesh, axis: str = "x") -> Mesh:
+    """Mirror mesh across the plane perpendicular to ``axis`` ('x', 'y', or 'z')."""
+    ax = axis.strip().lower()
+    if ax == "x":
+        return scale_mesh(mesh, -1.0, 1.0, 1.0)
+    if ax == "y":
+        return scale_mesh(mesh, 1.0, -1.0, 1.0)
+    if ax == "z":
+        return scale_mesh(mesh, 1.0, 1.0, -1.0)
+    raise ValueError(f"axis must be 'x', 'y', or 'z', got {axis!r}")
+
+
+# ---------------------------------------------------------------------------
+# Color, PBR MaterialSpec, MeshPart, and angle-weighted smooth normals
+# ---------------------------------------------------------------------------
+
+def hex_to_srgb(color_hex: str) -> tuple[float, float, float]:
+    h = color_hex.strip().lstrip("#")
+    if len(h) != 6:
+        raise ValueError(f"expected 6-digit hex color, got {color_hex!r}")
+    return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0)
+
+
+def srgb_to_hex(r: float, g: float, b: float) -> str:
+    ri = max(0, min(255, int(round(r * 255.0))))
+    gi = max(0, min(255, int(round(g * 255.0))))
+    bi = max(0, min(255, int(round(b * 255.0))))
+    return f"#{ri:02X}{gi:02X}{bi:02X}"
+
+
+def _srgb_channel_to_linear(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+@dataclass(frozen=True)
+class MaterialSpec:
+    name: str
+    color_hex: str
+    roughness: float = 0.72
+    metallic: float = 0.0
+    subsurface: float = 0.0
+    subsurface_color: str = ""
+    specular: float = 0.22
+    shininess: float = 28.0
+    anisotropy: float = 0.0
+    fabric_pattern: str = "solid"
+    ior: float = 1.45
+    clearcoat: float = 0.0
+    clearcoat_roughness: float = 0.05
+    sheen_color: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    sheen_roughness: float = 0.5
+    transmission: float = 0.0
+    alpha_mode: str = "OPAQUE"
+    alpha_cutoff: float = 0.5
+    textures: dict[str, str] = field(default_factory=dict)
+
+    def srgb_rgb(self) -> tuple[float, float, float]:
+        return hex_to_srgb(self.color_hex)
+
+    def subsurface_rgb(self) -> tuple[float, float, float]:
+        if self.subsurface_color:
+            return hex_to_srgb(self.subsurface_color)
+        r, g, b = self.srgb_rgb()
+        return (min(1.0, r * 1.15 + 0.14), g * 0.52, b * 0.38)
+
+    def linear_rgba(self) -> list[float]:
+        r, g, b = self.srgb_rgb()
+        return [
+            round(_srgb_channel_to_linear(r), 6),
+            round(_srgb_channel_to_linear(g), 6),
+            round(_srgb_channel_to_linear(b), 6),
+            1.0,
+        ]
+
+    def to_shader_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "color_hex": self.color_hex,
+            "roughness": round(self.roughness, 4),
+            "metallic": round(self.metallic, 4),
+            "subsurface": round(self.subsurface, 4),
+            "subsurface_color": self.subsurface_color or srgb_to_hex(*self.subsurface_rgb()),
+            "specular": round(self.specular, 4),
+            "shininess": round(self.shininess, 2),
+            "anisotropy": round(self.anisotropy, 4),
+            "fabric_pattern": self.fabric_pattern,
+            "ior": round(self.ior, 4),
+            "clearcoat": round(self.clearcoat, 4),
+            "clearcoat_roughness": round(self.clearcoat_roughness, 4),
+            "sheen_color": [round(c, 4) for c in self.sheen_color],
+            "sheen_roughness": round(self.sheen_roughness, 4),
+            "transmission": round(self.transmission, 4),
+            "alpha_mode": self.alpha_mode,
+            "alpha_cutoff": round(self.alpha_cutoff, 4),
+            "textures": dict(self.textures),
+        }
+
+
+@dataclass
+class MeshPart:
+    name: str
+    category: str
+    material: str
+    mesh: Mesh
+    uvs: list[tuple[float, float]] = field(default_factory=list)
+    normals: list[Vec] = field(default_factory=list)
+    tangents: list[tuple[float, float, float, float]] = field(default_factory=list)
+    joints: list[tuple[int, int, int, int]] = field(default_factory=list)
+    weights: list[tuple[float, float, float, float]] = field(default_factory=list)
+    morph_targets: dict[str, list[Vec]] = field(default_factory=dict)
+
+
+def compute_vertex_normals(mesh: Mesh) -> list[Vec]:
+    """Compute angle-weighted smooth unit vertex normals across all triangles."""
+    verts = mesh.vertices
+    n_verts = len(verts)
+    accum_x = [0.0] * n_verts
+    accum_y = [0.0] * n_verts
+    accum_z = [0.0] * n_verts
+
+    for a, b, c in mesh.triangles:
+        ax, ay, az = verts[a]
+        bx, by, bz = verts[b]
+        cx, cy, cz = verts[c]
+
+        abx, aby, abz = bx - ax, by - ay, bz - az
+        acx, acy, acz = cx - ax, cy - ay, cz - az
+        nx = aby * acz - abz * acy
+        ny = abz * acx - abx * acz
+        nz = abx * acy - aby * acx
+        nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nlen <= 1e-15:
+            continue
+        inv_n = 1.0 / nlen
+        nx *= inv_n
+        ny *= inv_n
+        nz *= inv_n
+
+        bcx, bcy, bcz = cx - bx, cy - by, cz - bz
+        lab = math.sqrt(abx * abx + aby * aby + abz * abz)
+        lac = math.sqrt(acx * acx + acy * acy + acz * acz)
+        lbc = math.sqrt(bcx * bcx + bcy * bcy + bcz * bcz)
+        if lab <= 1e-12 or lac <= 1e-12 or lbc <= 1e-12:
+            continue
+
+        cos_a = max(-1.0, min(1.0, (abx * acx + aby * acy + abz * acz) / (lab * lac)))
+        cos_b = max(-1.0, min(1.0, (-abx * bcx - aby * bcy - abz * bcz) / (lab * lbc)))
+        wa = math.acos(cos_a)
+        wb = math.acos(cos_b)
+        wc = max(0.0, math.pi - wa - wb)
+
+        accum_x[a] += nx * wa
+        accum_y[a] += ny * wa
+        accum_z[a] += nz * wa
+        accum_x[b] += nx * wb
+        accum_y[b] += ny * wb
+        accum_z[b] += nz * wb
+        accum_x[c] += nx * wc
+        accum_y[c] += ny * wc
+        accum_z[c] += nz * wc
+
+    normals: list[Vec] = []
+    for i in range(n_verts):
+        nx, ny, nz = accum_x[i], accum_y[i], accum_z[i]
+        length = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if length > 1e-12:
+            normals.append((nx / length, ny / length, nz / length))
+        else:
+            normals.append((0.0, 0.0, 1.0))
+    return normals
+
+
+# ---------------------------------------------------------------------------
+# Mesh contract stats & evaluation
+# ---------------------------------------------------------------------------
+
 def mesh_stats(mesh: Mesh) -> dict[str, Any]:
     edges: dict[tuple[int, int], int] = {}
-    volume = 0.0
     for a, b, c in mesh.triangles:
         for u, v in ((a, b), (b, c), (c, a)):
-            key = (min(u, v), max(u, v))
+            key = (u, v) if u < v else (v, u)
             edges[key] = edges.get(key, 0) + 1
-        ax, ay, az = mesh.vertices[a]
-        bx, by, bz = mesh.vertices[b]
-        cx, cy, cz = mesh.vertices[c]
-        volume += (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6.0
+    non_manifold = sum(1 for count in edges.values() if count != 2)
+    raw_sv = signed_volume(mesh)
     xs = [v[0] for v in mesh.vertices] or [0.0]
     ys = [v[1] for v in mesh.vertices] or [0.0]
     zs = [v[2] for v in mesh.vertices] or [0.0]
-    watertight = bool(edges) and all(count == 2 for count in edges.values())
+    watertight = bool(edges) and non_manifold == 0
     return {
         "vertices": len(mesh.vertices),
         "triangles": len(mesh.triangles),
         "watertight": watertight,
-        "volume": round(abs(volume), 6),
+        "non_manifold_edges": non_manifold,
+        "volume": round(abs(raw_sv), 6),
+        "signed_volume": round(raw_sv, 10) if 0.0 < abs(raw_sv) < 1e-5 else round(raw_sv, 6),
+        "outward_oriented": raw_sv > 0.0,
         "bbox": [round(max(xs) - min(xs), 4), round(max(ys) - min(ys), 4), round(max(zs) - min(zs), 4)],
     }
+
+
+def part_mesh_stats(part: MeshPart, *, max_triangles: int = 200_000) -> dict[str, Any]:
+    """Compute per-part watertight and outward-orientation stats."""
+    contract = check_mesh_contract(part.mesh, max_triangles=max_triangles)
+    st = contract["stats"]
+    raw_sv = signed_volume(part.mesh)
+    sv = st["signed_volume"]
+    non_manifold = st["non_manifold_edges"]
+    xs = [v[0] for v in part.mesh.vertices] or [0.0]
+    ys = [v[1] for v in part.mesh.vertices] or [0.0]
+    zs = [v[2] for v in part.mesh.vertices] or [0.0]
+    wt = bool(st["watertight"])
+    tri_ok = 0 < int(st["triangles"]) <= max_triangles
+    verdict = "win" if (wt and raw_sv > 0.0 and non_manifold == 0 and tri_ok) else "rejected"
+    return {
+        "name": part.name,
+        "category": part.category,
+        "material": part.material,
+        "vertices": st["vertices"],
+        "triangles": st["triangles"],
+        "watertight": wt,
+        "non_manifold_edges": non_manifold,
+        "signed_volume": sv,
+        "volume": abs(sv),
+        "outward_oriented": raw_sv > 0.0,
+        "bbox": st["bbox"],
+        "bounds_min": [round(min(xs), 4), round(min(ys), 4), round(min(zs), 4)],
+        "bounds_max": [round(max(xs), 4), round(max(ys), 4), round(max(zs), 4)],
+        "verdict": verdict,
+    }
+
+
+def merge_parts(parts: list[MeshPart], *, kind: str = "rattle-mesh") -> Mesh:
+    """Merge outward-oriented parts into one composite ``Mesh``."""
+    composite = Mesh(kind=kind)
+    for part in parts:
+        composite.add(orient_outward(part.mesh))
+    return composite
 
 
 _CALL_RE = re.compile(r"^(\w+)\((.*)\)$")
@@ -242,7 +677,7 @@ def eval_pipe(pipe: str) -> Mesh:
         if not match:
             raise ValueError(f"cannot parse pipe step {step!r}; expected name(args)")
         name, arg_text = match.group(1).lower(), match.group(2)
-        args = [] if name in ("cut", "union", "intersect") else _args(arg_text)
+        args = [] if name in ("cut", "union", "intersect", "mirror") else _args(arg_text)
         if name == "box":
             mesh = box_mesh(*args[:3])
         elif name in ("cyl", "cylinder"):
@@ -251,6 +686,17 @@ def eval_pipe(pipe: str) -> Mesh:
             mesh = sphere_mesh(args[0], int(args[1]) if len(args) > 1 else 24)
         elif name == "cone":
             mesh = cone_mesh(args[0], args[1], int(args[2]) if len(args) > 2 else 32)
+        elif name == "ellipsoid":
+            mesh = ellipsoid_mesh(args[0], args[1], args[2], int(args[3]) if len(args) > 3 else 24)
+        elif name == "frustum":
+            mesh = frustum_mesh(args[0], args[1], args[2], int(args[3]) if len(args) > 3 else 24)
+        elif name == "capsule":
+            mesh = capsule_mesh(
+                args[0],
+                args[1],
+                int(args[2]) if len(args) > 2 else 24,
+                int(args[3]) if len(args) > 3 else 8,
+            )
         elif mesh is None:
             raise ValueError(f"pipe must start with a primitive, got {name!r}")
         elif name == "bevel":
@@ -268,10 +714,16 @@ def eval_pipe(pipe: str) -> Mesh:
             )
         elif name == "translate":
             dx, dy, dz = (args + [0.0, 0.0, 0.0])[:3]
-            mesh.vertices = [(x + dx, y + dy, z + dz) for x, y, z in mesh.vertices]
+            mesh = translate_mesh(mesh, dx, dy, dz)
         elif name == "scale":
             sx, sy, sz = (args * 3)[:3] if len(args) == 1 else (args + [1.0, 1.0, 1.0])[:3]
-            mesh.vertices = [(x * sx, y * sy, z * sz) for x, y, z in mesh.vertices]
+            mesh = scale_mesh(mesh, sx, sy, sz)
+        elif name == "rotate":
+            rx, ry, rz = (args + [0.0, 0.0, 0.0])[:3]
+            mesh = rotate_mesh(mesh, rx, ry, rz)
+        elif name == "mirror":
+            axis = arg_text.strip().strip("'\"").lower() or "x"
+            mesh = mirror_mesh(mesh, axis)
         elif name == "pattern_linear":
             count, dx, dy, dz = int(args[0]), *(args[1:4] + [0.0, 0.0, 0.0])[:3]
             base = Mesh(vertices=list(mesh.vertices), triangles=list(mesh.triangles), kind=mesh.kind, dims=mesh.dims)
@@ -292,15 +744,20 @@ def eval_pipe(pipe: str) -> Mesh:
 
 def check_mesh_contract(mesh: Mesh, *, max_triangles: int = 200_000) -> dict[str, Any]:
     stats = mesh_stats(mesh)
+    raw_sv = signed_volume(mesh)
     reasons: list[str] = []
     if not stats["watertight"]:
         reasons.append("mesh is not watertight manifold (every edge must be shared by exactly 2 triangles)")
-    if stats["volume"] <= 0:
-        reasons.append("mesh volume is not positive")
+    if raw_sv <= 0.0:
+        reasons.append("mesh has inverted (inward) winding or non-positive signed volume")
     if stats["triangles"] > max_triangles:
         reasons.append(f"triangle budget exceeded: {stats['triangles']} > {max_triangles}")
     return {"verdict": "win" if not reasons else "rejected", "stats": stats, "reasons": reasons}
 
+
+# ---------------------------------------------------------------------------
+# Exporters: STL, OBJ, OBJ+MTL, and binary glTF 2.0 (GLB)
+# ---------------------------------------------------------------------------
 
 def export_stl(mesh: Mesh, path: Path) -> Path:
     path = Path(path)
@@ -331,6 +788,699 @@ def export_obj(mesh: Mesh, path: Path) -> Path:
     return path
 
 
+def _material_srgb(mat: Any) -> tuple[float, float, float]:
+    if hasattr(mat, "srgb_rgb"):
+        return tuple(mat.srgb_rgb())  # type: ignore[return-value]
+    if hasattr(mat, "color_hex") and isinstance(mat.color_hex, str) and mat.color_hex:
+        return hex_to_srgb(mat.color_hex)
+    if hasattr(mat, "base_color"):
+        bc = mat.base_color
+        return (float(bc[0]), float(bc[1]), float(bc[2]))
+    return (0.75, 0.75, 0.75)
+
+
+def export_obj_with_mtl(
+    parts: list[MeshPart],
+    materials: dict[str, Any],
+    obj_path: Path,
+) -> tuple[Path, Path]:
+    """Export multi-part OBJ with smooth normals, optional UVs, and companion MTL library."""
+    obj_path = Path(obj_path)
+    obj_path.parent.mkdir(parents=True, exist_ok=True)
+    mtl_path = obj_path.with_suffix(".mtl")
+
+    mtl_lines = ["# rattle-mesh material library"]
+    for mat_name in sorted(materials):
+        mat = materials[mat_name]
+        r, g, b = _material_srgb(mat)
+        spec = float(getattr(mat, "specular", 0.22))
+        ks = min(0.85, spec * 0.65)
+        shininess = float(getattr(mat, "shininess", 28.0))
+        name = str(getattr(mat, "name", mat_name))
+        mtl_lines.extend([
+            f"newmtl {name}",
+            f"Ka {r * 0.14:.4f} {g * 0.14:.4f} {b * 0.14:.4f}",
+            f"Kd {r:.4f} {g:.4f} {b:.4f}",
+            f"Ks {ks:.4f} {ks:.4f} {ks:.4f}",
+            f"Ns {max(8.0, min(250.0, shininess)):.1f}",
+            "d 1.0",
+            "illum 2",
+            "",
+        ])
+    mtl_path.write_text("\n".join(mtl_lines), encoding="utf-8")
+
+    obj_lines = [
+        "# rattle-mesh multi-part export",
+        f"mtllib {mtl_path.name}",
+    ]
+    v_offset = 0
+    vt_offset = 0
+    for part in parts:
+        m = orient_outward(part.mesh)
+        has_custom_normals = len(part.normals) == len(m.vertices)
+        normals = list(part.normals) if has_custom_normals else compute_vertex_normals(m)
+        has_uvs = len(part.uvs) == len(m.vertices)
+
+        obj_lines.append(f"o {part.name}")
+        obj_lines.append(f"g {part.category}")
+        if part.material in materials:
+            mat_name = str(getattr(materials[part.material], "name", part.material))
+            obj_lines.append(f"usemtl {mat_name}")
+        obj_lines.append("s 1")
+
+        for x, y, z in m.vertices:
+            obj_lines.append(f"v {x:.6f} {y:.6f} {z:.6f}")
+        if has_uvs:
+            for u, v in part.uvs:
+                obj_lines.append(f"vt {u:.6f} {v:.6f}")
+        for nx, ny, nz in normals:
+            obj_lines.append(f"vn {nx:.6f} {ny:.6f} {nz:.6f}")
+
+        for a, b, c in m.triangles:
+            ia, ib, ic = a + 1 + v_offset, b + 1 + v_offset, c + 1 + v_offset
+            if has_uvs:
+                ita, itb, itc = a + 1 + vt_offset, b + 1 + vt_offset, c + 1 + vt_offset
+                obj_lines.append(f"f {ia}/{ita}/{ia} {ib}/{itb}/{ib} {ic}/{itc}/{ic}")
+            else:
+                obj_lines.append(f"f {ia}//{ia} {ib}//{ib} {ic}//{ic}")
+
+        v_offset += len(m.vertices)
+        if has_uvs:
+            vt_offset += len(part.uvs)
+
+    obj_path.write_text("\n".join(obj_lines) + "\n", encoding="utf-8")
+    return obj_path, mtl_path
+
+
+def _zup_to_gltf_yup(v: Vec) -> Vec:
+    """Convert Z-up (-Y front, +X left, +Z up) to glTF 2.0 Y-up (+Z front, +Y up, +X left)."""
+    return (v[0], v[2], -v[1])
+
+
+def _normalize_vec3(v: Vec) -> Vec:
+    length = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if length > 1e-12:
+        return (v[0] / length, v[1] / length, v[2] / length)
+    return (0.0, 1.0, 0.0)
+
+
+def _extract_skeleton_bones(skeleton: Any) -> list[dict[str, Any]]:
+    """Normalize a duck-typed skeleton into a list of bone dicts."""
+    if skeleton is None:
+        return []
+    if hasattr(skeleton, "bones"):
+        raw_bones = list(skeleton.bones)
+    elif isinstance(skeleton, dict) and "bones" in skeleton:
+        raw_bones = list(skeleton["bones"])
+    elif isinstance(skeleton, dict) and "joints" in skeleton:
+        raw_bones = list(skeleton["joints"])
+    elif isinstance(skeleton, (list, tuple)):
+        raw_bones = list(skeleton)
+    else:
+        return []
+
+    explicit_ibms: list[list[float]] | None = None
+    if hasattr(skeleton, "inverse_bind_matrices"):
+        raw_ibms = getattr(skeleton, "inverse_bind_matrices")
+        if callable(raw_ibms):
+            explicit_ibms = [list(m) for m in raw_ibms()]
+        elif isinstance(raw_ibms, (list, tuple)):
+            explicit_ibms = [list(m) for m in raw_ibms]
+    elif isinstance(skeleton, dict) and isinstance(skeleton.get("inverse_bind_matrices"), (list, tuple)):
+        explicit_ibms = [list(m) for m in skeleton["inverse_bind_matrices"]]
+
+    names: list[str] = []
+    for idx, b in enumerate(raw_bones):
+        if isinstance(b, dict):
+            names.append(str(b.get("name", f"bone_{idx}")))
+        else:
+            names.append(str(getattr(b, "name", f"bone_{idx}")))
+    name_to_idx = {n: i for i, n in enumerate(names)}
+
+    bones: list[dict[str, Any]] = []
+    for idx, b in enumerate(raw_bones):
+        is_dict = isinstance(b, dict)
+        name = names[idx]
+        raw_parent = b.get("parent") if is_dict else getattr(b, "parent", None)
+        if raw_parent is None or raw_parent == "" or raw_parent == -1:
+            parent_idx = -1
+        elif isinstance(raw_parent, int):
+            parent_idx = raw_parent if 0 <= raw_parent < len(raw_bones) else -1
+        elif isinstance(raw_parent, str):
+            parent_idx = name_to_idx.get(raw_parent, -1)
+        else:
+            parent_idx = -1
+
+        pos = None
+        for attr in ("head", "position", "pos", "world_pos", "translation"):
+            val = b.get(attr) if is_dict else getattr(b, attr, None)
+            if val is not None:
+                pos = (float(val[0]), float(val[1]), float(val[2]))
+                break
+        if pos is None:
+            pos = (0.0, 0.0, 0.0)
+        yup_pos = _zup_to_gltf_yup(pos)
+
+        ibm = None
+        if is_dict and "inverse_bind_matrix" in b and b["inverse_bind_matrix"] is not None:
+            ibm = [float(x) for x in b["inverse_bind_matrix"]]
+        elif not is_dict and getattr(b, "inverse_bind_matrix", None) is not None:
+            ibm = [float(x) for x in getattr(b, "inverse_bind_matrix")]
+        elif explicit_ibms is not None and idx < len(explicit_ibms):
+            ibm = [float(x) for x in explicit_ibms[idx]]
+
+        bones.append({
+            "name": name,
+            "parent": parent_idx,
+            "yup_pos": yup_pos,
+            "ibm": ibm,
+        })
+    return bones
+
+
+def export_glb(
+    parts: list[MeshPart],
+    materials: dict[str, Any],
+    glb_path: Path,
+    *,
+    skeleton: Any = None,
+    textures: dict[str, bytes] | None = None,
+    extras: dict[str, Any] | None = None,
+) -> Path:
+    """Export multi-part 3D scene as a valid binary glTF 2.0 (``.glb``) file.
+
+    Supports Z-up to Y-up conversion, smooth normals, UVs (``TEXCOORD_0``),
+    ``TANGENT``, skinning (``JOINTS_0``, ``WEIGHTS_0``, ``skins``,
+    ``inverseBindMatrices``), morph targets (``targets`` + ``extras.targetNames``),
+    embedded PNG textures, and KHR PBR material extensions.
+    """
+    glb_path = Path(glb_path)
+    glb_path.parent.mkdir(parents=True, exist_ok=True)
+
+    bin_blob = bytearray()
+    buffer_views: list[dict[str, Any]] = []
+    accessors: list[dict[str, Any]] = []
+    gltf_images: list[dict[str, Any]] = []
+    gltf_textures: list[dict[str, Any]] = []
+    gltf_samplers: list[dict[str, Any]] = []
+    tex_index_map: dict[str, int] = {}
+    extensions_used: set[str] = set()
+
+    def _append_buffer_view(raw: bytes, target: int | None = None) -> int:
+        while len(bin_blob) % 4 != 0:
+            bin_blob.append(0)
+        offset = len(bin_blob)
+        bin_blob.extend(raw)
+        bv_idx = len(buffer_views)
+        bv: dict[str, Any] = {
+            "buffer": 0,
+            "byteOffset": offset,
+            "byteLength": len(raw),
+        }
+        if target is not None:
+            bv["target"] = target
+        buffer_views.append(bv)
+        return bv_idx
+
+    def _ensure_texture(tex_key: str) -> int | None:
+        if not textures or tex_key not in textures:
+            return None
+        if tex_key in tex_index_map:
+            return tex_index_map[tex_key]
+        if not gltf_samplers:
+            gltf_samplers.append({
+                "magFilter": 9729,
+                "minFilter": 9987,
+                "wrapS": 10497,
+                "wrapT": 10497,
+            })
+        img_bv = _append_buffer_view(textures[tex_key], target=None)
+        img_idx = len(gltf_images)
+        gltf_images.append({
+            "bufferView": img_bv,
+            "mimeType": "image/png",
+            "name": tex_key,
+        })
+        tex_idx = len(gltf_textures)
+        gltf_textures.append({
+            "sampler": 0,
+            "source": img_idx,
+            "name": tex_key,
+        })
+        tex_index_map[tex_key] = tex_idx
+        return tex_idx
+
+    mat_names = sorted(materials.keys())
+    mat_index_map = {name: i for i, name in enumerate(mat_names)}
+    gltf_materials: list[dict[str, Any]] = []
+
+    for name in mat_names:
+        mat = materials[name]
+        # Pre-embed any PNG textures referenced by this material so to_gltf_dict can resolve indices
+        mat_tex_map = getattr(mat, "textures", None)
+        if isinstance(mat_tex_map, dict) and textures:
+            for slot_key in sorted(mat_tex_map.keys()):
+                _ensure_texture(mat_tex_map[slot_key])
+
+        if hasattr(mat, "to_gltf_dict") and callable(mat.to_gltf_dict):
+            try:
+                raw_gltf = mat.to_gltf_dict(tex_index_map)
+            except TypeError:
+                raw_gltf = mat.to_gltf_dict()
+            if isinstance(raw_gltf, tuple) and len(raw_gltf) == 2:
+                raw_doc, raw_exts = raw_gltf
+                mat_doc = json.loads(json.dumps(raw_doc))
+                extensions_used.update(str(e) for e in raw_exts)
+            else:
+                mat_doc = json.loads(json.dumps(raw_gltf))
+            mat_doc.setdefault("name", str(getattr(mat, "name", name)))
+            mat_doc.setdefault("pbrMetallicRoughness", {})
+            for ext_name in mat_doc.get("extensions", {}):
+                extensions_used.add(ext_name)
+        else:
+            if hasattr(mat, "linear_rgba") and callable(mat.linear_rgba):
+                base_color_factor = list(mat.linear_rgba())
+            else:
+                r, g, b = _material_srgb(mat)
+                base_color_factor = [
+                    round(_srgb_channel_to_linear(r), 6),
+                    round(_srgb_channel_to_linear(g), 6),
+                    round(_srgb_channel_to_linear(b), 6),
+                    1.0,
+                ]
+            metallic = round(float(getattr(mat, "metallic", 0.0)), 4)
+            roughness = round(float(getattr(mat, "roughness", 0.72)), 4)
+            mat_doc = {
+                "name": str(getattr(mat, "name", name)),
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": base_color_factor,
+                    "metallicFactor": metallic,
+                    "roughnessFactor": roughness,
+                },
+            }
+
+            alpha_mode = str(getattr(mat, "alpha_mode", "OPAQUE"))
+            if alpha_mode and alpha_mode != "OPAQUE":
+                mat_doc["alphaMode"] = alpha_mode
+                if alpha_mode == "MASK":
+                    mat_doc["alphaCutoff"] = round(float(getattr(mat, "alpha_cutoff", 0.5)), 4)
+
+            mat_exts: dict[str, Any] = {}
+            clearcoat = float(getattr(mat, "clearcoat", 0.0))
+            if clearcoat > 0.0:
+                mat_exts["KHR_materials_clearcoat"] = {
+                    "clearcoatFactor": round(clearcoat, 4),
+                    "clearcoatRoughnessFactor": round(float(getattr(mat, "clearcoat_roughness", 0.05)), 4),
+                }
+            sheen_color = getattr(mat, "sheen_color", (0.0, 0.0, 0.0))
+            if any(float(c) > 0.0 for c in sheen_color):
+                mat_exts["KHR_materials_sheen"] = {
+                    "sheenColorFactor": [round(float(c), 4) for c in sheen_color[:3]],
+                    "sheenRoughnessFactor": round(float(getattr(mat, "sheen_roughness", 0.5)), 4),
+                }
+            ior = float(getattr(mat, "ior", 1.5))
+            if abs(ior - 1.5) > 1e-4:
+                mat_exts["KHR_materials_ior"] = {"ior": round(ior, 4)}
+            transmission = float(getattr(mat, "transmission", 0.0))
+            if transmission > 0.0:
+                mat_exts["KHR_materials_transmission"] = {"transmissionFactor": round(transmission, 4)}
+            anisotropy = float(getattr(mat, "anisotropy", 0.0))
+            if anisotropy > 0.0:
+                mat_exts["KHR_materials_anisotropy"] = {
+                    "anisotropyStrength": round(min(1.0, anisotropy), 4),
+                }
+            specular = float(getattr(mat, "specular", 0.22))
+            if abs(specular - 0.22) > 1e-6 and specular > 0.0:
+                mat_exts["KHR_materials_specular"] = {
+                    "specularFactor": round(min(1.0, specular), 4),
+                }
+
+            if mat_exts:
+                mat_doc["extensions"] = mat_exts
+                extensions_used.update(mat_exts.keys())
+
+            mat_doc["extras"] = {
+                "subsurface": round(float(getattr(mat, "subsurface", 0.0)), 4),
+                "anisotropy": round(anisotropy, 4),
+                "fabric_pattern": str(getattr(mat, "fabric_pattern", "solid")),
+            }
+
+        # Wire embedded PNG textures referenced by material.textures
+        mat_tex_map = getattr(mat, "textures", None)
+        if isinstance(mat_tex_map, dict) and textures:
+            pbr = mat_doc.setdefault("pbrMetallicRoughness", {})
+            for slot_key in ("albedo", "baseColor", "base_color"):
+                if slot_key in mat_tex_map:
+                    t_idx = _ensure_texture(mat_tex_map[slot_key])
+                    if t_idx is not None:
+                        pbr["baseColorTexture"] = {"index": t_idx}
+                        break
+            for slot_key in ("normal", "normalMap", "normal_map"):
+                if slot_key in mat_tex_map:
+                    t_idx = _ensure_texture(mat_tex_map[slot_key])
+                    if t_idx is not None:
+                        mat_doc["normalTexture"] = {"index": t_idx}
+                        break
+            for slot_key in ("orm", "metallicRoughness", "metallic_roughness"):
+                if slot_key in mat_tex_map:
+                    t_idx = _ensure_texture(mat_tex_map[slot_key])
+                    if t_idx is not None:
+                        pbr["metallicRoughnessTexture"] = {"index": t_idx}
+                        if slot_key == "orm":
+                            mat_doc["occlusionTexture"] = {"index": t_idx}
+                        break
+
+        gltf_materials.append(mat_doc)
+
+    # Build mesh primitives & nodes
+    gltf_meshes: list[dict[str, Any]] = []
+    part_nodes: list[dict[str, Any]] = []
+    bones = _extract_skeleton_bones(skeleton)
+    has_skin = len(bones) > 0
+
+    for part in parts:
+        m = orient_outward(part.mesh)
+        yup_verts = [_zup_to_gltf_yup(v) for v in m.vertices]
+        if len(part.normals) == len(m.vertices):
+            yup_normals = [_normalize_vec3(_zup_to_gltf_yup(n)) for n in part.normals]
+        else:
+            yup_mesh = Mesh(vertices=yup_verts, triangles=m.triangles, kind=m.kind, dims=m.dims)
+            yup_normals = compute_vertex_normals(yup_mesh)
+
+        pos_bytes = bytearray()
+        min_v = [float("inf"), float("inf"), float("inf")]
+        max_v = [float("-inf"), float("-inf"), float("-inf")]
+        for x, y, z in yup_verts:
+            if x < min_v[0]:
+                min_v[0] = x
+            if y < min_v[1]:
+                min_v[1] = y
+            if z < min_v[2]:
+                min_v[2] = z
+            if x > max_v[0]:
+                max_v[0] = x
+            if y > max_v[1]:
+                max_v[1] = y
+            if z > max_v[2]:
+                max_v[2] = z
+            pos_bytes.extend(struct.pack("<3f", x, y, z))
+        if not yup_verts:
+            min_v = [0.0, 0.0, 0.0]
+            max_v = [0.0, 0.0, 0.0]
+
+        norm_bytes = bytearray()
+        for nx, ny, nz in yup_normals:
+            norm_bytes.extend(struct.pack("<3f", nx, ny, nz))
+
+        idx_bytes = bytearray()
+        for a, b, c in m.triangles:
+            idx_bytes.extend(struct.pack("<3I", a, b, c))
+
+        pos_bv = _append_buffer_view(bytes(pos_bytes), 34962)
+        norm_bv = _append_buffer_view(bytes(norm_bytes), 34962)
+        idx_bv = _append_buffer_view(bytes(idx_bytes), 34963)
+
+        pos_acc = len(accessors)
+        accessors.append({
+            "bufferView": pos_bv,
+            "componentType": 5126,
+            "count": len(yup_verts),
+            "type": "VEC3",
+            "min": [round(min_v[0], 6), round(min_v[1], 6), round(min_v[2], 6)],
+            "max": [round(max_v[0], 6), round(max_v[1], 6), round(max_v[2], 6)],
+        })
+        norm_acc = len(accessors)
+        accessors.append({
+            "bufferView": norm_bv,
+            "componentType": 5126,
+            "count": len(yup_normals),
+            "type": "VEC3",
+        })
+        idx_acc = len(accessors)
+        accessors.append({
+            "bufferView": idx_bv,
+            "componentType": 5125,
+            "count": len(m.triangles) * 3,
+            "type": "SCALAR",
+        })
+
+        attributes: dict[str, int] = {"POSITION": pos_acc, "NORMAL": norm_acc}
+
+        # Optional TEXCOORD_0
+        if len(part.uvs) == len(m.vertices) and part.uvs:
+            uv_bytes = bytearray()
+            for u, v in part.uvs:
+                uv_bytes.extend(struct.pack("<2f", float(u), float(v)))
+            uv_bv = _append_buffer_view(bytes(uv_bytes), 34962)
+            uv_acc = len(accessors)
+            accessors.append({
+                "bufferView": uv_bv,
+                "componentType": 5126,
+                "count": len(part.uvs),
+                "type": "VEC2",
+            })
+            attributes["TEXCOORD_0"] = uv_acc
+
+        # Optional TANGENT (VEC4)
+        if len(part.tangents) == len(m.vertices) and part.tangents:
+            tan_bytes = bytearray()
+            for tx, ty, tz, tw in part.tangents:
+                ytx, yty, ytz = _normalize_vec3(_zup_to_gltf_yup((float(tx), float(ty), float(tz))))
+                tan_bytes.extend(struct.pack("<4f", ytx, yty, ytz, float(tw)))
+            tan_bv = _append_buffer_view(bytes(tan_bytes), 34962)
+            tan_acc = len(accessors)
+            accessors.append({
+                "bufferView": tan_bv,
+                "componentType": 5126,
+                "count": len(part.tangents),
+                "type": "VEC4",
+            })
+            attributes["TANGENT"] = tan_acc
+
+        # Optional JOINTS_0 + WEIGHTS_0
+        part_skinned = (
+            len(part.joints) == len(m.vertices)
+            and len(part.weights) == len(m.vertices)
+            and bool(part.joints)
+        )
+        if part_skinned:
+            j_bytes = bytearray()
+            w_bytes = bytearray()
+            for j0, j1, j2, j3 in part.joints:
+                j_bytes.extend(struct.pack("<4H", int(j0), int(j1), int(j2), int(j3)))
+            for w0, w1, w2, w3 in part.weights:
+                fw0, fw1, fw2, fw3 = float(w0), float(w1), float(w2), float(w3)
+                s = fw0 + fw1 + fw2 + fw3
+                if s > 1e-12:
+                    fw0, fw1, fw2, fw3 = fw0 / s, fw1 / s, fw2 / s, fw3 / s
+                else:
+                    fw0, fw1, fw2, fw3 = 1.0, 0.0, 0.0, 0.0
+                w_bytes.extend(struct.pack("<4f", fw0, fw1, fw2, fw3))
+            j_bv = _append_buffer_view(bytes(j_bytes), 34962)
+            w_bv = _append_buffer_view(bytes(w_bytes), 34962)
+            j_acc = len(accessors)
+            accessors.append({
+                "bufferView": j_bv,
+                "componentType": 5123,
+                "count": len(part.joints),
+                "type": "VEC4",
+            })
+            w_acc = len(accessors)
+            accessors.append({
+                "bufferView": w_bv,
+                "componentType": 5126,
+                "count": len(part.weights),
+                "type": "VEC4",
+            })
+            attributes["JOINTS_0"] = j_acc
+            attributes["WEIGHTS_0"] = w_acc
+
+        prim: dict[str, Any] = {
+            "attributes": attributes,
+            "indices": idx_acc,
+            "mode": 4,
+        }
+        if part.material in mat_index_map:
+            prim["material"] = mat_index_map[part.material]
+
+        # Optional morph targets
+        target_names: list[str] = []
+        prim_targets: list[dict[str, int]] = []
+        if part.morph_targets:
+            for t_name in sorted(part.morph_targets.keys()):
+                deltas = part.morph_targets[t_name]
+                if len(deltas) != len(m.vertices):
+                    continue
+                t_bytes = bytearray()
+                t_min = [float("inf"), float("inf"), float("inf")]
+                t_max = [float("-inf"), float("-inf"), float("-inf")]
+                for d in deltas:
+                    dx, dy, dz = _zup_to_gltf_yup((float(d[0]), float(d[1]), float(d[2])))
+                    if dx < t_min[0]:
+                        t_min[0] = dx
+                    if dy < t_min[1]:
+                        t_min[1] = dy
+                    if dz < t_min[2]:
+                        t_min[2] = dz
+                    if dx > t_max[0]:
+                        t_max[0] = dx
+                    if dy > t_max[1]:
+                        t_max[1] = dy
+                    if dz > t_max[2]:
+                        t_max[2] = dz
+                    t_bytes.extend(struct.pack("<3f", dx, dy, dz))
+                if not deltas:
+                    t_min = [0.0, 0.0, 0.0]
+                    t_max = [0.0, 0.0, 0.0]
+                t_bv = _append_buffer_view(bytes(t_bytes), 34962)
+                t_acc = len(accessors)
+                accessors.append({
+                    "bufferView": t_bv,
+                    "componentType": 5126,
+                    "count": len(deltas),
+                    "type": "VEC3",
+                    "min": [round(t_min[0], 6), round(t_min[1], 6), round(t_min[2], 6)],
+                    "max": [round(t_max[0], 6), round(t_max[1], 6), round(t_max[2], 6)],
+                })
+                prim_targets.append({"POSITION": t_acc})
+                target_names.append(t_name)
+
+        mesh_doc: dict[str, Any] = {"name": part.name, "primitives": [prim]}
+        if prim_targets:
+            prim["targets"] = prim_targets
+            mesh_doc["weights"] = [0.0] * len(target_names)
+            mesh_doc["extras"] = {"targetNames": target_names}
+
+        mesh_idx = len(gltf_meshes)
+        gltf_meshes.append(mesh_doc)
+
+        node_doc: dict[str, Any] = {
+            "name": part.name,
+            "mesh": mesh_idx,
+            "extras": {"category": part.category, "material": part.material},
+        }
+        if has_skin and part_skinned:
+            node_doc["skin"] = 0
+        part_nodes.append(node_doc)
+
+    # Assemble nodes and optional skeleton/skin
+    root_children = list(range(1, len(part_nodes) + 1))
+    joint_nodes: list[dict[str, Any]] = []
+    gltf_skins: list[dict[str, Any]] = []
+
+    if has_skin:
+        joint_base = 1 + len(part_nodes)
+        joint_node_indices = [joint_base + i for i in range(len(bones))]
+        bone_children: list[list[int]] = [[] for _ in range(len(bones))]
+        root_bone_indices: list[int] = []
+
+        for i, bone in enumerate(bones):
+            p = bone["parent"]
+            if 0 <= p < len(bones) and p != i:
+                bone_children[p].append(joint_node_indices[i])
+            else:
+                root_bone_indices.append(joint_node_indices[i])
+
+        ibm_bytes = bytearray()
+        for i, bone in enumerate(bones):
+            wx, wy, wz = bone["yup_pos"]
+            p = bone["parent"]
+            if 0 <= p < len(bones) and p != i:
+                px, py, pz = bones[p]["yup_pos"]
+                lx, ly, lz = wx - px, wy - py, wz - pz
+            else:
+                lx, ly, lz = wx, wy, wz
+
+            j_node: dict[str, Any] = {
+                "name": bone["name"],
+                "translation": [round(lx, 6), round(ly, 6), round(lz, 6)],
+            }
+            if bone_children[i]:
+                j_node["children"] = bone_children[i]
+            joint_nodes.append(j_node)
+
+            if bone["ibm"] is not None and len(bone["ibm"]) == 16:
+                mat16 = bone["ibm"]
+            else:
+                # Column-major 4x4 inverse bind translation matrix
+                mat16 = [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    -wx, -wy, -wz, 1.0,
+                ]
+            ibm_bytes.extend(struct.pack("<16f", *mat16))
+
+        ibm_bv = _append_buffer_view(bytes(ibm_bytes), target=None)
+        ibm_acc = len(accessors)
+        accessors.append({
+            "bufferView": ibm_bv,
+            "componentType": 5126,
+            "count": len(bones),
+            "type": "MAT4",
+        })
+        skin_doc: dict[str, Any] = {
+            "name": str(getattr(skeleton, "name", "rattle_skeleton")),
+            "joints": joint_node_indices,
+            "inverseBindMatrices": ibm_acc,
+        }
+        if root_bone_indices:
+            skin_doc["skeleton"] = root_bone_indices[0]
+            root_children.extend(root_bone_indices)
+        gltf_skins.append(skin_doc)
+
+    while len(bin_blob) % 4 != 0:
+        bin_blob.append(0)
+
+    root_node: dict[str, Any] = {
+        "name": "rattle_mesh_root",
+        "children": root_children,
+    }
+    if extras:
+        root_node["extras"] = extras
+
+    gltf_doc: dict[str, Any] = {
+        "asset": {
+            "version": "2.0",
+            "generator": "rattle-mesh (MIT stdlib glTF 2.0 exporter)",
+        },
+        "scene": 0,
+        "scenes": [{"name": "scene", "nodes": [0]}],
+        "nodes": [root_node, *part_nodes, *joint_nodes],
+        "meshes": gltf_meshes,
+        "materials": gltf_materials,
+        "accessors": accessors,
+        "bufferViews": buffer_views,
+        "buffers": [{"byteLength": len(bin_blob)}],
+    }
+    if gltf_skins:
+        gltf_doc["skins"] = gltf_skins
+    if gltf_images:
+        gltf_doc["images"] = gltf_images
+    if gltf_textures:
+        gltf_doc["textures"] = gltf_textures
+    if gltf_samplers:
+        gltf_doc["samplers"] = gltf_samplers
+    if extensions_used:
+        gltf_doc["extensionsUsed"] = sorted(extensions_used)
+
+    json_bytes = json.dumps(gltf_doc, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("utf-8")
+    while len(json_bytes) % 4 != 0:
+        json_bytes += b" "
+
+    total_length = 12 + 8 + len(json_bytes) + 8 + len(bin_blob)
+    header = struct.pack("<3I", 0x46546C67, 2, total_length)
+    json_chunk = struct.pack("<2I", len(json_bytes), 0x4E4F534A) + json_bytes
+    bin_chunk = struct.pack("<2I", len(bin_blob), 0x004E4942) + bytes(bin_blob)
+
+    glb_path.write_bytes(header + json_chunk + bin_chunk)
+    return glb_path
+
+
+# ---------------------------------------------------------------------------
+# Rattle contract, .rt verdict core, scaffold, doctor & demo
+# ---------------------------------------------------------------------------
+
 def rattle_mesh_contract_text() -> str:
     return """# Contract: rattle mesh modeling
 
@@ -340,19 +1490,20 @@ def rattle_mesh_contract_text() -> str:
 - CSG booleans route to the external Sculta engine process, never copied code.
 
 ## Ensures
-- Exported mesh is watertight manifold: every edge is shared by exactly 2 triangles.
+- Exported mesh is watertight manifold: every edge is shared by exactly 2 triangles with zero non-manifold edges.
+- Exported mesh is outward-oriented with strictly positive exact signed volume (inward/inverted winding is rejected).
 - Mesh volume is positive and the bounding box matches the pipe dimensions.
 - Triangle count stays inside the declared budget for agent token and render cost.
-- Export is deterministic: the same pipe line produces byte-identical STL output.
+- Export is deterministic: the same pipe line produces byte-identical STL, OBJ+MTL, and binary glTF 2.0 (GLB) output.
 - The verdict core is written in Rattle (rattle-mesh/src/lib.rt) and mirrored by the harness.
 
 ## Failure modes
-- Non-manifold edges, zero volume, or budget overflow: verdict rejected, no export is trusted.
+- Non-manifold edges, inverted (inward) winding, non-positive signed volume, or budget overflow: verdict rejected, no export is trusted.
 - Unsupported op in the built-in lane: clear routing error naming the external engine.
 - Degenerate dimensions are rejected before meshing.
 
 ## Assumptions
-- Built-in lane covers primitives, bevel, shell, transforms, and patterns; full B-rep CSG is external.
+- Built-in lane covers primitives, bevel, shell, winding-safe transforms, patterns, PBR materials, and STL/OBJ+MTL/GLB export; full B-rep CSG is external.
 - @assumed(review-by: 2027-01-20) Rattle .rt scaffold is not yet compiled by the research-preview toolchain.
 """
 
@@ -362,25 +1513,27 @@ def rattle_mesh_source_text() -> str:
 
 // Rattle Mesh verdict core, written in Rattle (.rt).
 // Agent-first 3D modeling under contract: a model ships only when it is
-// watertight, has positive volume, and stays inside the triangle budget.
+// watertight, outward-oriented with positive signed volume, and stays
+// inside the triangle budget.
 
 #[total]
 pub fn mesh_is_win(
     watertight: bool,
     volume_positive: bool,
+    outward_oriented: bool,
     triangles: u32,
     triangle_budget: u32,
 ) -> bool
     ensures win {
         result ≡ true →
             watertight ≡ true ∧ volume_positive ≡ true ∧
-            triangles ≤ triangle_budget
+            outward_oriented ≡ true ∧ triangles ≤ triangle_budget
     }
     ensures lose {
-        watertight ≡ false → result ≡ false
+        (watertight ≡ false ∨ outward_oriented ≡ false) → result ≡ false
     }
 {
-    watertight && volume_positive && triangles <= triangle_budget
+    watertight && volume_positive && outward_oriented && triangles <= triangle_budget
 }
 '''
 
@@ -408,7 +1561,7 @@ def scaffold_mesh(repo: Path) -> list[Path]:
 
 def model_doctor() -> dict[str, Any]:
     return {
-        "built_in": "rattle-mesh (MIT, primitives/bevel/shell/patterns, STL/OBJ)",
+        "built_in": "rattle-mesh (MIT, primitives/bevel/shell/transforms/patterns, STL/OBJ+MTL/GLB)",
         "sculta_binary": shutil.which("sculta"),
         "npx": shutil.which("npx"),
         "external_engine": "wrong-nebula/sculta (GPL-3.0, separate process, CSG/B-rep/GLB/STEP)",

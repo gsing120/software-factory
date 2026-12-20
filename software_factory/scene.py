@@ -31,16 +31,23 @@ import math
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .mesh import (
+    MaterialSpec,
     Mesh,
+    MeshPart,
     beveled_box_mesh,
     box_mesh,
     check_mesh_contract,
+    compute_vertex_normals,
     cone_mesh,
     cyl_mesh,
+    hex_to_srgb,
+    orient_outward,
+    signed_volume,
     sphere_mesh,
+    srgb_to_hex,
 )
 
 SCENE_SCHEMA_VERSION = "1.0"
@@ -310,26 +317,94 @@ def _esc(text: str) -> str:
     return html.escape(text, quote=True)
 
 
-def _sha256_bytes(data: bytes) -> str:
+def sha256_bytes(data: bytes) -> str:
+    """Return lowercase hexadecimal SHA-256 digest of ``data``."""
     return hashlib.sha256(data).hexdigest()
 
 
-def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
+def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
+    """Serialize ``payload`` into deterministic canonical UTF-8 JSON bytes."""
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+_sha256_bytes = sha256_bytes
+_canonical_json_bytes = canonical_json_bytes
+
+_REGISTERED_SKILLS: dict[str, dict[str, Any]] = {}
+_REGISTERED_ALIASES: dict[str, str] = {}
+
+
+def register_scene_skill(
+    name: str,
+    *,
+    renderer: Callable[[str], str],
+    mesh_builder: Callable[[], Mesh | None] | None = None,
+    is_3d: bool = True,
+    keywords: tuple[str, ...] | list[str] = (),
+    aliases: tuple[str, ...] | list[str] = (),
+) -> None:
+    """Register a custom scene skill in the dynamic registry without mutating ``SCENE_SKILLS``."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("skill name must be a non-empty string")
+    canonical = re.sub(r"\s+", "-", name.strip().lower()).replace("_", "-")
+    if not callable(renderer):
+        raise TypeError("renderer must be callable")
+    if mesh_builder is not None and not callable(mesh_builder):
+        raise TypeError("mesh_builder must be callable or None")
+
+    weighted_keywords: list[tuple[str, int]] = []
+    for item in keywords:
+        if isinstance(item, tuple) and len(item) == 2:
+            term, weight = str(item[0]).strip().lower(), int(item[1])
+            if term:
+                weighted_keywords.append((term, weight))
+        else:
+            term = str(item).strip().lower()
+            if term:
+                weighted_keywords.append((term, 5))
+
+    norm_aliases: list[str] = [canonical]
+    for alias in aliases:
+        a_key = re.sub(r"\s+", " ", str(alias).strip().lower())
+        if a_key:
+            norm_aliases.append(a_key)
+            compact = a_key.replace("_", "-")
+            if compact != a_key:
+                norm_aliases.append(compact)
+
+    _REGISTERED_SKILLS[canonical] = {
+        "name": canonical,
+        "renderer": renderer,
+        "mesh_builder": mesh_builder,
+        "is_3d": bool(is_3d),
+        "keywords": tuple(weighted_keywords),
+        "aliases": tuple(dict.fromkeys(norm_aliases)),
+    }
+    for alias in norm_aliases:
+        _REGISTERED_ALIASES[alias] = canonical
+
+
+def _all_known_skills() -> tuple[str, ...]:
+    extras = tuple(k for k in _REGISTERED_SKILLS if k not in SCENE_SKILLS)
+    return SCENE_SKILLS + extras
 
 
 def _normalize_skill(raw: str) -> str:
     key = re.sub(r"\s+", " ", raw.strip().lower())
+    compact = key.replace("_", "-")
+    if key in _REGISTERED_ALIASES:
+        return _REGISTERED_ALIASES[key]
+    if compact in _REGISTERED_ALIASES:
+        return _REGISTERED_ALIASES[compact]
     if key in _SKILL_ALIASES:
         return _SKILL_ALIASES[key]
-    compact = key.replace("_", "-")
     if compact in _SKILL_ALIASES:
         return _SKILL_ALIASES[compact]
-    raise ValueError(f"unknown scene skill {raw!r}; expected one of {SCENE_SKILLS}")
+    raise ValueError(f"unknown scene skill {raw!r}; expected one of {_all_known_skills()}")
 
 
 def route_skill(sentence: str) -> str:
-    """Deterministically route a one-sentence description to one of the 7 scene skills.
+    """Deterministically route a one-sentence description to a built-in or registered scene skill.
 
     Accepts explicit skill names and aliases (e.g. ``TinyCharts`` -> ``tinycharts``,
     ``SeeCode`` -> ``seecode``, ``factory`` -> ``factory-skill``). Defaults to
@@ -338,17 +413,31 @@ def route_skill(sentence: str) -> str:
     cleaned = re.sub(r"\s+", " ", (sentence or "").strip().lower())
     if not cleaned:
         return "teardown"
+    compact = cleaned.replace("_", "-")
+    if cleaned in _REGISTERED_ALIASES:
+        return _REGISTERED_ALIASES[cleaned]
+    if compact in _REGISTERED_ALIASES:
+        return _REGISTERED_ALIASES[compact]
     if cleaned in _SKILL_ALIASES:
         return _SKILL_ALIASES[cleaned]
-    compact = cleaned.replace("_", "-")
     if compact in _SKILL_ALIASES:
         return _SKILL_ALIASES[compact]
 
+    all_skills = _all_known_skills()
     tokens = set(re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)?", cleaned))
-    scores: dict[str, int] = {skill: 0 for skill in SCENE_SKILLS}
+    scores: dict[str, int] = {skill: 0 for skill in all_skills}
 
     for skill, weighted_terms in _SKILL_KEYWORDS.items():
         for term, weight in weighted_terms:
+            if " " in term or "-" in term:
+                if term in cleaned:
+                    scores[skill] += weight
+            else:
+                if term in tokens:
+                    scores[skill] += weight
+
+    for skill, entry in _REGISTERED_SKILLS.items():
+        for term, weight in entry["keywords"]:
             if " " in term or "-" in term:
                 if term in cleaned:
                     scores[skill] += weight
@@ -365,7 +454,7 @@ def route_skill(sentence: str) -> str:
 
     best_skill = "teardown"
     best_score = 0
-    for skill in SCENE_SKILLS:
+    for skill in all_skills:
         if scores[skill] > best_score:
             best_score = scores[skill]
             best_skill = skill
@@ -373,33 +462,18 @@ def route_skill(sentence: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 3D mesh orientation & composite builders (reusing software_factory.mesh)
+# 3D composite builders (reusing software_factory.mesh)
 # ---------------------------------------------------------------------------
-
-def _signed_volume(mesh: Mesh) -> float:
-    vol = 0.0
-    for a, b, c in mesh.triangles:
-        ax, ay, az = mesh.vertices[a]
-        bx, by, bz = mesh.vertices[b]
-        cx, cy, cz = mesh.vertices[c]
-        vol += (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6.0
-    return vol
-
-
-def _orient_outward(mesh: Mesh) -> Mesh:
-    """Ensure positive outward triangle winding so composite Mesh volumes add cleanly."""
-    if _signed_volume(mesh) < 0:
-        return Mesh(
-            vertices=list(mesh.vertices),
-            triangles=[(a, c, b) for a, b, c in mesh.triangles],
-            kind=mesh.kind,
-            dims=mesh.dims,
-        )
-    return mesh
-
 
 def _build_skill_mesh(skill: str) -> Mesh | None:
     """Construct a composite watertight 3D Mesh for every 3D scene skill."""
+    if skill in _REGISTERED_SKILLS:
+        entry = _REGISTERED_SKILLS[skill]
+        if not entry["is_3d"]:
+            return None
+        builder = entry["mesh_builder"]
+        return builder() if builder is not None else None
+
     if not _SKILL_IS_3D.get(skill, False):
         return None
 
@@ -407,44 +481,44 @@ def _build_skill_mesh(skill: str) -> Mesh | None:
 
     if skill == "teardown":
         # Chassis + battery + heatsink fins + PCB + display bezel + camera optics
-        composite.add(_orient_outward(beveled_box_mesh(4.2, 2.6, 0.34, 0.08)), (0.0, 0.0, 0.0))
-        composite.add(_orient_outward(box_mesh(2.3, 1.6, 0.22)), (-0.55, 0.0, 0.45))
+        composite.add(orient_outward(beveled_box_mesh(4.2, 2.6, 0.34, 0.08)), (0.0, 0.0, 0.0))
+        composite.add(orient_outward(box_mesh(2.3, 1.6, 0.22)), (-0.55, 0.0, 0.45))
         for i in range(3):
-            composite.add(_orient_outward(box_mesh(0.22, 1.4, 0.18)), (0.95 + i * 0.34, 0.0, 0.45))
-        composite.add(_orient_outward(box_mesh(3.7, 2.2, 0.12)), (0.0, 0.0, 0.92))
-        composite.add(_orient_outward(beveled_box_mesh(4.0, 2.4, 0.18, 0.05)), (0.0, 0.0, 1.38))
-        composite.add(_orient_outward(cyl_mesh(0.32, 0.24, 24)), (-1.25, 0.55, 1.68))
+            composite.add(orient_outward(box_mesh(0.22, 1.4, 0.18)), (0.95 + i * 0.34, 0.0, 0.45))
+        composite.add(orient_outward(box_mesh(3.7, 2.2, 0.12)), (0.0, 0.0, 0.92))
+        composite.add(orient_outward(beveled_box_mesh(4.0, 2.4, 0.18, 0.05)), (0.0, 0.0, 1.38))
+        composite.add(orient_outward(cyl_mesh(0.32, 0.24, 24)), (-1.25, 0.55, 1.68))
         return composite
 
     if skill == "anatomy":
         # Organ envelope + inner chambers + arterial/venous conduits + valve cone
-        composite.add(_orient_outward(sphere_mesh(1.35, 24)), (0.0, 0.0, 0.0))
-        composite.add(_orient_outward(sphere_mesh(0.55, 18)), (-0.45, 0.15, 0.15))
-        composite.add(_orient_outward(sphere_mesh(0.62, 18)), (0.48, -0.1, -0.1))
-        composite.add(_orient_outward(cyl_mesh(0.24, 1.25, 20)), (-0.35, 0.0, 1.45))
-        composite.add(_orient_outward(cyl_mesh(0.20, 1.10, 20)), (0.42, 0.1, 1.35))
-        composite.add(_orient_outward(cone_mesh(0.30, 0.45, 20)), (0.0, 0.0, -1.55))
+        composite.add(orient_outward(sphere_mesh(1.35, 24)), (0.0, 0.0, 0.0))
+        composite.add(orient_outward(sphere_mesh(0.55, 18)), (-0.45, 0.15, 0.15))
+        composite.add(orient_outward(sphere_mesh(0.62, 18)), (0.48, -0.1, -0.1))
+        composite.add(orient_outward(cyl_mesh(0.24, 1.25, 20)), (-0.35, 0.0, 1.45))
+        composite.add(orient_outward(cyl_mesh(0.20, 1.10, 20)), (0.42, 0.1, 1.35))
+        composite.add(orient_outward(cone_mesh(0.30, 0.45, 20)), (0.0, 0.0, -1.55))
         return composite
 
     if skill == "factory-skill":
         # Conveyor bed + 5 assembly stations + sealed receipt beacon
-        composite.add(_orient_outward(beveled_box_mesh(7.2, 1.8, 0.28, 0.06)), (0.0, 0.0, 0.0))
+        composite.add(orient_outward(beveled_box_mesh(7.2, 1.8, 0.28, 0.06)), (0.0, 0.0, 0.0))
         station_x = (-2.6, -1.3, 0.0, 1.3, 2.6)
         station_h = (0.75, 1.05, 1.25, 0.95, 0.85)
         for sx, sh in zip(station_x, station_h):
-            composite.add(_orient_outward(beveled_box_mesh(0.92, 1.15, sh, 0.05)), (sx, 0.0, 0.28 + sh / 2))
-        composite.add(_orient_outward(cyl_mesh(0.18, 0.50, 20)), (2.6, 0.0, 1.48))
-        composite.add(_orient_outward(cone_mesh(0.24, 0.34, 20)), (2.6, 0.0, 1.92))
+            composite.add(orient_outward(beveled_box_mesh(0.92, 1.15, sh, 0.05)), (sx, 0.0, 0.28 + sh / 2))
+        composite.add(orient_outward(cyl_mesh(0.18, 0.50, 20)), (2.6, 0.0, 1.48))
+        composite.add(orient_outward(cone_mesh(0.24, 0.34, 20)), (2.6, 0.0, 1.92))
         return composite
 
     if skill == "machine":
         # Cutaway housing + baseplate + drive/driven gears + central shaft + piston
-        composite.add(_orient_outward(beveled_box_mesh(4.4, 2.8, 0.36, 0.08)), (0.0, 0.0, 0.0))
-        composite.add(_orient_outward(box_mesh(1.1, 2.2, 1.55)), (-1.55, 0.0, 0.96))
-        composite.add(_orient_outward(cyl_mesh(0.85, 0.36, 28)), (-0.35, 0.0, 0.95))
-        composite.add(_orient_outward(cyl_mesh(0.55, 0.36, 24)), (1.12, 0.0, 0.95))
-        composite.add(_orient_outward(cyl_mesh(0.18, 2.15, 20)), (-0.35, 0.0, 1.10))
-        composite.add(_orient_outward(cyl_mesh(0.32, 0.72, 20)), (1.12, 0.0, 1.65))
+        composite.add(orient_outward(beveled_box_mesh(4.4, 2.8, 0.36, 0.08)), (0.0, 0.0, 0.0))
+        composite.add(orient_outward(box_mesh(1.1, 2.2, 1.55)), (-1.55, 0.0, 0.96))
+        composite.add(orient_outward(cyl_mesh(0.85, 0.36, 28)), (-0.35, 0.0, 0.95))
+        composite.add(orient_outward(cyl_mesh(0.55, 0.36, 24)), (1.12, 0.0, 0.95))
+        composite.add(orient_outward(cyl_mesh(0.18, 2.15, 20)), (-0.35, 0.0, 1.10))
+        composite.add(orient_outward(cyl_mesh(0.32, 0.72, 20)), (1.12, 0.0, 1.65))
         return composite
 
     if skill == "anima":
@@ -456,9 +530,9 @@ def _build_skill_mesh(skill: str) -> Mesh | None:
             r = 0.85
             x1, y1 = r * math.cos(angle), r * math.sin(angle)
             x2, y2 = -x1, -y1
-            composite.add(_orient_outward(sphere_mesh(0.20, 16)), (x1, y1, z))
-            composite.add(_orient_outward(sphere_mesh(0.20, 16)), (x2, y2, z))
-            composite.add(_orient_outward(cyl_mesh(0.08, 0.42, 14)), (0.0, 0.0, z))
+            composite.add(orient_outward(sphere_mesh(0.20, 16)), (x1, y1, z))
+            composite.add(orient_outward(sphere_mesh(0.20, 16)), (x2, y2, z))
+            composite.add(orient_outward(cyl_mesh(0.08, 0.42, 14)), (0.0, 0.0, z))
         return composite
 
     return None
@@ -1392,18 +1466,244 @@ _SVG_RENDERERS = {
 
 
 # ---------------------------------------------------------------------------
-# Offline-safety, HTML5 viewer, and receipt verification
+# Offline-safety, 3D orthographic SVG projection, HTML5 viewer & receipts
 # ---------------------------------------------------------------------------
 
-def _check_offline_safe(svg: str, html_doc: str) -> tuple[bool, list[str]]:
+def check_offline_safe(*documents: str) -> tuple[bool, list[str]]:
     """Reject any external http:// or https:// URLs except the SVG XML namespace."""
     violations: list[str] = []
-    for label, blob in (("svg", svg), ("html", html_doc)):
+    for idx, blob in enumerate(documents):
         for match in _URL_RE.finditer(blob):
             url = match.group(0).rstrip(".,;:")
             if url not in _ALLOWED_XML_URLS:
-                violations.append(f"external URL forbidden in {label}: {url}")
+                violations.append(f"external URL forbidden in document[{idx}]: {url}")
     return len(violations) == 0, violations
+
+
+def _check_offline_safe(svg: str, html_doc: str) -> tuple[bool, list[str]]:
+    return check_offline_safe(svg, html_doc)
+
+
+def _part_material_rgb(materials: dict[str, Any], mat_key: str) -> tuple[float, float, float]:
+    mat = materials.get(mat_key)
+    if mat is None:
+        return (0.58, 0.64, 0.72)
+    if hasattr(mat, "srgb_rgb") and callable(mat.srgb_rgb):
+        return tuple(mat.srgb_rgb())  # type: ignore[return-value]
+    if hasattr(mat, "color_hex") and isinstance(mat.color_hex, str) and mat.color_hex:
+        return hex_to_srgb(mat.color_hex)
+    if hasattr(mat, "base_color"):
+        bc = mat.base_color
+        return (float(bc[0]), float(bc[1]), float(bc[2]))
+    return (0.58, 0.64, 0.72)
+
+
+def project_mesh_svg(
+    parts: list[MeshPart],
+    materials: dict[str, Any],
+    *,
+    yaw_deg: float = 0.0,
+    pitch_deg: float = 0.0,
+    width: int = 320,
+    height: int = 480,
+    bg_hex: str = "",
+) -> str:
+    """Orthographically project 3D ``MeshPart`` geometry to SVG with painter's sort and Lambertian shading."""
+    yaw = math.radians(yaw_deg)
+    pitch = math.radians(pitch_deg)
+    cy_a, sy_a = math.cos(yaw), math.sin(yaw)
+    cp_a, sp_a = math.cos(pitch), math.sin(pitch)
+
+    def _to_cam(x: float, y: float, z: float) -> tuple[float, float, float]:
+        # u = right, v = up, d = toward camera (right-handed basis)
+        u = x * cy_a + y * sy_a
+        d0 = -x * sy_a + y * cy_a
+        v = z * cp_a + d0 * sp_a
+        cam_d = z * sp_a - d0 * cp_a
+        return (u, v, cam_d)
+
+    # First pass: collect camera-space geometry and compute auto-fit bounds
+    prepared: list[tuple[list[tuple[float, float, float]], list[tuple[float, float, float]], list[tuple[int, int, int]], tuple[float, float, float], str]] = []
+    min_u, max_u = float("inf"), float("-inf")
+    min_v, max_v = float("inf"), float("-inf")
+
+    for part in parts:
+        m = orient_outward(part.mesh)
+        if not m.vertices or not m.triangles:
+            continue
+        vnorms = list(part.normals) if len(part.normals) == len(m.vertices) else compute_vertex_normals(m)
+        cam_verts = [_to_cam(vx, vy, vz) for vx, vy, vz in m.vertices]
+        cam_norms = [_to_cam(nx, ny, nz) for nx, ny, nz in vnorms]
+        for u, v, _ in cam_verts:
+            if u < min_u:
+                min_u = u
+            if u > max_u:
+                max_u = u
+            if v < min_v:
+                min_v = v
+            if v > max_v:
+                max_v = v
+        rgb = _part_material_rgb(materials, part.material)
+        prepared.append((cam_verts, cam_norms, m.triangles, rgb, part.name))
+
+    bg_rect = (
+        f'  <rect x="0" y="0" width="{width}" height="{height}" fill="{_esc(bg_hex)}"/>\n'
+        if bg_hex
+        else ""
+    )
+
+    if not prepared or min_u > max_u or min_v > max_v:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
+            f'width="{width}" height="{height}">\n'
+            f"{bg_rect}"
+            "</svg>\n"
+        )
+
+    span_u = max(1e-6, max_u - min_u)
+    span_v = max(1e-6, max_v - min_v)
+    pad = 0.08
+    scale = min((width * (1.0 - 2.0 * pad)) / span_u, (height * (1.0 - 2.0 * pad)) / span_v)
+    mid_u = (min_u + max_u) * 0.5
+    mid_v = (min_v + max_v) * 0.5
+    cx = width * 0.5
+    cy = height * 0.5
+
+    # Normalized key and fill light directions in camera space
+    kl = math.sqrt(0.35 * 0.35 + 0.55 * 0.55 + 0.76 * 0.76)
+    kx, ky, kz = -0.35 / kl, 0.55 / kl, 0.76 / kl
+    fl = math.sqrt(0.55 * 0.55 + 0.20 * 0.20 + 0.80 * 0.80)
+    fx, fy, fz = 0.55 / fl, 0.20 / fl, 0.80 / fl
+
+    draw_list: list[tuple[float, str, str]] = []
+    for cam_verts, cam_norms, tris, (br, bg, bb), _part_name in prepared:
+        for a, b, c in tris:
+            ua, va, da = cam_verts[a]
+            ub, vb, db = cam_verts[b]
+            uc, vc, dc = cam_verts[c]
+
+            # Geometric face normal in camera space for back-face culling
+            e1u, e1v, e1d = ub - ua, vb - va, db - da
+            e2u, e2v, e2d = uc - ua, vc - va, dc - da
+            fnu = e1v * e2d - e1d * e2v
+            fnv = e1d * e2u - e1u * e2d
+            fnd = e1u * e2v - e1v * e2u
+            flen = math.sqrt(fnu * fnu + fnv * fnv + fnd * fnd)
+            if flen <= 1e-12:
+                continue
+            if (fnd / flen) <= -0.02:
+                continue
+
+            # Smooth averaged normal for Lambertian lighting
+            na, nb, nc = cam_norms[a], cam_norms[b], cam_norms[c]
+            nu = na[0] + nb[0] + nc[0]
+            nv = na[1] + nb[1] + nc[1]
+            nd = na[2] + nb[2] + nc[2]
+            nlen = math.sqrt(nu * nu + nv * nv + nd * nd)
+            if nlen > 1e-12:
+                nu, nv, nd = nu / nlen, nv / nlen, nd / nlen
+            else:
+                nu, nv, nd = fnu / flen, fnv / flen, fnd / flen
+
+            ndotl = max(0.0, nu * kx + nv * ky + nd * kz)
+            ndotf = max(0.0, nu * fx + nv * fy + nd * fz)
+            intensity = 0.22 + 0.68 * ndotl + 0.16 * ndotf
+            fill_hex = srgb_to_hex(
+                min(1.0, br * intensity),
+                min(1.0, bg * intensity),
+                min(1.0, bb * intensity),
+            )
+
+            sa_x, sa_y = cx + (ua - mid_u) * scale, cy - (va - mid_v) * scale
+            sb_x, sb_y = cx + (ub - mid_u) * scale, cy - (vb - mid_v) * scale
+            sc_x, sc_y = cx + (uc - mid_u) * scale, cy - (vc - mid_v) * scale
+            depth = (da + db + dc) / 3.0
+            pts_str = f"{sa_x:.2f},{sa_y:.2f} {sb_x:.2f},{sb_y:.2f} {sc_x:.2f},{sc_y:.2f}"
+            draw_list.append((depth, pts_str, fill_hex))
+
+    # Painter's algorithm: furthest (lowest cam_d) to closest (highest cam_d)
+    draw_list.sort(key=lambda item: item[0])
+    polys = [
+        f'    <polygon points="{pts}" fill="{col}" stroke="{col}" stroke-width="0.35" stroke-linejoin="round"/>'
+        for _, pts, col in draw_list
+    ]
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
+        f'width="{width}" height="{height}">\n'
+        f"{bg_rect}"
+        '  <g id="projected-mesh">\n'
+        + ("\n".join(polys) + "\n" if polys else "")
+        + "  </g>\n"
+        "</svg>\n"
+    )
+
+
+def build_signed_receipt(
+    tool: str,
+    payload: dict[str, Any],
+    *,
+    signing_key: str = "",
+    schema_version: str = "2.0",
+) -> dict[str, Any]:
+    """Build a canonical SHA-256 (and optional HMAC-SHA256) signed receipt."""
+    body: dict[str, Any] = {
+        k: v
+        for k, v in payload.items()
+        if k not in {"payload_sha256", "signature_hmac_sha256"}
+    }
+    body["tool"] = tool
+    body["schema_version"] = schema_version
+    canonical = canonical_json_bytes(body)
+    receipt: dict[str, Any] = dict(body)
+    receipt["payload_sha256"] = sha256_bytes(canonical)
+    if signing_key:
+        receipt["signature_hmac_sha256"] = hmac.new(
+            signing_key.encode("utf-8"), canonical, hashlib.sha256
+        ).hexdigest()
+    return receipt
+
+
+def verify_signed_receipt(
+    receipt: dict[str, Any],
+    *,
+    expected_tool: str | None = None,
+    signing_key: str = "",
+) -> tuple[bool, list[str]]:
+    """Verify a signed receipt offline using constant-time SHA-256 / HMAC-SHA256 comparison."""
+    if not isinstance(receipt, dict):
+        return False, ["receipt must be a JSON object"]
+
+    errors: list[str] = []
+    if expected_tool is not None and receipt.get("tool") != expected_tool:
+        errors.append(f"unexpected tool: {receipt.get('tool')!r}")
+
+    expected_sha = receipt.get("payload_sha256")
+    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+        errors.append("payload_sha256 must be a 64-character hex digest")
+        return False, errors
+
+    body = {
+        k: v
+        for k, v in receipt.items()
+        if k not in {"payload_sha256", "signature_hmac_sha256"}
+    }
+    canonical = canonical_json_bytes(body)
+    actual_sha = sha256_bytes(canonical)
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        errors.append(f"payload_sha256 mismatch: expected {expected_sha}, computed {actual_sha}")
+
+    present_sig = receipt.get("signature_hmac_sha256", "")
+    if signing_key:
+        if not isinstance(present_sig, str) or not present_sig:
+            errors.append("missing signature_hmac_sha256 for provided signing key")
+        else:
+            expected_sig = hmac.new(
+                signing_key.encode("utf-8"), canonical, hashlib.sha256
+            ).hexdigest()
+            if not hmac.compare_digest(present_sig, expected_sig):
+                errors.append("signature_hmac_sha256 mismatch")
+
+    return len(errors) == 0, errors
 
 
 def _build_html_viewer(
@@ -1653,9 +1953,13 @@ def render_scene(
         raise ValueError("sentence must be a non-empty string")
 
     resolved_skill = _normalize_skill(skill) if skill.strip() else route_skill(sentence)
-    is_3d = _SKILL_IS_3D[resolved_skill]
-
-    svg = _SVG_RENDERERS[resolved_skill](sentence)
+    if resolved_skill in _REGISTERED_SKILLS:
+        reg_entry = _REGISTERED_SKILLS[resolved_skill]
+        is_3d = bool(reg_entry["is_3d"])
+        svg = reg_entry["renderer"](sentence)
+    else:
+        is_3d = _SKILL_IS_3D[resolved_skill]
+        svg = _SVG_RENDERERS[resolved_skill](sentence)
 
     # Verify SVG is valid XML and animated
     svg_valid_xml = True
@@ -1673,14 +1977,18 @@ def render_scene(
 
     if is_3d:
         mesh = _build_skill_mesh(resolved_skill)
-        assert mesh is not None
-        mesh_contract = check_mesh_contract(mesh, max_triangles=SCENE_TRIANGLE_BUDGET)
-        stats = mesh_contract["stats"]
-        mesh_watertight = bool(stats["watertight"])
-        mesh_triangles = int(stats["triangles"])
-        mesh_volume_positive = float(stats["volume"]) > 0.0
+        if mesh is not None:
+            mesh_contract = check_mesh_contract(mesh, max_triangles=SCENE_TRIANGLE_BUDGET)
+            stats = mesh_contract["stats"]
+            mesh_watertight = bool(stats["watertight"])
+            mesh_triangles = int(stats["triangles"])
+            mesh_volume_positive = signed_volume(mesh) > 0.0
+        else:
+            mesh_watertight = False
+            mesh_triangles = 0
+            mesh_volume_positive = False
 
-    svg_sha256 = _sha256_bytes(svg.encode("utf-8"))
+    svg_sha256 = sha256_bytes(svg.encode("utf-8"))
 
     # Preliminary verdict for display inside HTML viewer, then verify offline safety on final HTML
     prelim_win = _scene_is_win(
@@ -1701,7 +2009,7 @@ def render_scene(
         mesh_contract=mesh_contract,
         verdict="win" if prelim_win else "rejected",
     )
-    offline_safe, _ = _check_offline_safe(svg, html_doc)
+    offline_safe, _ = check_offline_safe(svg, html_doc)
 
     win = _scene_is_win(
         is_3d=is_3d,
@@ -1713,11 +2021,9 @@ def render_scene(
         mesh_triangles=mesh_triangles,
     )
     verdict = "win" if win else "rejected"
-    html_sha256 = _sha256_bytes(html_doc.encode("utf-8"))
+    html_sha256 = sha256_bytes(html_doc.encode("utf-8"))
 
     payload: dict[str, Any] = {
-        "schema_version": SCENE_SCHEMA_VERSION,
-        "tool": "rattle-scene",
         "skill": resolved_skill,
         "sentence": sentence,
         "is_3d": is_3d,
@@ -1729,13 +2035,12 @@ def render_scene(
         "mesh_triangles": mesh_triangles,
         "verdict": verdict,
     }
-    canonical = _canonical_json_bytes(payload)
-    receipt: dict[str, Any] = dict(payload)
-    receipt["payload_sha256"] = _sha256_bytes(canonical)
-    if signing_key:
-        receipt["signature_hmac_sha256"] = hmac.new(
-            signing_key.encode("utf-8"), canonical, hashlib.sha256
-        ).hexdigest()
+    receipt = build_signed_receipt(
+        "rattle-scene",
+        payload,
+        signing_key=signing_key,
+        schema_version=SCENE_SCHEMA_VERSION,
+    )
 
     exported_files: dict[str, str] | None = None
     if out_dir is not None:
@@ -1797,36 +2102,16 @@ def verify_scene_receipt(receipt: dict[str, Any], signing_key: str = "") -> tupl
 
     if receipt.get("tool") != "rattle-scene":
         errors.append(f"unexpected tool: {receipt.get('tool')!r}")
-    if receipt.get("skill") not in SCENE_SKILLS:
+    if receipt.get("skill") not in SCENE_SKILLS and receipt.get("skill") not in _REGISTERED_SKILLS:
         errors.append(f"unknown skill in receipt: {receipt.get('skill')!r}")
     if receipt.get("verdict") not in ("win", "rejected"):
         errors.append(f"invalid verdict: {receipt.get('verdict')!r}")
 
-    expected_sha = receipt.get("payload_sha256")
-    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
-        errors.append("payload_sha256 must be a 64-character hex digest")
-        return False, errors
-
-    payload = {
-        k: v
-        for k, v in receipt.items()
-        if k not in {"payload_sha256", "signature_hmac_sha256"}
-    }
-    canonical = _canonical_json_bytes(payload)
-    actual_sha = _sha256_bytes(canonical)
-    if not hmac.compare_digest(actual_sha, expected_sha):
-        errors.append(f"payload_sha256 mismatch: expected {expected_sha}, computed {actual_sha}")
-
-    present_sig = receipt.get("signature_hmac_sha256", "")
-    if signing_key:
-        if not isinstance(present_sig, str) or not present_sig:
-            errors.append("missing signature_hmac_sha256 for provided signing key")
-        else:
-            expected_sig = hmac.new(
-                signing_key.encode("utf-8"), canonical, hashlib.sha256
-            ).hexdigest()
-            if not hmac.compare_digest(present_sig, expected_sig):
-                errors.append("signature_hmac_sha256 mismatch")
+    sig_ok, sig_errors = verify_signed_receipt(receipt, signing_key=signing_key)
+    if not sig_ok:
+        errors.extend(sig_errors)
+        if any("64-character hex digest" in e for e in sig_errors):
+            return False, errors
 
     # Enforce contract invariants for 'win' verdicts
     if receipt.get("verdict") == "win":

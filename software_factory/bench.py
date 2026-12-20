@@ -460,6 +460,155 @@ def run_bench(repo: Path) -> dict[str, Any]:
         ms,
     )
 
+    # Photoreal Human Factory deterministic brake & end-to-end tasks
+    from .human import demo_human
+    from .mesh import (
+        Mesh as _HumanMesh,
+        count_non_manifold_edges,
+        signed_volume,
+        sphere_mesh,
+    )
+    from .rigging import (
+        FACS_52_NAMES,
+        HUMANOID_BONE_COUNT,
+        build_facs_52_blendshapes,
+        build_humanoid_skeleton,
+        compute_geodesic_skin_weights,
+        validate_skin_weights,
+    )
+    from .subdiv import build_seamless_human_cage, catmull_clark_subdivide
+    from .visual_gates import run_adversarial_human_gate_suite
+
+    def _bench_human_sphere_winding() -> tuple[bool, str]:
+        sp = sphere_mesh(0.5)
+        vol = signed_volume(sp)
+        win_res = check_mesh_contract(sp)
+        inv = _HumanMesh(
+            vertices=list(sp.vertices),
+            triangles=[(a, c, b) for (a, b, c) in sp.triangles],
+            kind=sp.kind,
+            dims=sp.dims,
+        )
+        inv_vol = signed_volume(inv)
+        rej_res = check_mesh_contract(inv)
+        ok = (
+            vol > 0.0
+            and win_res["verdict"] == "win"
+            and inv_vol < 0.0
+            and rej_res["verdict"] == "rejected"
+        )
+        return ok, f"outward_vol={vol:.4f}(win) inward_vol={inv_vol:.4f}(rejected)"
+
+    (ok, detail), ms = _timed(_bench_human_sphere_winding)
+    task("human:sphere-outward-winding", ok, detail, ms)
+
+    subdiv_cache: dict[str, Any] = {}
+
+    def _bench_human_subdiv_cage() -> tuple[bool, str]:
+        cage, meta = build_seamless_human_cage()
+        sub = catmull_clark_subdivide(cage, levels=1)
+        nm = count_non_manifold_edges(sub)
+        vol = signed_volume(sub)
+        z_min = min(v[2] for v in sub.vertices)
+        ratio = float(meta["head_to_body_ratio"])
+        subdiv_cache["mesh"] = sub
+        subdiv_cache["meta"] = meta
+        ok = nm == 0 and vol > 0.0 and z_min == 0.0 and 6.5 <= ratio <= 8.5
+        return ok, f"tris={len(sub.triangles)} nm={nm} vol={vol:.4f} z_min={z_min} ratio={ratio:.2f}"
+
+    (ok, detail), ms = _timed(_bench_human_subdiv_cage)
+    task("human:seamless-subdiv-cage", ok, detail, ms)
+
+    def _bench_human_rig_facs() -> tuple[bool, str]:
+        sub = subdiv_cache["mesh"]
+        meta = subdiv_cache["meta"]
+        height = max(v[2] for v in sub.vertices) - min(v[2] for v in sub.vertices)
+        skel = build_humanoid_skeleton(
+            height=height,
+            landmarks_z=meta["landmarks_z"],
+            anchors=meta["anchors"],
+        )
+        joints, weights = compute_geodesic_skin_weights(sub.vertices, skel)
+        w_ok, w_errs = validate_skin_weights(joints, weights, len(skel.bones))
+        facs = build_facs_52_blendshapes(sub.vertices, meta["landmarks_z"], meta["anchors"])
+        nonzero_facs = sum(
+            1
+            for fname in FACS_52_NAMES
+            if fname in facs
+            and any((dx * dx + dy * dy + dz * dz) > 1e-10 for dx, dy, dz in facs[fname])
+        )
+        ok = (
+            len(skel.bones) == HUMANOID_BONE_COUNT == 65
+            and w_ok
+            and len(w_errs) == 0
+            and nonzero_facs == len(FACS_52_NAMES) == 52
+        )
+        return ok, f"bones={len(skel.bones)} weights_ok={w_ok} facs={nonzero_facs}/52"
+
+    (ok, detail), ms = _timed(_bench_human_rig_facs)
+    task("human:rig-65-and-52-facs", ok, detail, ms)
+
+    adv_human, ms = _timed(run_adversarial_human_gate_suite)
+    human_gate_catch_rate = round(float(adv_human.get("catch_rate", 0.0)), 4)
+    task(
+        "human:adversarial-visual-gates",
+        adv_human["tp"] == adv_human["hostile_cases"] and adv_human["fp"] == 0,
+        f"{adv_human['tp']}/{adv_human['hostile_cases']} hostile caught (FPR={adv_human['false_positive_rate']*100:.0f}%)",
+        ms,
+    )
+
+    human_demo_seconds = 0.0
+    human_triangles = 0
+    with tempfile.TemporaryDirectory() as human_td:
+        human_out_dir = Path(human_td) / "human_demo"
+        human_demo, demo_ms = _timed(
+            lambda: demo_human(out_dir=human_out_dir, subdiv_level=1, texture_res=128)
+        )
+        human_demo_seconds = round(demo_ms / 1000.0, 3)
+        human_triangles = int((human_demo.get("pack_meta") or {}).get("triangles") or 0)
+        g7_checks = (
+            ((human_demo.get("quality_report") or {}).get("gates") or {})
+            .get("G7_security_crypto", {})
+            .get("checks", {})
+        )
+        offline_safe = bool((g7_checks.get("offline_safe") or {}).get("passed", False))
+        task(
+            "human:one-shot-demo-pack",
+            human_demo.get("verdict") == "win"
+            and bool(human_demo.get("receipt_verified"))
+            and offline_safe
+            and human_demo_seconds < 15.0,
+            f"verdict={human_demo.get('verdict')} tris={human_triangles:,} "
+            f"offline_safe={offline_safe} wall={human_demo_seconds}s",
+            demo_ms,
+        )
+
+        receipt_path = human_demo["files"]["receipt"]
+        mcp_human_res, mcp_ms = _timed(
+            lambda: handle_message({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "human_verify",
+                    "arguments": {
+                        "receipt_path": receipt_path,
+                        "verify_proofs": True,
+                    },
+                },
+            })
+        )
+        mcp_sc = (mcp_human_res or {}).get("result", {}).get("structuredContent") or {}
+        task(
+            "human:mcp-verify",
+            bool(mcp_human_res)
+            and mcp_human_res["result"].get("isError") is False
+            and mcp_sc.get("verified") is True,
+            f"verified={mcp_sc.get('verified')} offline_safe={mcp_sc.get('offline_safe')} "
+            f"sha={str(mcp_sc.get('payload_sha256') or '')[:12]}...",
+            mcp_ms,
+        )
+
     # ------------------------------------------------------------------
     # Measured Speed Proofs vs Naive Baselines (interleaved, zero-sleep)
     # ------------------------------------------------------------------
@@ -822,6 +971,9 @@ def run_bench(repo: Path) -> dict[str, Any]:
         "loops_criteria_verified": f"{lm['criteria_passed']}/{lm['criteria_total']}",
         "loops_chain_length": lm["chain_length"],
         "loops_heal_lessons": lc["heal_lessons_recorded"],
+        "human_demo_seconds": human_demo_seconds,
+        "human_gate_catch_rate": human_gate_catch_rate,
+        "human_triangles": human_triangles,
         "speed_proofs": speed_proofs,
         "speedup_geomean": geo_speedup,
         "speedup_peak": max_speedup,
@@ -855,6 +1007,7 @@ def bench_markdown(report: dict[str, Any]) -> str:
         f"- Rattle Sandbox isolated execution: **{report.get('sandbox_speedup', 1.0)}x** faster than naive copy + cold subprocess",
         f"- Rattle Anything differential migration: **4/4** pieces verified across **{report.get('anything_traces_matched', 0)}** recorded traces (buggy candidate rejected)",
         f"- Rattle Loops maker-checker verification: **{report.get('loops_criteria_verified', '5/5')}** criteria verified across **{report.get('loops_iterations', 3)}** chained iterations (half-done attempt rejected, **{report.get('loops_heal_lessons', 0)}** heal lessons recorded)",
+        f"- Photoreal Human Factory: **{report.get('human_triangles', 0):,}** tris one-shot pack in **{report.get('human_demo_seconds', 0.0)}s** with **{report.get('human_gate_catch_rate', 0.0) * 100:.0f}%** adversarial G1-G7 gate catch rate (0% FPR) & offline MCP Receipt v2.0 verification",
         f"- Speed proofs vs naive baselines: **{report.get('speedup_geomean', 1.0)}x** geometric mean, "
         f"**{report.get('speedup_peak', 1.0)}x** peak measured speedup",
         f"- Cheat & vulnerability accuracy: **{r_acc.get('tp', 0)}/{acc.get('hostile_cases', 0)} "

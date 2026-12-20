@@ -13,7 +13,10 @@ tools only: nothing here writes to a repo, sends mail, or spends tokens.
 from __future__ import annotations
 
 import json
+import re
 import sys
+import tempfile
+import time
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -248,6 +251,216 @@ def _tool_loops_demo(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _resolve_human_camera(camera: str, dna: Any) -> str:
+    cam_key = str(camera or "85mm_portrait").strip().lower()
+    if cam_key in ("eyes", "eye_closeup", "closeup"):
+        return "eyes"
+    if cam_key in ("front", "three_quarter", "side", "back"):
+        return cam_key
+    match = re.match(r"^(\d+(?:\.\d+)?)mm", cam_key)
+    if match:
+        dna.camera_focal_mm = max(35.0, min(135.0, float(match.group(1))))
+        return "portrait"
+    return cam_key or "portrait"
+
+
+def _tool_human_create(args: dict[str, Any]) -> dict[str, Any]:
+    from .human import build_photoreal_human_pack
+
+    sentence = str(args["sentence"])
+    out_raw = str(args.get("out_dir") or "").strip()
+    out_dir = (
+        Path(out_raw).resolve()
+        if out_raw
+        else Path(tempfile.mkdtemp(prefix="sf_mcp_human_create_"))
+    )
+    res = build_photoreal_human_pack(
+        sentence,
+        out_dir=out_dir,
+        render_backend=str(args.get("tier") or "auto"),
+        subdiv_level=int(args["subdiv_level"]) if args.get("subdiv_level") is not None else 1,
+        texture_res=int(args["texture_res"]) if args.get("texture_res") is not None else 128,
+        outfits=int(args["outfits"]) if args.get("outfits") is not None else 5,
+        expressions=int(args["expressions"]) if args.get("expressions") is not None else 10,
+        signing_key=str(args.get("signing_key") or ""),
+    )
+    return _jsonable({
+        **res,
+        "timing_s": float((res.get("timings") or {}).get("total_s", 0.0)),
+    })
+
+
+def _tool_human_match(args: dict[str, Any]) -> dict[str, Any]:
+    from .human import build_photoreal_human_pack
+
+    refs = args.get("reference_images")
+    if not isinstance(refs, list) or not refs:
+        raise ValueError("reference_images must be a non-empty array of image paths")
+    ref_paths = [Path(str(p)).resolve() for p in refs]
+    out_raw = str(args.get("out_dir") or "").strip()
+    out_dir = (
+        Path(out_raw).resolve()
+        if out_raw
+        else Path(tempfile.mkdtemp(prefix="sf_mcp_human_match_"))
+    )
+    res = build_photoreal_human_pack(
+        str(args.get("sentence") or ""),
+        reference_images=ref_paths,
+        out_dir=out_dir,
+        render_backend=str(args.get("tier") or "auto"),
+        subdiv_level=int(args["subdiv_level"]) if args.get("subdiv_level") is not None else 1,
+        texture_res=int(args["texture_res"]) if args.get("texture_res") is not None else 128,
+        signing_key=str(args.get("signing_key") or ""),
+    )
+    return _jsonable({
+        **res,
+        "timing_s": float((res.get("timings") or {}).get("total_s", 0.0)),
+    })
+
+
+def _tool_human_render(args: dict[str, Any]) -> dict[str, Any]:
+    from .human import load_dna, render_human_view
+
+    t0 = time.perf_counter()
+    dna_file = Path(str(args["dna_path"])).resolve()
+    dna = load_dna(dna_file)
+    pose = str(args.get("pose") or "a_pose")
+    expression = str(args.get("expression") or "neutral")
+    light = str(args.get("light") or "rembrandt")
+    camera = str(args.get("camera") or "85mm_portrait")
+    view = _resolve_human_camera(camera, dna)
+
+    out_raw = str(args.get("out_dir") or "").strip()
+    if out_raw and out_raw.lower().endswith(".png"):
+        out_png = Path(out_raw).resolve()
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        target_dir = out_png.parent
+    else:
+        target_dir = (
+            Path(out_raw).resolve()
+            if out_raw
+            else Path(tempfile.mkdtemp(prefix="sf_mcp_human_render_"))
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        safe_cam = re.sub(r"[^a-zA-Z0-9_-]+", "_", camera).strip("_") or "portrait"
+        safe_pose = re.sub(r"[^a-zA-Z0-9_-]+", "_", pose).strip("_") or "a_pose"
+        safe_expr = re.sub(r"[^a-zA-Z0-9_-]+", "_", expression).strip("_") or "neutral"
+        out_png = target_dir / f"{safe_cam}_{safe_pose}_{safe_expr}.png"
+
+    out = render_human_view(
+        dna,
+        view=view,
+        out_path=out_png,
+        lighting_preset=light,
+        expression=expression,
+        pose=pose,
+        subdiv_level=int(args["subdiv_level"]) if args.get("subdiv_level") is not None else 1,
+        texture_res=int(args["texture_res"]) if args.get("texture_res") is not None else 128,
+    )
+    elapsed = round(time.perf_counter() - t0, 4)
+    ok = out.png_path.is_file() and len(out.png_sha256) == 64
+    return _jsonable({
+        "verdict": "win" if ok else "rejected",
+        "character_id": dna.character_id,
+        "camera": out.camera,
+        "backend": out.backend,
+        "pose": pose,
+        "expression": expression,
+        "light": light,
+        "width": out.width,
+        "height": out.height,
+        "png_path": str(out.png_path),
+        "png_sha256": out.png_sha256,
+        "out_dir": str(target_dir),
+        "receipt_verified": None,
+        "quality_report": {
+            "render_metadata": out.metadata,
+            "png_sha256": out.png_sha256,
+        },
+        "files": {
+            "render": str(out.png_path),
+            "dna": str(dna_file),
+        },
+        "timing_s": elapsed,
+    })
+
+
+def _tool_human_verify(args: dict[str, Any]) -> dict[str, Any]:
+    from .scene import check_offline_safe
+    from .visual_gates import verify_human_pack_receipt
+
+    t0 = time.perf_counter()
+    raw_path = Path(str(args["receipt_path"])).resolve()
+    verify_proofs = bool(args.get("verify_proofs", True))
+    signing_key = str(args.get("signing_key") or "")
+
+    if raw_path.is_dir():
+        pack_dir = raw_path
+        receipt_file = raw_path / "receipt.json"
+    else:
+        receipt_file = raw_path
+        pack_dir = raw_path.parent
+
+    if not receipt_file.is_file():
+        return _jsonable({
+            "verified": False,
+            "receipt_verified": False,
+            "verdict": "rejected",
+            "receipt_verdict": "",
+            "offline_safe": False,
+            "payload_sha256": "",
+            "errors": [f"missing receipt file: {receipt_file}"],
+            "quality_report": None,
+            "files": {"receipt": str(receipt_file), "pack_dir": str(pack_dir)},
+            "timing_s": round(time.perf_counter() - t0, 4),
+        })
+
+    receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+    ok, errors = verify_human_pack_receipt(
+        receipt,
+        signing_key=signing_key,
+        pack_dir=pack_dir if verify_proofs else None,
+    )
+    offline_ok = True
+    if verify_proofs:
+        docs: list[str] = []
+        for rel in ("viewer.html", "PROOF.md"):
+            doc_path = pack_dir / rel
+            if doc_path.is_file():
+                docs.append(doc_path.read_text(encoding="utf-8", errors="ignore"))
+        if docs:
+            offline_ok, url_violations = check_offline_safe(*docs)
+            if not offline_ok:
+                ok = False
+                errors.extend(url_violations)
+
+    qr_path = pack_dir / "quality_report.json"
+    if qr_path.is_file():
+        quality_report: Any = json.loads(qr_path.read_text(encoding="utf-8"))
+    else:
+        quality_report = {
+            "verdict": receipt.get("verdict", ""),
+            "passed": bool(receipt.get("passed", False)),
+            "gates_summary": receipt.get("gates_summary", {}),
+        }
+
+    return _jsonable({
+        "verified": ok,
+        "receipt_verified": ok,
+        "verdict": "win" if ok else "rejected",
+        "receipt_verdict": receipt.get("verdict", ""),
+        "offline_safe": offline_ok,
+        "payload_sha256": receipt.get("payload_sha256", ""),
+        "errors": errors,
+        "quality_report": quality_report,
+        "files": {
+            "receipt": str(receipt_file),
+            "pack_dir": str(pack_dir),
+        },
+        "timing_s": round(time.perf_counter() - t0, 4),
+    })
+
+
 TOOLS: dict[str, dict[str, Any]] = {
     "recall_query": {
         "description": "Semantic search over a repo's contracts, docs, lessons and code, in-process under a 10ms budget. Ask in your own words before editing.",
@@ -402,6 +615,56 @@ TOOLS: dict[str, dict[str, Any]] = {
             "max_tokens": {"type": "integer", "default": 12000},
             "max_seconds": {"type": "number", "default": 30.0}}},
         "handler": _tool_loops_demo,
+    },
+    "human_create": {
+        "description": "Photoreal Human Factory: compile a single natural-language sentence into an 84-parameter HumanDNA, seamless subdivided rig (65 bones, 52 ARKit/FACS blendshapes), 5 XPBD-draped outfits, studio renders, offline WebGL2 viewer, G1-G7 visual gates, PROOF.md, and signed Receipt v2.0.",
+        "inputSchema": {"type": "object", "properties": {
+            "sentence": {"type": "string"},
+            "out_dir": {"type": "string", "default": ""},
+            "tier": {"type": "string", "enum": ["auto", "tier0-stdlib-pbr", "tier1-cycles"], "default": "auto"},
+            "subdiv_level": {"type": "integer", "default": 1},
+            "texture_res": {"type": "integer", "default": 128},
+            "outfits": {"type": "integer", "default": 5},
+            "expressions": {"type": "integer", "default": 10},
+            "signing_key": {"type": "string", "default": ""}},
+            "required": ["sentence"]},
+        "handler": _tool_human_create,
+    },
+    "human_match": {
+        "description": "Photoreal Human Factory: invert one or more reference portrait PNG images (plus optional prompt) into a matched HumanDNA and full G1-G7 verified photoreal human pack with Receipt v2.0.",
+        "inputSchema": {"type": "object", "properties": {
+            "reference_images": {"type": "array", "items": {"type": "string"}},
+            "sentence": {"type": "string", "default": ""},
+            "out_dir": {"type": "string", "default": ""},
+            "tier": {"type": "string", "enum": ["auto", "tier0-stdlib-pbr", "tier1-cycles"], "default": "auto"},
+            "subdiv_level": {"type": "integer", "default": 1},
+            "texture_res": {"type": "integer", "default": 128},
+            "signing_key": {"type": "string", "default": ""}},
+            "required": ["reference_images"]},
+        "handler": _tool_human_match,
+    },
+    "human_render": {
+        "description": "Photoreal Human Factory: render a calibrated studio PNG view from an existing dna.json with configurable pose, FACS expression, 3-point lighting preset, and camera.",
+        "inputSchema": {"type": "object", "properties": {
+            "dna_path": {"type": "string"},
+            "pose": {"type": "string", "default": "a_pose"},
+            "expression": {"type": "string", "default": "neutral"},
+            "light": {"type": "string", "default": "rembrandt"},
+            "camera": {"type": "string", "default": "85mm_portrait"},
+            "out_dir": {"type": "string", "default": ""},
+            "subdiv_level": {"type": "integer", "default": 1},
+            "texture_res": {"type": "integer", "default": 128}},
+            "required": ["dna_path"]},
+        "handler": _tool_human_render,
+    },
+    "human_verify": {
+        "description": "Photoreal Human Factory: verify a Receipt v2.0 offline via constant-time SHA-256/HMAC digest checks, on-disk proof file re-hashing + anti-cheat integrity validation, and zero-CDN offline safety.",
+        "inputSchema": {"type": "object", "properties": {
+            "receipt_path": {"type": "string"},
+            "verify_proofs": {"type": "boolean", "default": True},
+            "signing_key": {"type": "string", "default": ""}},
+            "required": ["receipt_path"]},
+        "handler": _tool_human_verify,
     },
 }
 

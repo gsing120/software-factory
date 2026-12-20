@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from .bans import (
     check_bans,
@@ -1575,6 +1577,277 @@ def _cmd_loops(args: argparse.Namespace) -> int:
     return 0 if result["verdict"] == "win" else 1
 
 
+def _print_human_pack_summary(result: dict[str, Any], label: str = "create") -> None:
+    pack_meta = result.get("pack_meta") or {}
+    timings = result.get("timings") or {}
+    qr = result.get("quality_report") or {}
+    gates = qr.get("gates") or {}
+    receipt = result.get("receipt") or {}
+    triangles = int(pack_meta.get("triangles") or (qr.get("summary") or {}).get("triangles") or 0)
+    total_s = timings.get("total_s", 0.0)
+    digest = str(receipt.get("payload_sha256") or "")
+    gate_tokens = [
+        f"{gid.split('_', 1)[0]}={'PASS' if gdata.get('passed') else 'FAIL'}"
+        for gid, gdata in sorted(gates.items())
+    ]
+    print(
+        f"Rattle Human {label}: character_id={result.get('character_id', '')} "
+        f"verdict={result.get('verdict', '')} receipt_verified={result.get('receipt_verified', False)} "
+        f"triangles={triangles:,} time={total_s}s"
+    )
+    if gate_tokens:
+        print(f"  gates: {' '.join(gate_tokens)}")
+    print(f"  out_dir: {result.get('out_dir', '')}")
+    if digest:
+        print(f"  receipt_sha256: {digest}")
+
+
+def _cmd_human(args: argparse.Namespace) -> int:
+    from .human import (
+        build_photoreal_human_pack,
+        demo_human,
+        human_doctor,
+        load_dna,
+        render_human_view,
+    )
+    from .scene import check_offline_safe
+    from .visual_gates import scaffold_human_contracts, verify_human_pack_receipt
+
+    cmd = args.human_cmd
+
+    if cmd in ("scaffold", "plan"):
+        repo = Path(args.repo).resolve()
+        written = scaffold_human_contracts(repo)
+        payload = {
+            "verdict": "win",
+            "repo": str(repo),
+            "written": [str(w) for w in written],
+            "contracts": [
+                str(repo / "contracts" / "rattle-human.md"),
+                str(repo / "rattle-human-lane" / "src" / "lib.rt"),
+                str(repo / "rattle-human-lane" / "README.md"),
+            ],
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"Rattle Human scaffold: verdict=win repo={payload['repo']} "
+                f"written={len(written)} files={payload['written']}"
+            )
+        return 0
+
+    if cmd == "doctor":
+        report = human_doctor()
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            t0 = report["tier0_built_in"]
+            t1 = report["tier1_optional_external"]
+            print(
+                f"Rattle Human doctor: tier0_available={t0['available']} "
+                f"zero_third_party_deps={t0['zero_third_party_deps']} "
+                f"preferred_backend={report['preferred_backend']}"
+            )
+            for name in ("blender", "mitsuba", "ffmpeg"):
+                info = t1.get(name) or {}
+                print(
+                    f"  tier1[{name}]: available={info.get('available', False)} "
+                    f"path={info.get('path') or '-'}"
+                )
+        return 0
+
+    if cmd == "demo":
+        out_dir = Path(args.out).resolve() if args.out else None
+        result = demo_human(
+            out_dir=out_dir,
+            subdiv_level=args.subdiv,
+            texture_res=args.tex_res,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            _print_human_pack_summary(result, label="demo")
+        return 0 if result.get("verdict") == "win" else 1
+
+    if cmd == "create":
+        result = build_photoreal_human_pack(
+            args.sentence,
+            out_dir=Path(args.out).resolve(),
+            render_backend=args.tier,
+            subdiv_level=args.subdiv,
+            texture_res=args.tex_res,
+            outfits=args.outfits,
+            expressions=args.expressions,
+            signing_key=args.signing_key,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            _print_human_pack_summary(result, label="create")
+        return 0 if result.get("verdict") == "win" else 1
+
+    if cmd == "match":
+        refs = [Path(p).resolve() for p in args.ref]
+        result = build_photoreal_human_pack(
+            args.prompt,
+            reference_images=refs,
+            out_dir=Path(args.out).resolve(),
+            render_backend=args.tier,
+            subdiv_level=args.subdiv,
+            texture_res=args.tex_res,
+            signing_key=args.signing_key,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            _print_human_pack_summary(result, label="match")
+        return 0 if result.get("verdict") == "win" else 1
+
+    if cmd == "render":
+        t0 = time.perf_counter()
+        dna_file = Path(args.dna).resolve()
+        dna = load_dna(dna_file)
+        cam_key = str(args.camera or "85mm_portrait").strip().lower()
+        if cam_key in ("eyes", "eye_closeup", "closeup"):
+            view = "eyes"
+        elif cam_key in ("front", "three_quarter", "side", "back"):
+            view = cam_key
+        else:
+            m_focal = re.match(r"^(\d+(?:\.\d+)?)mm", cam_key)
+            if m_focal:
+                dna.camera_focal_mm = max(35.0, min(135.0, float(m_focal.group(1))))
+                view = "portrait"
+            else:
+                view = cam_key or "portrait"
+
+        out_arg = Path(args.out).resolve()
+        if out_arg.suffix.lower() == ".png":
+            out_png = out_arg
+            out_png.parent.mkdir(parents=True, exist_ok=True)
+            out_dir = out_png.parent
+        else:
+            out_dir = out_arg
+            out_dir.mkdir(parents=True, exist_ok=True)
+            safe_cam = re.sub(r"[^a-zA-Z0-9_-]+", "_", args.camera).strip("_") or "portrait"
+            safe_pose = re.sub(r"[^a-zA-Z0-9_-]+", "_", args.pose).strip("_") or "a_pose"
+            safe_expr = re.sub(r"[^a-zA-Z0-9_-]+", "_", args.expression).strip("_") or "neutral"
+            out_png = out_dir / f"{safe_cam}_{safe_pose}_{safe_expr}.png"
+
+        rendered = render_human_view(
+            dna,
+            view=view,
+            out_path=out_png,
+            lighting_preset=args.light,
+            expression=args.expression,
+            pose=args.pose,
+            subdiv_level=args.subdiv,
+        )
+        elapsed = round(time.perf_counter() - t0, 4)
+        ok = rendered.png_path.is_file() and len(rendered.png_sha256) == 64
+        payload = {
+            "verdict": "win" if ok else "rejected",
+            "character_id": dna.character_id,
+            "camera": rendered.camera,
+            "backend": rendered.backend,
+            "requested_tier": args.tier,
+            "pose": args.pose,
+            "expression": args.expression,
+            "light": args.light,
+            "width": rendered.width,
+            "height": rendered.height,
+            "png_path": str(rendered.png_path),
+            "png_sha256": rendered.png_sha256,
+            "out_dir": str(out_dir),
+            "timing_s": elapsed,
+            "files": {"render": str(rendered.png_path), "dna": str(dna_file)},
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"Rattle Human render: character_id={payload['character_id']} "
+                f"verdict={payload['verdict']} camera={payload['camera']} "
+                f"pose={payload['pose']} expr={payload['expression']} light={payload['light']} "
+                f"time={payload['timing_s']}s"
+            )
+            print(f"  out: {payload['png_path']}")
+            print(f"  png_sha256: {payload['png_sha256']}")
+        return 0 if ok else 1
+
+    # sf human verify <receipt.json>
+    raw_target = Path(args.receipt).resolve()
+    if raw_target.is_dir():
+        pack_dir = raw_target
+        receipt_path = raw_target / "receipt.json"
+    else:
+        receipt_path = raw_target
+        pack_dir = raw_target.parent
+
+    if not receipt_path.is_file():
+        payload = {
+            "verified": False,
+            "verdict": "rejected",
+            "receipt": str(receipt_path),
+            "pack_dir": str(pack_dir),
+            "payload_sha256": "",
+            "offline_safe": False,
+            "verify_proofs": bool(args.verify_proofs),
+            "errors": [f"missing receipt file: {receipt_path}"],
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Rattle Human verify: verified=False errors={payload['errors']}")
+        return 1
+
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    ok, errors = verify_human_pack_receipt(
+        receipt,
+        signing_key=args.key or "",
+        pack_dir=pack_dir if args.verify_proofs else None,
+    )
+    offline_ok = True
+    if args.verify_proofs:
+        docs: list[str] = []
+        for rel in ("viewer.html", "PROOF.md"):
+            doc_path = pack_dir / rel
+            if doc_path.is_file():
+                docs.append(doc_path.read_text(encoding="utf-8", errors="ignore"))
+        if docs:
+            offline_ok, url_violations = check_offline_safe(*docs)
+            if not offline_ok:
+                ok = False
+                errors.extend(url_violations)
+
+    pack_meta = receipt.get("pack_meta") or {}
+    payload = {
+        "verified": ok,
+        "verdict": "win" if ok else "rejected",
+        "receipt_verdict": receipt.get("verdict", ""),
+        "character_id": pack_meta.get("character_id", ""),
+        "triangles": int(receipt.get("triangles") or 0),
+        "receipt": str(receipt_path),
+        "pack_dir": str(pack_dir),
+        "payload_sha256": receipt.get("payload_sha256", ""),
+        "verify_proofs": bool(args.verify_proofs),
+        "offline_safe": offline_ok,
+        "errors": errors,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"Rattle Human verify: verified={ok} verdict={payload['verdict']} "
+            f"character_id={payload['character_id']} triangles={payload['triangles']:,} "
+            f"offline_safe={offline_ok} verify_proofs={payload['verify_proofs']}"
+        )
+        print(f"  receipt_sha256: {payload['payload_sha256']}")
+        if errors:
+            print(f"  errors: {errors}")
+    return 0 if ok else 1
+
+
 def _cmd_trace(args: argparse.Namespace) -> int:
     from .trace import demo_trace, scaffold_trace, trace_report
     if args.trace_cmd == "plan":
@@ -2017,6 +2290,65 @@ def build_parser() -> argparse.ArgumentParser:
     pl_plan.add_argument("--repo", default=".")
     pl_plan.add_argument("--json", action="store_true")
     p_loops.set_defaults(func=_cmd_loops)
+
+    p_human = sub.add_parser("human", help="Photoreal Human Factory: one-sentence & reference-photo verified 3D human pipeline")
+    human_sub = p_human.add_subparsers(dest="human_cmd", required=True)
+
+    phm_create = human_sub.add_parser("create", help="Compile one sentence into a full G1-G7 verified photoreal human pack")
+    phm_create.add_argument("sentence", help="Natural-language character description")
+    phm_create.add_argument("--out", required=True, help="Output directory for generated human pack")
+    phm_create.add_argument("--tier", choices=["auto", "tier0-stdlib-pbr", "tier1-cycles"], default="auto")
+    phm_create.add_argument("--subdiv", type=int, default=1)
+    phm_create.add_argument("--tex-res", type=int, default=128)
+    phm_create.add_argument("--outfits", type=int, default=5)
+    phm_create.add_argument("--expressions", type=int, default=10)
+    phm_create.add_argument("--signing-key", default="")
+    phm_create.add_argument("--json", action="store_true")
+
+    phm_match = human_sub.add_parser("match", help="Invert reference photo(s) into a matched HumanDNA and verified human pack")
+    phm_match.add_argument("--ref", action="append", required=True, help="Reference portrait PNG path (repeatable)")
+    phm_match.add_argument("--prompt", default="", help="Optional supplemental natural-language prompt")
+    phm_match.add_argument("--out", required=True, help="Output directory for generated human pack")
+    phm_match.add_argument("--tier", choices=["auto", "tier0-stdlib-pbr", "tier1-cycles"], default="auto")
+    phm_match.add_argument("--subdiv", type=int, default=1)
+    phm_match.add_argument("--tex-res", type=int, default=128)
+    phm_match.add_argument("--signing-key", default="")
+    phm_match.add_argument("--json", action="store_true")
+
+    phm_render = human_sub.add_parser("render", help="Render a calibrated studio PNG view from an existing dna.json")
+    phm_render.add_argument("--dna", required=True, help="Path to dna.json")
+    phm_render.add_argument("--pose", default="a_pose")
+    phm_render.add_argument("--expression", default="neutral")
+    phm_render.add_argument("--light", default="rembrandt")
+    phm_render.add_argument("--camera", default="85mm_portrait")
+    phm_render.add_argument("--out", required=True, help="Output directory (or .png path) for render")
+    phm_render.add_argument("--tier", choices=["auto", "tier0-stdlib-pbr", "tier1-cycles"], default="auto")
+    phm_render.add_argument("--subdiv", type=int, default=1)
+    phm_render.add_argument("--json", action="store_true")
+
+    phm_verify = human_sub.add_parser("verify", help="Verify a human pack Receipt v2.0 offline (+ optional on-disk proof re-hashing)")
+    phm_verify.add_argument("receipt", help="Path to receipt.json (or pack directory)")
+    phm_verify.add_argument("--verify-proofs", action="store_true", help="Re-hash every file in file_hashes and check anti-cheat & offline safety")
+    phm_verify.add_argument("--key", default="", help="Optional HMAC-SHA256 signing key")
+    phm_verify.add_argument("--json", action="store_true")
+
+    phm_doctor = human_sub.add_parser("doctor", help="Inspect Tier-0 stdlib PBR modules and optional Tier-1 render backends")
+    phm_doctor.add_argument("--json", action="store_true")
+
+    phm_demo = human_sub.add_parser("demo", help="Run the one-shot Photoreal Human Factory demo pack")
+    phm_demo.add_argument("--out", default="", help="Optional output directory (defaults to a temp directory)")
+    phm_demo.add_argument("--subdiv", type=int, default=1)
+    phm_demo.add_argument("--tex-res", type=int, default=128)
+    phm_demo.add_argument("--json", action="store_true")
+
+    phm_scaffold = human_sub.add_parser(
+        "scaffold",
+        aliases=["plan"],
+        help="Scaffold contracts/rattle-human.md and rattle-human-lane/src/lib.rt into a repo",
+    )
+    phm_scaffold.add_argument("--repo", default=".")
+    phm_scaffold.add_argument("--json", action="store_true")
+    p_human.set_defaults(func=_cmd_human)
 
     p_trace = sub.add_parser("trace", help="Rattle Trace: unified logs/metrics/traces/errors for factory runs")
     trace_sub = p_trace.add_subparsers(dest="trace_cmd", required=True)

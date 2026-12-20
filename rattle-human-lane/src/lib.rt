@@ -1,0 +1,66 @@
+#![targets("x86_64-linux")]
+
+// Total verdict predicate for Photoreal Human Factory packs.
+// Ships ONLY when geometry, anatomy, rigging, cloth, visual proof,
+// determinism, and offline safety all hold simultaneously.
+
+#[total]
+pub fn human_pack_is_win(
+    watertight_all: bool,
+    outward_all: bool,
+    triangles: u32,
+    triangle_budget: u32,
+    proportions_ok: bool,
+    rig_and_facs_ok: bool,
+    cloth_clipping_ok: bool,
+    visual_gates_ok: bool,
+    eye_catchlights_ok: bool,
+    identity_locked: bool,
+    offline_safe: bool,
+    ref_match_ok: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            watertight_all ≡ true ∧
+            outward_all ≡ true ∧
+            triangles > 0 ∧
+            triangles ≤ triangle_budget ∧
+            proportions_ok ≡ true ∧
+            rig_and_facs_ok ≡ true ∧
+            cloth_clipping_ok ≡ true ∧
+            visual_gates_ok ≡ true ∧
+            eye_catchlights_ok ≡ true ∧
+            identity_locked ≡ true ∧
+            offline_safe ≡ true ∧
+            ref_match_ok ≡ true
+    }
+    ensures deny_flat_or_broken {
+        (watertight_all ≡ false ∨
+         outward_all ≡ false ∨
+         triangles ≡ 0 ∨
+         triangles > triangle_budget ∨
+         proportions_ok ≡ false ∨
+         rig_and_facs_ok ≡ false ∨
+         cloth_clipping_ok ≡ false ∨
+         visual_gates_ok ≡ false ∨
+         eye_catchlights_ok ≡ false) → result ≡ false
+    }
+    ensures deny_identity_or_security_breach {
+        (identity_locked ≡ false ∨
+         offline_safe ≡ false ∨
+         ref_match_ok ≡ false) → result ≡ false
+    }
+{
+    watertight_all
+        && outward_all
+        && triangles > 0
+        && triangles <= triangle_budget
+        && proportions_ok
+        && rig_and_facs_ok
+        && cloth_clipping_ok
+        && visual_gates_ok
+        && eye_catchlights_ok
+        && identity_locked
+        && offline_safe
+        && ref_match_ok
+}
