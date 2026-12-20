@@ -18,6 +18,7 @@ whole company. This module is that loop made explicit and checkable:
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,39 @@ _TAXONOMY: list[tuple[str, tuple[str, ...], str, bool, bool]] = [
     ("test", ("test", "assert", "failed", "failure"),
      "retry with counterexample and matched lessons, escalate tier on repeat", True, False),
 ]
+
+def normalize_signature(text: str) -> str:
+    """Stable failure signature: strip timings, hashes, line numbers, tmp paths.
+
+    Without this, identical failures look different every run and lessons
+    never reach the promotion threshold.
+    """
+    out = text.lower()
+    out = re.sub(r"ran \d+ tests? in [0-9.]+s", "ran tests", out)
+    out = re.sub(r"\b\d+(\.\d+)?\s*(ms|s|sec|seconds|minutes)\b", "<dur>", out)
+    out = re.sub(r"0x[0-9a-f]+", "<hex>", out)
+    out = re.sub(r"\b[0-9a-f]{12,}\b", "<hash>", out)
+    out = re.sub(r"line \d+", "line <n>", out)
+    out = re.sub(r"(/tmp|/var/folders|\.factory/worktrees)/[^\s:'\"]+", "<tmp>", out)
+    out = re.sub(r":\d+\b", ":<n>", out)
+    return " ".join(out.split())[:160]
+
+
+def add_steering_item(repo: Path, item: dict[str, Any]) -> Path:
+    """Append a human-steering decision, deduplicated by lesson/order id."""
+    queue_path = Path(repo).resolve() / ".factory" / "steering-queue.json"
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    queue: list[dict[str, Any]] = []
+    if queue_path.is_file():
+        try:
+            queue = json.loads(queue_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            queue = []
+    key = item.get("lesson_id") or item.get("order_id")
+    if not any((q.get("lesson_id") or q.get("order_id")) == key for q in queue):
+        queue.append(item)
+        queue_path.write_text(json.dumps(queue, indent=2), encoding="utf-8")
+    return queue_path
 
 LOOPS = [
     {"loop": "coder", "unit": "agent work order", "learns_from": "gate failures"},

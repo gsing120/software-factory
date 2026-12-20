@@ -63,3 +63,29 @@ class LearningTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TruthPassTests(unittest.TestCase):
+    def test_signature_normalization_dedupes_timings(self):
+        from software_factory.learning import normalize_signature
+        a = normalize_signature("test: Ran 3 tests in 0.012s FAILED line 42")
+        b = normalize_signature("test: Ran 3 tests in 1.987s FAILED line 99")
+        self.assertEqual(a, b)
+
+    def test_recall_indexes_any_repo_language(self):
+        from software_factory.recall import index_repo
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src").mkdir()
+            (repo / "src" / "pay.go").write_text(
+                "package pay\n// Transfer conserves total balance, invalid amounts rejected.\n")
+            hits = index_repo(repo).query("payment keeps everything balanced", top_k=1)["hits"]
+            self.assertEqual(hits[0]["source"], "src/pay.go")
+
+    def test_steering_item_dedupes(self):
+        from software_factory.learning import add_steering_item
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            add_steering_item(repo, {"order_id": "WO-1", "category": "auth"})
+            path = add_steering_item(repo, {"order_id": "WO-1", "category": "auth"})
+            self.assertEqual(len(json.loads(path.read_text())), 1)

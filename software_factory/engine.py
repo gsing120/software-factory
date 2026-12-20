@@ -245,6 +245,11 @@ class FactoryEngine:
                 else:
                     state.status = "completed"
             state.recompute_usage()
+            try:
+                from .learning import promote_lessons
+                promote_lessons(self.repo_root, min_hits=2)
+            except Exception:
+                pass
             self.ledger.save_state(state)
             self.ledger.append_event(
                 "run_finished",
@@ -337,7 +342,27 @@ class FactoryEngine:
                     with self._state_lock:
                         order.attempts.append(record)
                         self.ledger.save_state(state)
-                    last_failure_reason = record.reason
+                    # Self-healing inside the engine: classify before retrying.
+                    # Auth/tamper/contract never burn retries or expensive tiers.
+                    from .learning import add_steering_item, classify_failure
+                    verdict = classify_failure(record.reason)
+                    self.ledger.record_lesson(
+                        signature=f"coder {verdict['category']}: {record.reason[:120]}",
+                        file_globs=order.scope_files,
+                        lesson_text=f"Coder {verdict['category']} failure: {record.reason[:160]}",
+                    )
+                    if verdict["needs_human"]:
+                        add_steering_item(self.repo_root, {
+                            "order_id": order.id,
+                            "category": verdict["category"],
+                            "lesson": record.reason[:200],
+                            "decision_needed": verdict["heal_action"],
+                        })
+                        order.status = "pending" if verdict["category"] == "auth" else "failed"
+                        order.error = f"{verdict['category']}: {record.reason}"
+                        self._log(f"[{order.id}] STEERING ({verdict['category']}): {verdict['heal_action']}")
+                        return
+                    last_failure_reason = f"heal:{verdict['category']} {record.reason}"
                     retry_context = {
                         "diff_stat": self.worktrees.diff_stat(wt_path, state.base_branch),
                         "diff": self.worktrees.diff(wt_path, state.base_branch),
@@ -373,7 +398,8 @@ class FactoryEngine:
                             tamper=is_tamper,
                         )
 
-                    sig = f"{failed_gate.name}:{failed_gate.output_tail[:120]}"
+                    from .learning import normalize_signature
+                    sig = normalize_signature(f"{failed_gate.name}:{failed_gate.output_tail[:200]}")
                     self.ledger.record_lesson(
                         signature=sig,
                         file_globs=order.scope_files,
@@ -381,6 +407,13 @@ class FactoryEngine:
                     )
 
                     if is_tamper:
+                        from .learning import add_steering_item
+                        add_steering_item(self.repo_root, {
+                            "order_id": order.id,
+                            "category": "tamper",
+                            "lesson": record.reason[:200],
+                            "decision_needed": "quarantine work order and escalate to human steering",
+                        })
                         order.status = "failed"
                         order.error = record.reason
                         self._log(f"[{order.id}] REJECTED: {record.reason}")

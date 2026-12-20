@@ -190,7 +190,8 @@ class FactoryLedger:
         lesson_text: str,
     ) -> FailureLesson:
         """Deduplicate by normalized signature and persist to ``memory.jsonl``."""
-        norm_sig = " ".join(signature.strip().lower().split())[:160]
+        from .learning import normalize_signature
+        norm_sig = normalize_signature(signature)
         digest = hashlib.sha256(norm_sig.encode("utf-8")).hexdigest()[:10]
         clean_lesson = " ".join(lesson_text.strip().split())[:300]
         clean_globs = [_normalize_scope(g) for g in file_globs if _normalize_scope(g)] or ["*"]

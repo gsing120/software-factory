@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
 import re
 import statistics
 import time
@@ -158,16 +159,44 @@ def _chunk_text(text: str, *, max_chars: int = 700) -> list[str]:
     return chunks
 
 
+_INDEX_SUFFIXES = {".md", ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs",
+                   ".java", ".rb", ".php", ".c", ".h", ".cpp", ".cs", ".rt",
+                   ".toml", ".txt"}
+
+
+def _repo_files(repo: Path) -> list[Path]:
+    """Tracked files via git when available, so Recall works on any repo."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), "ls-files"],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+        files = [repo / line for line in out.splitlines() if line.strip()]
+        files = [f for f in files if f.suffix in _INDEX_SUFFIXES and f.is_file()]
+        if files:
+            return files[:2000]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    files = []
+    for path in sorted(repo.rglob("*")):
+        if any(part in {".git", ".factory", "node_modules", "__pycache__"}
+               for part in path.parts):
+            continue
+        if path.is_file() and path.suffix in _INDEX_SUFFIXES:
+            files.append(path)
+    return files[:2000]
+
+
 def index_repo(repo: Path) -> RecallIndex:
     repo = Path(repo).resolve()
     index = RecallIndex()
-    patterns = ("contracts/*.md", "docs/*.md", "README.md", "AGENTS.md",
-                ".factory/LESSONS.md", "software_factory/*.py")
-    for pattern in patterns:
-        for path in sorted(repo.glob(pattern)):
-            if path.is_file():
-                index.add(str(path.relative_to(repo)),
-                          path.read_text(encoding="utf-8", errors="ignore"))
+    for path in _repo_files(repo):
+        index.add(str(path.relative_to(repo)),
+                  path.read_text(encoding="utf-8", errors="ignore"))
+    lessons_md = repo / ".factory" / "LESSONS.md"
+    if lessons_md.is_file():
+        index.add(".factory/LESSONS.md",
+                  lessons_md.read_text(encoding="utf-8", errors="ignore"))
     lessons_path = repo / ".factory" / "memory.jsonl"
     if lessons_path.is_file():
         for line in lessons_path.read_text(encoding="utf-8").splitlines():
@@ -291,12 +320,11 @@ _INDEX_CACHE: dict[str, tuple[float, RecallIndex]] = {}
 
 def _corpus_signature(repo: Path) -> float:
     latest = 0.0
-    for pattern in ("contracts/*.md", "docs/*.md", "README.md", "AGENTS.md",
-                    ".factory/LESSONS.md", ".factory/memory.jsonl",
-                    "software_factory/*.py"):
-        for path in repo.glob(pattern):
-            if path.is_file():
-                latest = max(latest, path.stat().st_mtime)
+    for path in _repo_files(repo):
+        latest = max(latest, path.stat().st_mtime)
+    for extra in (repo / ".factory" / "LESSONS.md", repo / ".factory" / "memory.jsonl"):
+        if extra.is_file():
+            latest = max(latest, extra.stat().st_mtime)
     return latest
 
 
