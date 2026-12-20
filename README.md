@@ -2,12 +2,14 @@
 
 Open-source, zero-dependency Python 3.11+ autonomous **software factory** synthesizing the best patterns from the [top 20 open-source software factories](docs/TOP-20-FACTORIES.md) and [top agent skills](docs/SKILLS-CATALOG.md).
 
-Built around **three-tier Antigravity model routing**:
+## Built Around Multi-Family Routing & ICM Architect Spine
 
-- **Neon** (`gemini-4-neon-high`) — orchestrates DAG planning & routine cold reviews
-- **Helium** (`gemini-helium-medium` → `gemini-helium-high`) — writes routine code fast & cheap
-- **Carbon** (`gemini-4-carbon-high`) — handles hard work orders & automatic retry escalations
-- **Hydrogen** (`gemini-4-hydrogen-low`) — optional lightweight triage tier
+- **Three routing presets** (all IDs verified against `agy models`):
+  - `antigravity` (default): Gemini **Neon** (`gemini-4-neon-high`) / **Helium** (`gemini-helium-medium` → `high`) / **Carbon** (`gemini-4-carbon-high`) / **Hydrogen** (`gemini-4-hydrogen-low`)
+  - `hybrid-claude`: Gemini Neon orchestrator + Helium fast coder → **Claude Sonnet 5.5** retries & cross-family cold review → **Claude Opus 5.5 High** hard/Rattle/contract escalation
+  - `claude`: **Claude Sonnet 5.5** + **Claude Opus 5.5** end to end
+- **ICM Architect Spine (`icm-rattle`)**: synthesizes [`RinDig/icm-architect`](https://github.com/RinDig/icm-architect) (arXiv:2603.16021) fine-tuned for Rattle (`01_contracts` → `02_falsify` → `03_implement` → `04_verify` → `05_certify`), enforcing ≤ 60-line `AGENTS.md`, vendor pointers (`CLAUDE.md`, `GEMINI.md`), ≤ 8,000-token stage context loads, `output/check.md` gates, and an automated 7-check Walk Test (`sf spine audit`).
+- **One-Click Blueprints (`sf build`)**: builds the interactive [`rattle-arena`](https://github.com/gsing120/rattle-arena) killer demo end to end through the real `FactoryEngine` (git worktrees, escalation, Rattle contract guard, sealed hashes, cold review, signed receipts).
 
 ## Features
 
@@ -27,8 +29,15 @@ Built around **three-tier Antigravity model routing**:
 ```sh
 pip install -e .
 
-# Inspect model routing table
-sf models
+# Inspect routing presets (antigravity | hybrid-claude | claude)
+sf models --preset hybrid-claude
+
+# Scaffold & audit an ICM Architect Rattle spine (0-100 Walk Test)
+sf spine init --repo /path/to/repo --preset icm-rattle
+sf spine audit --repo /path/to/repo --fail-under 100
+
+# One-click build the killer Rattle ecosystem demo app
+sf build rattle-arena --out ./rattle-arena --spine icm-rattle --preset hybrid-claude --mode dark
 
 # Run the zero-token end-to-end demo (real git repo + Helium -> Carbon escalation + signed receipts)
 sf demo
@@ -52,9 +61,11 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 
 | Command | Purpose |
 |---|---|
-| `sf init` | Write `factory.toml`, starter `AGENTS.md` (if missing), and `.factory/.gitignore` |
-| `sf doctor` | Score repository readiness 0–100 with actionable fixes (`--json`, `--fail-under`) |
-| `sf models` | Print the 3-tier Neon / Helium / Carbon (+ Hydrogen) routing table |
+| `sf init` | Write `factory.toml`, starter `AGENTS.md` (or `--spine icm-rattle`), and `--preset` routing |
+| `sf spine init\|audit` | Scaffold an ICM Architect spine (`icm` / `icm-rattle`) or run the 7-check Walk Test (0–100) |
+| `sf build <target>` | One-click build a built-in blueprint (`rattle-arena`) or `spec.md` with ICM spine & receipts |
+| `sf doctor` | Score repository readiness 0–100 (plus optional `spine_score`) with actionable fixes |
+| `sf models` | Print routing table (`--preset antigravity\|hybrid-claude\|claude`) |
 | `sf plan <spec.md>` | Decompose a spec into a validated DAG (`--offline` uses deterministic markdown parser) |
 | `sf run` | Execute the autonomous DAG (`--resume`, `--mode light\|dark`, `--runner agy\|cmd\|mock`) |
 | `sf status` | Show DAG status table, routing trace, token/cost totals, and receipt paths |

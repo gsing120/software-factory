@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -16,6 +17,140 @@ from .models import GateResult, Receipt, ReviewVerdict, TokenUsage, WorkOrder
 
 RECEIPT_SCHEMA_VERSION = "1.0"
 MAX_OUTPUT_TAIL_CHARS = 4000
+
+_REQUIRED_CONTRACT_SECTIONS = {
+    "requires": ("requires", "preconditions", "precondition"),
+    "ensures": ("ensures", "postconditions", "postcondition", "guarantees"),
+    "failure_modes": ("failure modes", "failure mode", "failures", "errors", "rejection"),
+    "assumptions": ("assumptions", "assumption"),
+}
+_TRIVIAL_ENSURES_RE = re.compile(
+    r"\b(always true|it works|works correctly|returns ok|succeeds|does the right thing|no bugs|handles everything|valid output|todo|tbd|fixme)\b",
+    re.IGNORECASE,
+)
+_TODO_RE = re.compile(r"\b(TODO|FIXME|XXX)\b")
+_ASSUMED_TAG_RE = re.compile(r"@assumed(?:\(([^)]*)\))?")
+_REVIEW_BY_RE = re.compile(r"review-by:\s*\d{4}-\d{2}-\d{2}")
+
+
+def _parse_md_sections(text: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {}
+    current = ""
+    for line in text.splitlines():
+        m = re.match(r"^#{1,3}\s+(.+?)\s*$", line)
+        if m:
+            current = m.group(1).strip().lower()
+            sections.setdefault(current, [])
+            continue
+        if current:
+            sections[current].append(line)
+    return sections
+
+
+def check_rattle_contracts(worktree_path: Path, diff_text: str = "") -> GateResult:
+    """Rattle contract-first guard: lint contracts, block silent weakening, honor check.md."""
+    start = time.monotonic()
+    root = Path(worktree_path).resolve()
+    findings: list[str] = []
+
+    contracts_dir = root / "contracts"
+    if contracts_dir.is_dir():
+        md_files = sorted(contracts_dir.glob("*.md"))
+        for md in md_files:
+            rel = md.relative_to(root).as_posix()
+            text = md.read_text(encoding="utf-8", errors="ignore")
+            sections = _parse_md_sections(text)
+
+            for canonical, aliases in _REQUIRED_CONTRACT_SECTIONS.items():
+                matched_key = next((k for k in sections if any(a in k for a in aliases)), None)
+                if matched_key is None:
+                    findings.append(f"{rel}: missing required section '{canonical}'")
+                    continue
+                body_lines = [ln.strip() for ln in sections[matched_key] if ln.strip() and not ln.strip().startswith("<!--")]
+                if not body_lines:
+                    findings.append(f"{rel}: section '{matched_key}' is empty")
+                    continue
+                if canonical == "ensures":
+                    for ln in body_lines:
+                        if _TRIVIAL_ENSURES_RE.search(ln):
+                            findings.append(f"{rel}: trivial or placeholder ensures clause: {ln[:80]}")
+
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                if _TODO_RE.search(line):
+                    findings.append(f"{rel}:{line_no}: unresolved TODO/FIXME/XXX in contract")
+                for m in _ASSUMED_TAG_RE.finditer(line):
+                    meta = m.group(1) or ""
+                    if not _REVIEW_BY_RE.search(meta):
+                        findings.append(f"{rel}:{line_no}: @assumed missing review-by: YYYY-MM-DD")
+
+    # Check unified diff for silent contract weakening inside contracts/*.md
+    if diff_text:
+        in_contract = False
+        removed_bullets: list[str] = []
+        added_bullets: list[str] = []
+        current_file = ""
+        for line in diff_text.splitlines():
+            if line.startswith("diff --git "):
+                if in_contract and len(removed_bullets) > len(added_bullets):
+                    findings.append(
+                        f"{current_file}: possible contract weakening ({len(removed_bullets)} bullet(s) removed vs {len(added_bullets)} added)"
+                    )
+                removed_bullets = []
+                added_bullets = []
+                in_contract = False
+                current_file = ""
+            elif line.startswith("+++ b/"):
+                current_file = line[6:].strip()
+                in_contract = current_file.startswith("contracts/") and current_file.endswith(".md")
+            elif in_contract:
+                if line.startswith("-") and not line.startswith("---") and line[1:].lstrip().startswith("- "):
+                    removed_bullets.append(line[1:].strip())
+                elif line.startswith("+") and not line.startswith("+++") and line[1:].lstrip().startswith("- "):
+                    added_bullets.append(line[1:].strip())
+                if line.startswith("+") and not line.startswith("+++"):
+                    added = line[1:]
+                    if _TRIVIAL_ENSURES_RE.search(added):
+                        findings.append(f"{current_file}: diff introduces trivial/placeholder clause: {added.strip()[:80]}")
+                    for m in _ASSUMED_TAG_RE.finditer(added):
+                        if not _REVIEW_BY_RE.search(m.group(1) or ""):
+                            findings.append(f"{current_file}: diff introduces undated @assumed marker")
+        if in_contract and len(removed_bullets) > len(added_bullets):
+            findings.append(
+                f"{current_file}: possible contract weakening ({len(removed_bullets)} bullet(s) removed vs {len(added_bullets)} added)"
+            )
+
+    # Honor ICM stage check.md verdicts (first non-empty line must start with 'pass')
+    for check_md in sorted(root.glob("[0-9][0-9]_*/output/check.md")):
+        rel = check_md.relative_to(root).as_posix()
+        lines = [ln.strip() for ln in check_md.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+        if not lines:
+            findings.append(f"{rel}: empty check.md")
+        elif not lines[0].lower().startswith("pass"):
+            findings.append(f"{rel}: stage check failed ({lines[0][:100]})")
+
+    duration = time.monotonic() - start
+    if findings:
+        msg = "RATTLE CONTRACT GUARD FAILED:\n" + "\n".join(f"- {f}" for f in findings)
+        tail = msg[-MAX_OUTPUT_TAIL_CHARS:]
+        return GateResult(
+            name="rattle_contract_guard",
+            command="rattle-contract-guard",
+            exit_code=1,
+            passed=False,
+            duration_s=duration,
+            output_tail=tail,
+            output_sha256=_sha256_bytes(msg.encode("utf-8")),
+        )
+    ok_msg = "Rattle contract guard passed (0 findings)"
+    return GateResult(
+        name="rattle_contract_guard",
+        command="rattle-contract-guard",
+        exit_code=0,
+        passed=True,
+        duration_s=duration,
+        output_tail=ok_msg,
+        output_sha256=_sha256_bytes(ok_msg.encode("utf-8")),
+    )
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -115,8 +250,9 @@ def run_all_gates(
     order: WorkOrder,
     sealed_hashes: dict[str, str] | None = None,
     env: dict[str, str] | None = None,
+    diff_text: str = "",
 ) -> tuple[bool, list[GateResult]]:
-    """Run Brake 1 (deterministic gates) and Brake 2 (sealed holdouts)."""
+    """Run Brake 1 (deterministic gates + Rattle guard) and Brake 2 (sealed holdouts)."""
     results: list[GateResult] = []
     timeout = gate_config.gate_timeout_s
 
@@ -149,6 +285,13 @@ def run_all_gates(
                 output_sha256=_sha256_bytes(msg.encode("utf-8")),
             )
         )
+
+    # Rattle contract-first & ICM check.md guard when enabled or contracts/ exists
+    if gate_config.rattle_guard or (Path(worktree_path) / "contracts").is_dir():
+        rattle_res = check_rattle_contracts(worktree_path, diff_text=diff_text)
+        results.append(rattle_res)
+        if not rattle_res.passed:
+            return False, results
 
     commands: list[tuple[str, str]] = []
     if gate_config.lint_cmd.strip():

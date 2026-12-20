@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .models import FailureLesson, GateResult, WorkOrder
+from .spine import detect_stage_for_order, has_icm_spine, load_stage_context_bundle
 
 IGNORED_DIRS = frozenset(
     {
@@ -202,13 +203,24 @@ def pack_coder_prompt(
         prompt = truncate_to_tokens("\n\n".join(sections), max_tokens)
         return prompt, estimate_tokens(prompt)
 
-    # Attempt 1: compact guidance + repo map + scoped file contents only
+    # Attempt 1: compact guidance + ICM stage contract (when present) OR repo map + scoped files
     agents_text = _read_agents_md(repo_root, cap_tokens=min(1500, max_tokens // 5))
     if agents_text:
         sections.append(f"## Repository Guidance (AGENTS.md)\n{agents_text}")
 
-    repo_map = build_repo_map(repo_root, max_files=80)
-    sections.append(f"## Repo Map\n{truncate_to_tokens(repo_map, max(400, max_tokens // 5))}")
+    if has_icm_spine(repo_root):
+        stage_dir = detect_stage_for_order(repo_root, order)
+        if stage_dir is not None:
+            bundle, _ = load_stage_context_bundle(
+                repo_root, stage_dir, max_tokens=min(8_000, max(600, max_tokens // 2))
+            )
+            if bundle:
+                sections.append(
+                    f"## ICM Stage Contract (L2 + L3 References, <=8k Budget)\n{bundle}"
+                )
+    else:
+        repo_map = build_repo_map(repo_root, max_files=80)
+        sections.append(f"## Repo Map\n{truncate_to_tokens(repo_map, max(400, max_tokens // 5))}")
 
     used_tokens = estimate_tokens("\n\n".join(sections))
     remaining = max(0, max_tokens - used_tokens - 120)

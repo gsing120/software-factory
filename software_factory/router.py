@@ -36,10 +36,22 @@ HARD_KEYWORDS = frozenset(
         "exploit",
         "injection",
         "hard",
+        "rattle",
+        "antt",
+        "contract",
+        "proof",
+        "requires",
+        "ensures",
+        "invariant",
+        "formal",
+        "fuzz",
+        "certificate",
+        "constant-time",
     }
 )
 
 SECURITY_TAGS = frozenset({"security", "crypto", "auth", "hard", "architecture"})
+RATTLE_TAGS = frozenset({"rattle", "contract", "proof", "antt", "formal"})
 HARD_COMPLEXITY_THRESHOLD = 0.70
 
 
@@ -109,33 +121,49 @@ def choose_coder_route(
         )
 
     lower_tags = {t.lower().strip() for t in order.tags}
-    if "hard" in lower_tags or score >= HARD_COMPLEXITY_THRESHOLD:
+    is_rattle_boundary = bool(lower_tags & RATTLE_TAGS) or any(
+        sf.replace("\\", "/").startswith("contracts/") or sf.endswith(".rt")
+        for sf in order.scope_files
+    )
+    if is_rattle_boundary:
+        hard_profile = config.get_model("hard")
         return RouteDecision(
             tier="hard",
-            profile=config.get_model("hard"),
+            profile=hard_profile,
+            reason=f"Rattle/contract boundary routed directly to {hard_profile.model_id}",
+            escalated=attempt > 1,
+        )
+
+    if "hard" in lower_tags or score >= HARD_COMPLEXITY_THRESHOLD:
+        hard_profile = config.get_model("hard")
+        return RouteDecision(
+            tier="hard",
+            profile=hard_profile,
             reason=f"hard complexity ({score:.2f} >= {HARD_COMPLEXITY_THRESHOLD:.2f}): {reason_text}",
             escalated=attempt > 1,
         )
 
-    # Check if retry should skip Helium High and jump directly to Carbon
+    # Check if retry should skip retry tier and jump directly to hard tier
     lower_fail = last_failure_reason.lower()
     if attempt >= 2 and any(
         marker in lower_fail
         for marker in ("escalate", "architecture", "security", "tamper", "identical failure")
     ):
+        hard_profile = config.get_model("hard")
         return RouteDecision(
             tier="hard",
-            profile=config.get_model("hard"),
-            reason=f"direct escalation to Carbon on attempt {attempt}: {last_failure_reason[:80]}",
+            profile=hard_profile,
+            reason=f"direct escalation to {hard_profile.model_id} on attempt {attempt}: {last_failure_reason[:80]}",
             escalated=True,
         )
 
     if attempt <= 1:
         if config.budget.max_helium_attempts == 0:
+            hard_profile = config.get_model("hard")
             return RouteDecision(
                 tier="hard",
-                profile=config.get_model("hard"),
-                reason="max_helium_attempts=0; routing directly to Carbon",
+                profile=hard_profile,
+                reason=f"max_helium_attempts=0; routing directly to {hard_profile.model_id}",
                 escalated=False,
             )
         return RouteDecision(
@@ -146,39 +174,45 @@ def choose_coder_route(
         )
 
     if attempt <= config.budget.max_helium_attempts:
+        retry_profile = config.get_model("coder_retry")
         return RouteDecision(
             tier="coder_retry",
-            profile=config.get_model("coder_retry"),
-            reason=f"retry attempt {attempt} bumped to Helium High",
+            profile=retry_profile,
+            reason=f"retry attempt {attempt} bumped to {retry_profile.model_id}",
             escalated=True,
         )
 
+    hard_profile = config.get_model("hard")
     return RouteDecision(
         tier="hard",
-        profile=config.get_model("hard"),
-        reason=f"Helium budget exhausted ({config.budget.max_helium_attempts}); escalating to Carbon",
+        profile=hard_profile,
+        reason=f"retry budget exhausted ({config.budget.max_helium_attempts}); escalating to {hard_profile.model_id}",
         escalated=True,
     )
 
 
 def choose_reviewer_route(order: WorkOrder, config: FactoryConfig) -> RouteDecision:
-    """Use Carbon for cold review of hard/security/escalated orders; otherwise Neon."""
+    """Use hard reviewer (Claude Opus / Carbon) for hard/security/Rattle orders; else reviewer."""
     lower_tags = {t.lower().strip() for t in order.tags}
-    used_carbon = any(rec.tier == "hard" for rec in order.attempts)
+    used_hard = any(rec.tier == "hard" for rec in order.attempts)
     score, _ = score_complexity(order)
 
-    if used_carbon or (lower_tags & SECURITY_TAGS) or score >= HARD_COMPLEXITY_THRESHOLD:
+    if used_hard or (lower_tags & (SECURITY_TAGS | RATTLE_TAGS)) or score >= HARD_COMPLEXITY_THRESHOLD:
+        has_dedicated = "reviewer_hard" in config.models
+        rev_tier = "reviewer_hard" if has_dedicated else "hard"
+        profile = config.get_model(rev_tier)
         return RouteDecision(
-            tier="hard",
-            profile=config.get_model("hard"),
-            reason="cold review escalated to Carbon (hard/security/escalated order)",
+            tier=rev_tier,
+            profile=profile,
+            reason=f"cold review escalated to {profile.model_id} (hard/security/Rattle order)",
             escalated=True,
         )
 
+    rev_profile = config.get_model("reviewer")
     return RouteDecision(
         tier="reviewer",
-        profile=config.get_model("reviewer"),
-        reason="routine cold review on Neon",
+        profile=rev_profile,
+        reason=f"cold review via {rev_profile.model_id}",
         escalated=False,
     )
 

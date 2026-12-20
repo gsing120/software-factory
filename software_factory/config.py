@@ -45,6 +45,10 @@ class ModelProfile:
         )
 
 
+VALID_SPINES = ("none", "icm", "icm-rattle")
+VALID_ROUTING_PRESETS = ("antigravity", "hybrid-claude", "claude")
+
+
 def default_model_profiles() -> dict[str, ModelProfile]:
     """Default 3-tier (+ triage) Antigravity model routing profiles."""
     return {
@@ -105,6 +109,153 @@ def default_model_profiles() -> dict[str, ModelProfile]:
     }
 
 
+def get_preset_profiles(preset: str = "antigravity") -> dict[str, ModelProfile]:
+    """Return model routing profiles for the selected preset.
+
+    All model IDs are verified against ``agy models``:
+    - ``antigravity``: Gemini Neon / Helium / Carbon / Hydrogen
+    - ``hybrid-claude``: Gemini Neon + Helium fast path, Claude Sonnet 5.5 retries
+      & cross-family cold review, Claude Opus 5.5 for hard/Rattle/contract work
+    - ``claude``: Claude Sonnet 5.5 + Claude Opus 5.5 end to end
+    """
+    name = preset.strip().lower()
+    if name == "antigravity":
+        return default_model_profiles()
+    if name == "hybrid-claude":
+        return {
+            "orchestrator": ModelProfile(
+                tier="orchestrator",
+                model_id="gemini-4-neon-high",
+                effort="high",
+                max_prompt_tokens=24_000,
+                input_cost_per_1m=1.25,
+                output_cost_per_1m=10.0,
+                cache_read_cost_per_1m=0.31,
+            ),
+            "coder": ModelProfile(
+                tier="coder",
+                model_id="gemini-helium-medium",
+                effort="medium",
+                max_prompt_tokens=12_000,
+                input_cost_per_1m=0.35,
+                output_cost_per_1m=2.5,
+                cache_read_cost_per_1m=0.09,
+            ),
+            "coder_retry": ModelProfile(
+                tier="coder_retry",
+                model_id="claude-sonnet-5-5-medium",
+                effort="medium",
+                max_prompt_tokens=16_000,
+                input_cost_per_1m=3.0,
+                output_cost_per_1m=15.0,
+                cache_read_cost_per_1m=0.30,
+            ),
+            "hard": ModelProfile(
+                tier="hard",
+                model_id="claude-opus-5-5-high",
+                effort="high",
+                max_prompt_tokens=24_000,
+                input_cost_per_1m=15.0,
+                output_cost_per_1m=75.0,
+                cache_read_cost_per_1m=1.50,
+            ),
+            "reviewer": ModelProfile(
+                tier="reviewer",
+                model_id="claude-sonnet-5-5-high",
+                effort="high",
+                max_prompt_tokens=16_000,
+                input_cost_per_1m=3.0,
+                output_cost_per_1m=15.0,
+                cache_read_cost_per_1m=0.30,
+            ),
+            "reviewer_hard": ModelProfile(
+                tier="reviewer_hard",
+                model_id="claude-opus-5-5-high",
+                effort="high",
+                max_prompt_tokens=24_000,
+                input_cost_per_1m=15.0,
+                output_cost_per_1m=75.0,
+                cache_read_cost_per_1m=1.50,
+            ),
+            "triage": ModelProfile(
+                tier="triage",
+                model_id="gemini-4-hydrogen-low",
+                effort="low",
+                max_prompt_tokens=6_000,
+                input_cost_per_1m=0.10,
+                output_cost_per_1m=0.40,
+                cache_read_cost_per_1m=0.025,
+            ),
+        }
+    if name == "claude":
+        return {
+            "orchestrator": ModelProfile(
+                tier="orchestrator",
+                model_id="claude-opus-5-5-medium",
+                effort="medium",
+                max_prompt_tokens=24_000,
+                input_cost_per_1m=15.0,
+                output_cost_per_1m=75.0,
+                cache_read_cost_per_1m=1.50,
+            ),
+            "coder": ModelProfile(
+                tier="coder",
+                model_id="claude-sonnet-5-5-medium",
+                effort="medium",
+                max_prompt_tokens=16_000,
+                input_cost_per_1m=3.0,
+                output_cost_per_1m=15.0,
+                cache_read_cost_per_1m=0.30,
+            ),
+            "coder_retry": ModelProfile(
+                tier="coder_retry",
+                model_id="claude-sonnet-5-5-high",
+                effort="high",
+                max_prompt_tokens=20_000,
+                input_cost_per_1m=3.0,
+                output_cost_per_1m=15.0,
+                cache_read_cost_per_1m=0.30,
+            ),
+            "hard": ModelProfile(
+                tier="hard",
+                model_id="claude-opus-5-5-high",
+                effort="high",
+                max_prompt_tokens=24_000,
+                input_cost_per_1m=15.0,
+                output_cost_per_1m=75.0,
+                cache_read_cost_per_1m=1.50,
+            ),
+            "reviewer": ModelProfile(
+                tier="reviewer",
+                model_id="claude-sonnet-5-5-high",
+                effort="high",
+                max_prompt_tokens=16_000,
+                input_cost_per_1m=3.0,
+                output_cost_per_1m=15.0,
+                cache_read_cost_per_1m=0.30,
+            ),
+            "reviewer_hard": ModelProfile(
+                tier="reviewer_hard",
+                model_id="claude-opus-5-5-high",
+                effort="high",
+                max_prompt_tokens=24_000,
+                input_cost_per_1m=15.0,
+                output_cost_per_1m=75.0,
+                cache_read_cost_per_1m=1.50,
+            ),
+            "triage": ModelProfile(
+                tier="triage",
+                model_id="claude-sonnet-5-5-low",
+                effort="low",
+                max_prompt_tokens=8_000,
+                input_cost_per_1m=3.0,
+                output_cost_per_1m=15.0,
+                cache_read_cost_per_1m=0.30,
+            ),
+        }
+    raise ValueError(f"Unknown routing preset {preset!r}; expected one of {VALID_ROUTING_PRESETS}")
+
+
 @dataclass
 class BudgetConfig:
     """Hard circuit breakers and concurrency caps."""
@@ -140,6 +291,7 @@ class GateConfig:
     test_cmd: str = "python3 -m unittest discover -s tests -v"
     extra_cmds: tuple[str, ...] = ()
     gate_timeout_s: int = 180
+    rattle_guard: bool = False
 
 
 @dataclass
@@ -148,6 +300,8 @@ class FactoryConfig:
 
     mode: str = "light"
     runner: str = "agy"
+    spine: str = "none"
+    routing_preset: str = "antigravity"
     agy_bin: str = ""
     cmd_template: str = ""
     base_branch: str = "main"
@@ -163,6 +317,12 @@ class FactoryConfig:
             raise ValueError(f"factory.mode must be 'light' or 'dark', got {self.mode!r}")
         if self.runner not in {"agy", "cmd", "mock"}:
             raise ValueError(f"factory.runner must be 'agy', 'cmd', or 'mock', got {self.runner!r}")
+        if self.spine not in VALID_SPINES:
+            raise ValueError(f"factory.spine must be one of {VALID_SPINES}, got {self.spine!r}")
+        if self.routing_preset not in VALID_ROUTING_PRESETS:
+            raise ValueError(
+                f"factory.routing_preset must be one of {VALID_ROUTING_PRESETS}, got {self.routing_preset!r}"
+            )
         self.budget.validate()
         for required in ("orchestrator", "coder", "coder_retry", "hard", "reviewer"):
             if required not in self.models:
@@ -171,6 +331,8 @@ class FactoryConfig:
     def get_model(self, tier: str) -> ModelProfile:
         if tier in self.models:
             return self.models[tier]
+        if tier == "reviewer_hard":
+            return self.models.get("hard", default_model_profiles()["hard"])
         return default_model_profiles()[tier]
 
     @classmethod
@@ -182,6 +344,7 @@ class FactoryConfig:
     ) -> FactoryConfig:
         environ = dict(os.environ if env is None else env)
         cfg = cls()
+        explicit_models = False
 
         target_path = config_path
         if target_path is None and repo_root is not None:
@@ -191,9 +354,18 @@ class FactoryConfig:
 
         if target_path is not None and target_path.is_file():
             raw = tomllib.loads(target_path.read_text(encoding="utf-8"))
+            explicit_models = bool(raw.get("models"))
             cfg = cls._from_toml_dict(raw)
 
         # Environment overrides (SF_*)
+        if environ.get("SF_SPINE"):
+            cfg.spine = environ["SF_SPINE"].strip().lower()
+        if environ.get("SF_ROUTING_PRESET"):
+            new_preset = environ["SF_ROUTING_PRESET"].strip().lower()
+            if new_preset != cfg.routing_preset:
+                cfg.routing_preset = new_preset
+                if not explicit_models:
+                    cfg.models = get_preset_profiles(new_preset)
         if environ.get("SF_RUNNER"):
             cfg.runner = environ["SF_RUNNER"].strip().lower()
         if environ.get("SF_AGY_BIN"):
@@ -219,7 +391,8 @@ class FactoryConfig:
         gates_tbl = raw.get("gates", {})
         models_tbl = raw.get("models", {})
 
-        models = default_model_profiles()
+        routing_preset = str(factory_tbl.get("routing_preset", "antigravity")).strip().lower()
+        models = get_preset_profiles(routing_preset)
         for tier, data in models_tbl.items():
             if isinstance(data, dict):
                 models[tier] = ModelProfile.from_dict(tier, data)
@@ -238,10 +411,13 @@ class FactoryConfig:
             test_cmd=str(gates_tbl.get("test_cmd", "python3 -m unittest discover -s tests -v")),
             extra_cmds=tuple(str(c) for c in gates_tbl.get("extra_cmds", ())),
             gate_timeout_s=int(gates_tbl.get("gate_timeout_s", 180)),
+            rattle_guard=bool(gates_tbl.get("rattle_guard", False)),
         )
         return cls(
             mode=str(factory_tbl.get("mode", "light")).lower(),
             runner=str(factory_tbl.get("runner", "agy")).lower(),
+            spine=str(factory_tbl.get("spine", "none")).lower(),
+            routing_preset=routing_preset,
             agy_bin=str(factory_tbl.get("agy_bin", "")),
             cmd_template=str(factory_tbl.get("cmd_template", "")),
             base_branch=str(factory_tbl.get("base_branch", "main")),
@@ -259,6 +435,8 @@ class FactoryConfig:
             "[factory]",
             f'mode = "{self.mode}"',
             f'runner = "{self.runner}"',
+            f'spine = "{self.spine}"',
+            f'routing_preset = "{self.routing_preset}"',
             f'base_branch = "{self.base_branch}"',
             f"keep_failed_worktrees = {'true' if self.keep_failed_worktrees else 'false'}",
             "",
@@ -274,8 +452,10 @@ class FactoryConfig:
             f'lint_cmd = "{_toml_escape(self.gates.lint_cmd)}"',
             f'typecheck_cmd = "{_toml_escape(self.gates.typecheck_cmd)}"',
             f'test_cmd = "{_toml_escape(self.gates.test_cmd)}"',
-            "",
         ]
+        if self.gates.rattle_guard:
+            lines.append("rattle_guard = true")
+        lines.append("")
         for tier, profile in self.models.items():
             lines.extend(
                 [

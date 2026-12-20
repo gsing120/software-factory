@@ -10,6 +10,7 @@ from typing import Any
 
 from .config import FactoryConfig
 from .runners import resolve_agy_bin
+from .spine import audit_spine, has_icm_spine
 
 
 @dataclass
@@ -38,14 +39,20 @@ class DoctorReport:
     score: int
     max_score: int
     checks: list[CheckResult] = field(default_factory=list)
+    spine_score: int | None = None
+    spine_audit: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "repo_root": self.repo_root,
             "score": self.score,
             "max_score": self.max_score,
             "checks": [c.to_dict() for c in self.checks],
         }
+        if self.spine_score is not None:
+            data["spine_score"] = self.spine_score
+            data["spine_audit"] = self.spine_audit
+        return data
 
 
 def _detect_test_command(repo_root: Path) -> str:
@@ -190,4 +197,17 @@ def audit_repo(repo_root: Path, config: FactoryConfig | None = None) -> DoctorRe
 
     score = sum(c.points for c in checks)
     max_score = sum(c.max_points for c in checks)
-    return DoctorReport(repo_root=str(root), score=score, max_score=max_score, checks=checks)
+    spine_score: int | None = None
+    spine_dict: dict[str, Any] | None = None
+    if has_icm_spine(root):
+        s_report = audit_spine(root)
+        spine_score = s_report.score
+        spine_dict = s_report.to_dict()
+    return DoctorReport(
+        repo_root=str(root),
+        score=score,
+        max_score=max_score,
+        checks=checks,
+        spine_score=spine_score,
+        spine_audit=spine_dict,
+    )

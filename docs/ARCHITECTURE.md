@@ -66,3 +66,14 @@ flowchart TD
 
 - **Light mode (default)**: Stops after commit + signed receipt on branch `factory/<id>` (ready for draft PR + human merge).
 - **Dark mode**: Acquires a serialized merge lock, merges verified branch into `base_branch`, aborts cleanly on conflict, and records merge commit SHA.
+
+## ICM Architect Rattle Spine & Claude Routing
+
+- **Spine presets (`sf spine init --preset icm-rattle|icm`)**:
+  - `AGENTS.md` (L0 router, `<= 60` lines), `CLAUDE.md` (`@AGENTS.md`), `GEMINI.md` (`@./AGENTS.md`).
+  - `CONTEXT.md` (L1 catalog), `_shared/` + `_templates/` + `_tools/check_links.py` (L3 factory files).
+  - Numbered stages `01_contracts` → `02_falsify` → `03_implement` → `04_verify` → `05_certify` with stage `CONTEXT.md` contracts (L2) and `output/check.md` gates (L4).
+  - Context packing detects the spine automatically and loads only the matching stage's `CONTEXT.md` + declared L3 references (`<= 8,000` tokens).
+- **Rattle contract guard (`rattle_contract_guard`)**: verifies required contract sections (`Requires`, `Ensures`, `Failure modes`, `Assumptions`), rejects `TODO`/`FIXME` and trivial `ensures`, blocks contract-weakening diffs and undated `@assumed` markers, and enforces `pass` on `0*_*/output/check.md`.
+- **Hybrid-Claude routing (`--preset hybrid-claude`)**: keeps planning on `gemini-4-neon-high` and routine edits on `gemini-helium-medium`, escalates retries to `claude-sonnet-5-5-medium`, routes `rattle`/`contract`/`proof`/`contracts/*`/`*.rt` and hard escalations straight to `claude-opus-5-5-high`, and uses cross-family cold review (`claude-sonnet-5-5-high` / `claude-opus-5-5-high`).
+- **One-click build (`sf build rattle-arena`)**: executes a 5-order DAG through `FactoryEngine` to generate, test, cold-review, merge, and receipt-sign the interactive `rattle-arena` app.

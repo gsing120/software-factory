@@ -345,13 +345,15 @@ class FactoryEngine:
                     }
                     continue
 
-                # Brakes 1 & 2: deterministic gates + sealed holdout integrity
+                # Brakes 1 & 2: deterministic gates + Rattle guard + sealed holdout integrity
+                worktree_diff = self.worktrees.diff(wt_path, state.base_branch)
                 gates_ok, gate_results = run_all_gates(
                     worktree_path=wt_path,
                     gate_config=self.config.gates,
                     order=order,
                     sealed_hashes=sealed_hashes,
                     env=coder_env,
+                    diff_text=worktree_diff,
                 )
                 record.gates = gate_results
 

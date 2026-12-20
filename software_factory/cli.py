@@ -12,7 +12,13 @@ import uuid
 from pathlib import Path
 from typing import Sequence
 
-from .config import FactoryConfig
+from .blueprints import BLUEPRINTS, build_rattle_arena_runner
+from .config import (
+    VALID_ROUTING_PRESETS,
+    VALID_SPINES,
+    FactoryConfig,
+    get_preset_profiles,
+)
 from .doctor import audit_repo
 from .engine import FactoryEngine
 from .gates import verify_receipt_file
@@ -20,6 +26,7 @@ from .intake import fetch_github_issues, parse_markdown_spec
 from .ledger import FactoryLedger, validate_dag
 from .models import FactoryState, WorkOrder
 from .runners import AgentRunner, AgyRunner, CommandRunner, MockRunner
+from .spine import audit_spine, scaffold_spine
 
 STARTER_AGENTS_MD = """# AGENTS.md
 
@@ -46,14 +53,21 @@ def _build_runner(cfg: FactoryConfig) -> AgentRunner:
 
 
 def _cmd_models(args: argparse.Namespace) -> int:
-    cfg = FactoryConfig.load(repo_root=Path(args.repo).resolve() if args.repo else None)
-    data = {tier: profile.to_dict() for tier, profile in cfg.models.items()}
+    if args.preset:
+        profiles = get_preset_profiles(args.preset)
+        preset_label = args.preset
+    else:
+        cfg = FactoryConfig.load(repo_root=Path(args.repo).resolve() if args.repo else None)
+        profiles = cfg.models
+        preset_label = cfg.routing_preset
+    data = {tier: profile.to_dict() for tier, profile in profiles.items()}
     if args.json:
-        print(json.dumps(data, indent=2))
+        print(json.dumps({"preset": preset_label, "models": data} if args.preset else data, indent=2))
         return 0
+    print(f"Preset: {preset_label}")
     print(f"{'TIER':<14} {'MODEL ID':<26} {'EFFORT':<8} {'MAX TOK':>8} {'IN $/1M':>8} {'OUT $/1M':>9}")
     print("-" * 79)
-    for tier, p in cfg.models.items():
+    for tier, p in profiles.items():
         print(
             f"{tier:<14} {p.model_id:<26} {p.effort:<8} "
             f"{p.max_prompt_tokens:>8} {p.input_cost_per_1m:>8.2f} {p.output_cost_per_1m:>9.2f}"
@@ -64,7 +78,16 @@ def _cmd_models(args: argparse.Namespace) -> int:
 def _cmd_init(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     repo.mkdir(parents=True, exist_ok=True)
-    cfg = FactoryConfig(mode=args.mode, runner=args.runner, base_branch=args.base_branch)
+    cfg = FactoryConfig(
+        mode=args.mode,
+        runner=args.runner,
+        spine=args.spine,
+        routing_preset=args.preset,
+        base_branch=args.base_branch,
+        models=get_preset_profiles(args.preset),
+    )
+    if args.spine == "icm-rattle":
+        cfg.gates.rattle_guard = True
 
     toml_path = repo / "factory.toml"
     if not toml_path.exists() or args.force:
@@ -73,10 +96,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
     else:
         print(f"exists {toml_path} (use --force to overwrite)")
 
-    agents_path = repo / "AGENTS.md"
-    if not agents_path.exists():
-        agents_path.write_text(STARTER_AGENTS_MD, encoding="utf-8")
-        print(f"wrote {agents_path}")
+    if args.spine in {"icm", "icm-rattle"}:
+        written = scaffold_spine(repo, preset=args.spine, project_name=repo.name, force=args.force)
+        print(f"scaffolded ICM spine ({args.spine}): {len(written)} file(s)")
+    else:
+        agents_path = repo / "AGENTS.md"
+        if not agents_path.exists():
+            agents_path.write_text(STARTER_AGENTS_MD, encoding="utf-8")
+            print(f"wrote {agents_path}")
 
     factory_dir = repo / ".factory"
     factory_dir.mkdir(parents=True, exist_ok=True)
@@ -84,6 +111,121 @@ def _cmd_init(args: argparse.Namespace) -> int:
     fi_gi.write_text("worktrees/\nstate.json\nevents.jsonl\nreceipts/\nmemory.jsonl\n", encoding="utf-8")
     print(f"initialized {factory_dir}")
     return 0
+
+
+def _cmd_spine(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).resolve()
+    if args.spine_cmd == "init":
+        written = scaffold_spine(repo, preset=args.preset, project_name=repo.name, force=args.force)
+        print(f"scaffolded ICM spine ({args.preset}) at {repo}: {len(written)} file(s)")
+        return 0
+    report = audit_spine(repo)
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(f"software-factory spine audit: {report.repo_root} -> {report.score}/{report.max_score}")
+        for chk in report.checks:
+            mark = "PASS" if chk.passed else "FAIL"
+            print(f"  [{mark}] {chk.name:<22} {chk.points:>2}/{chk.max_points:<2}  {chk.detail}")
+            if not chk.passed and chk.fix:
+                print(f"         fix: {chk.fix}")
+        if report.stages:
+            print("  Stages:")
+            for st in report.stages:
+                print(f"    - {st.name:<16} ~{st.estimated_tokens:>4} tokens  broken_links={len(st.broken_links)}")
+    return 1 if report.score < args.fail_under else 0
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    """One-click build: scaffold git + ICM spine + factory.toml, run DAG, verify receipts."""
+    target = args.target.strip()
+    out_dir = Path(args.out).resolve()
+    if out_dir.exists() and any(out_dir.iterdir()) and not args.force:
+        print(f"error: output directory not empty: {out_dir} (use --force)", file=sys.stderr)
+        return 1
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Ensure git repo exists with clean initial commit
+    if not (out_dir / ".git").exists():
+        _run_demo_git(["init", "-b", "main"], out_dir)
+    _run_demo_git(["config", "user.name", "Software Factory"], out_dir)
+    _run_demo_git(["config", "user.email", "factory@example.com"], out_dir)
+
+    cfg = FactoryConfig(
+        mode=args.mode,
+        runner=args.runner,
+        spine=args.spine,
+        routing_preset=args.preset,
+        base_branch="main",
+        models=get_preset_profiles(args.preset),
+    )
+    cfg.gates.test_cmd = ""
+    cfg.gates.rattle_guard = args.spine == "icm-rattle"
+    cfg.budget.max_helium_attempts = 2
+    cfg.budget.max_parallel = 2
+    cfg.budget.max_total_tokens = 400_000
+    cfg.budget.max_cost_usd = 20.0
+
+    (out_dir / "factory.toml").write_text(cfg.to_toml(), encoding="utf-8")
+    (out_dir / ".gitignore").write_text(".factory/\n__pycache__/\n*.egg-info/\nbuild/\ndist/\n", encoding="utf-8")
+    if args.spine in {"icm", "icm-rattle"}:
+        scaffold_spine(out_dir, preset=args.spine, project_name=out_dir.name, force=True)
+    elif not (out_dir / "AGENTS.md").exists():
+        (out_dir / "AGENTS.md").write_text(STARTER_AGENTS_MD, encoding="utf-8")
+
+    # Initial commit on main before spawning worktrees
+    _run_demo_git(["add", "."], out_dir)
+    status_res = subprocess.run(["git", "status", "--porcelain"], cwd=str(out_dir), capture_output=True, text=True)
+    if status_res.stdout.strip():
+        _run_demo_git(["commit", "-m", f"init: {out_dir.name} ({args.spine} spine, {args.preset} routing)"], out_dir)
+
+    if target in BLUEPRINTS:
+        runner: AgentRunner = build_rattle_arena_runner() if args.runner == "mock" else _build_runner(cfg)
+        spec_text = (
+            f"Build {target}: interactive Rattle ecosystem demo with 4 security contracts, "
+            "contract linter, weakening diff guard, hostile fuzzers with shrinking, CLI, "
+            "zero-dependency HTTP server, and Swiss-editorial offline docs/index.html."
+        )
+    else:
+        spec_path = Path(target).resolve()
+        if not spec_path.is_file():
+            print(f"error: unknown blueprint '{target}' and spec file not found", file=sys.stderr)
+            return 1
+        spec_text = spec_path.read_text(encoding="utf-8")
+        runner = _build_runner(cfg)
+
+    ledger = FactoryLedger(out_dir / ".factory")
+    engine = FactoryEngine(out_dir, cfg, runner, ledger=ledger, log_fn=print)
+
+    print(f"=== software-factory build: {target} -> {out_dir} ===")
+    print(f"    spine={args.spine} | preset={args.preset} | mode={args.mode} | runner={args.runner}")
+    state = engine.plan_from_spec(spec_text)
+    final = engine.run(state=state)
+
+    # Restore configured test command in factory.toml so doctor reflects real test gate
+    if (out_dir / "tests").is_dir() and any((out_dir / "tests").glob("test_*.py")):
+        cfg.gates.test_cmd = "python3 -m unittest discover -s tests -v"
+        (out_dir / "factory.toml").write_text(cfg.to_toml(), encoding="utf-8")
+        _run_demo_git(["add", "factory.toml"], out_dir)
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=str(out_dir), capture_output=True, text=True)
+        if st.stdout.strip():
+            _run_demo_git(["commit", "-m", "chore: enable unittest gate in factory.toml"], out_dir)
+
+    print("\n=== Build Summary ===")
+    all_valid = True
+    for o in final.orders:
+        route = " -> ".join(f"{r.tier}:{r.model_id}({r.outcome})" for r in o.attempts)
+        valid, _ = verify_receipt_file(Path(o.receipt_path)) if o.receipt_path else (False, ["missing"])
+        all_valid = all_valid and valid
+        print(f"  {o.id}: {o.status} | receipt_valid={valid} | {route}")
+
+    doc = audit_repo(out_dir, cfg)
+    spine_msg = f" | spine={doc.spine_score}/100" if doc.spine_score is not None else ""
+    print(
+        f"  status={final.status} | doctor={doc.score}/{doc.max_score}{spine_msg} | "
+        f"tokens={final.total_usage.total_tokens} | est_cost=${final.total_usage.cost_usd:.4f}"
+    )
+    return 0 if (final.status == "completed" and all_valid) else 1
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -389,10 +531,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize factory.toml and starter AGENTS.md")
+    p_init = sub.add_parser("init", help="Initialize factory.toml and starter AGENTS.md / ICM spine")
     p_init.add_argument("--repo", default=".")
     p_init.add_argument("--mode", choices=["light", "dark"], default="light")
     p_init.add_argument("--runner", choices=["agy", "cmd", "mock"], default="agy")
+    p_init.add_argument("--spine", choices=list(VALID_SPINES), default="none")
+    p_init.add_argument("--preset", choices=list(VALID_ROUTING_PRESETS), default="antigravity")
     p_init.add_argument("--base-branch", default="main")
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=_cmd_init)
@@ -403,10 +547,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--fail-under", type=int, default=0)
     p_doc.set_defaults(func=_cmd_doctor)
 
-    p_models = sub.add_parser("models", help="Show 3-tier model routing table")
+    p_models = sub.add_parser("models", help="Show model routing table")
     p_models.add_argument("--repo", default="")
+    p_models.add_argument("--preset", choices=list(VALID_ROUTING_PRESETS), default="")
     p_models.add_argument("--json", action="store_true")
     p_models.set_defaults(func=_cmd_models)
+
+    p_spine = sub.add_parser("spine", help="Scaffold or audit an ICM Architect spine")
+    spine_sub = p_spine.add_subparsers(dest="spine_cmd", required=True)
+    ps_init = spine_sub.add_parser("init", help="Scaffold ICM spine folders & CONTEXT.md contracts")
+    ps_init.add_argument("--repo", default=".")
+    ps_init.add_argument("--preset", choices=["icm-rattle", "icm"], default="icm-rattle")
+    ps_init.add_argument("--force", action="store_true")
+    ps_audit = spine_sub.add_parser("audit", help="Run the 7-check ICM Walk Test (0-100)")
+    ps_audit.add_argument("--repo", default=".")
+    ps_audit.add_argument("--json", action="store_true")
+    ps_audit.add_argument("--fail-under", type=int, default=0)
+    p_spine.set_defaults(func=_cmd_spine)
+
+    p_build = sub.add_parser("build", help="One-click build a blueprint (e.g. rattle-arena) or spec.md")
+    p_build.add_argument("target", help="Blueprint name (rattle-arena) or path to spec.md")
+    p_build.add_argument("--out", required=True, help="Output directory for generated project")
+    p_build.add_argument("--spine", choices=list(VALID_SPINES), default="icm-rattle")
+    p_build.add_argument("--preset", choices=list(VALID_ROUTING_PRESETS), default="hybrid-claude")
+    p_build.add_argument("--mode", choices=["light", "dark"], default="dark")
+    p_build.add_argument("--runner", choices=["agy", "cmd", "mock"], default="mock")
+    p_build.add_argument("--force", action="store_true")
+    p_build.set_defaults(func=_cmd_build)
 
     p_plan = sub.add_parser("plan", help="Decompose a spec file into a validated DAG")
     p_plan.add_argument("spec")
