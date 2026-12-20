@@ -54,3 +54,10 @@ Before worktree cleanup, `FactoryEngine` runs any `order.proof_cmds` (passing
 sf proof show WO-01 --repo .
 sf verify-receipt .factory/receipts/WO-01.json --verify-proofs
 ```
+
+## Principle: move it out of agent judgment (Lauren Tan)
+Use the codebase to move decisions out of agent judgment: types, bans,
+contracts, deterministic checks, custom CLIs. It saves tokens, it is more
+effective, and you get velocity and quality at the same time. Every prompt
+paragraph that could be a check is a bug. Audit: grep prompts for judgment
+words (should, prefer, try to) and convert each to a gate, ban, or tool.
