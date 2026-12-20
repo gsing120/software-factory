@@ -72,6 +72,13 @@ def _tool_fast_scan(args: dict[str, Any]) -> dict[str, Any]:
             "note": "rankings are hypotheses; confirm with a workload benchmark"}
 
 
+def _tool_trace_report(args: dict[str, Any]) -> dict[str, Any]:
+    from .trace import trace_report
+
+    return trace_report(Path(str(args.get("repo") or ".")).resolve(),
+                        query=str(args.get("query") or ""))
+
+
 def _tool_doctor(args: dict[str, Any]) -> dict[str, Any]:
     from .doctor import audit_repo
 
@@ -115,6 +122,13 @@ TOOLS: dict[str, dict[str, Any]] = {
             "repo": {"type": "string", "default": "."},
             "limit": {"type": "integer", "default": 10}}},
         "handler": _tool_fast_scan,
+    },
+    "trace_report": {
+        "description": "Unified factory observability: logs, metrics, attempt traces, classified errors, steering replay, correlated by order id.",
+        "inputSchema": {"type": "object", "properties": {
+            "repo": {"type": "string", "default": "."},
+            "query": {"type": "string", "default": ""}}},
+        "handler": _tool_trace_report,
     },
     "doctor": {
         "description": "Audit a repo's factory readiness 0-100: tests, guidance, contracts, gates.",

@@ -1,0 +1,7 @@
+// Rattle Trace verdict core. Contract: contracts/rattle-trace.md
+#[total]
+fn is_trace_win(events: i64, orders: i64, errors: i64) -> bool
+    ensures result == (events > 0 || orders > 0 || errors > 0)
+{
+    events > 0 || orders > 0 || errors > 0
+}

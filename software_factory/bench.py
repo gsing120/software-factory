@@ -117,6 +117,12 @@ def run_bench(repo: Path) -> dict[str, Any]:
          and res["result"]["structuredContent"]["category"] == "auth",
          "dual-protocol MCP tool answered", ms)
 
+    from .trace import demo_trace
+    trace, ms = _timed(demo_trace)
+    task("trace-observability",
+         trace["verdict"] == "win" and trace["metrics"]["orders_done"] == 1,
+         "logs+metrics+traces+errors correlated", ms)
+
     passed = sum(1 for t in tasks if t["passed"])
     return {
         "bench": "FactoryBench (deterministic brakes)",

@@ -747,6 +747,29 @@ def _cmd_dogfood(args: argparse.Namespace) -> int:
                 print(f"    {diag['code']} {diag['file']}: {diag['message']}")
     return 0
 
+def _cmd_trace(args: argparse.Namespace) -> int:
+    from .trace import demo_trace, scaffold_trace, trace_report
+    if args.trace_cmd == "plan":
+        written = scaffold_trace(Path(args.repo))
+        print(f"Trace plan: scaffolded {[str(w) for w in written]}")
+        return 0
+    report = demo_trace() if args.trace_cmd == "demo" else trace_report(
+        Path(args.repo), query=getattr(args, "query", "") or "")
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        m = report["metrics"]
+        print(f"Rattle Trace: verdict={report['verdict']} events={report['logs']['events']} "
+              f"orders={m['orders']} done={m['orders_done']} failed={m['orders_failed']} "
+              f"tokens={m['total_tokens']} cost=${m['cost_usd']} "
+              f"errors={len(report['errors'])} steering={report['replay']['steering_waiting']}")
+        for trace in report["traces"]:
+            spans = " -> ".join(f"{s['tier']}:{s['outcome']}" for s in trace["spans"])
+            print(f"  {trace['order_id']} [{trace['status']}] {spans}")
+        for error in report["errors"][:5]:
+            print(f"  error x{error['hit_count']} [{error['category']}] {error['lesson']}")
+    return 0 if report["verdict"] == "win" else 1
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sf",
@@ -914,6 +937,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_dog.add_argument("--repo", default=".")
     p_dog.add_argument("--json", action="store_true")
     p_dog.set_defaults(func=_cmd_dogfood)
+
+    p_trace = sub.add_parser("trace", help="Rattle Trace: unified logs/metrics/traces/errors for factory runs")
+    trace_sub = p_trace.add_subparsers(dest="trace_cmd", required=True)
+    pt_report = trace_sub.add_parser("report", help="Correlated observability report")
+    pt_report.add_argument("--repo", default=".")
+    pt_report.add_argument("--query", default="")
+    pt_report.add_argument("--json", action="store_true")
+    for name, help_text in (("demo", "Synthetic run observability proof"), ("plan", "Scaffold Rattle trace contract + .rt")):
+        pt = trace_sub.add_parser(name, help=help_text)
+        pt.add_argument("--repo", default=".")
+        pt.add_argument("--json", action="store_true")
+    p_trace.set_defaults(func=_cmd_trace)
 
     p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
     p_demo.add_argument("--dir", default="")
