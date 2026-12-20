@@ -4138,3 +4138,381 @@ def demo_head_morph(*, out_dir: Path | None = None, seed: int = 7) -> dict[str, 
         import shutil
         shutil.rmtree(work_dir, ignore_errors=True)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Fine features wave 2 (GNM G2/G5/G6/G7/G9/G11/G16/G28/G31/G32/G33/G35)
+# Clean-room stdlib; Apache-2.0 attribution in module docstring preserved.
+# ---------------------------------------------------------------------------
+
+def joint_positions_bind_pose(template_joints, joint_identity_basis, identity):
+    """G2: J = T_j + B_jid @ id. Basis is per-component per-joint Vec offsets."""
+    joints=[tuple(float(c) for c in j) for j in template_joints]
+    if any(len(j)!=3 or not all(math.isfinite(c) for c in j) for j in joints): raise ValueError("template_joints must be finite Vec3")
+    if len(joint_identity_basis)!=len(identity): raise ValueError("basis/identity dim mismatch")
+    out=[list(j) for j in joints]
+    for coeff,comp in zip(identity,joint_identity_basis):
+        if len(comp)!=len(joints): raise ValueError("joint basis component length mismatch")
+        cf=float(coeff)
+        for i,off in enumerate(comp):
+            for a in range(3): out[i][a]+=cf*float(off[a])
+    return [tuple(j) for j in out]
+
+class JointRotationFrame(str,Enum):
+    BONE="bone"; WORLD="world"
+
+def _check_rot3(R,name="rotation"):
+    if len(R)!=3 or any(len(r)!=3 for r in R): raise ValueError(f"{name} must be 3x3")
+    m=tuple(tuple(float(v) for v in r) for r in R)
+    if not all(math.isfinite(v) for r in m for v in r): raise ValueError(f"{name} non-finite")
+    for i in range(3):
+        for j in range(3):
+            d=sum(m[k][i]*m[k][j] for k in range(3))
+            if abs(d-(1.0 if i==j else 0.0))>1e-5: raise ValueError(f"{name} not orthonormal")
+    det=(m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1])-m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0])+m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0]))
+    if abs(det-1.0)>1e-5: raise ValueError(f"{name} det != +1")
+    return m
+
+def convert_joint_rotation(rv,bone_frame,*,from_frame,to_frame):
+    """G5: bone->world is B @ r_bone (axis-angle vectors); world->bone B^T @ r."""
+    src=JointRotationFrame(from_frame); dst=JointRotationFrame(to_frame)
+    if len(rv)!=3: raise ValueError("rv must be Vec3")
+    v=tuple(float(x) for x in rv)
+    if src is dst: return v
+    B=_check_rot3(bone_frame,"bone_frame")
+    M=B if src is JointRotationFrame.BONE else tuple(tuple(B[j][i] for j in range(3)) for i in range(3))
+    return _mat3_vec(M,v)  # type: ignore[arg-type]
+
+def pose_corrective_offsets(joint_rotations,corrective_basis):
+    """G6: offsets[v] = basis[v] (3 x 9J) contracted with concat(flatten(Rj-I))."""
+    feats=[]
+    for R in joint_rotations:
+        m=_check_rot3(R)
+        feats.extend(m[i][j]-(1.0 if i==j else 0.0) for i in range(3) for j in range(3))
+    out=[]
+    for v,mat in enumerate(corrective_basis):
+        if len(mat)!=3 or any(len(row)!=len(feats) for row in mat): raise ValueError(f"corrective_basis[{v}] must be 3x{len(feats)}")
+        out.append(tuple(sum(float(mat[a][k])*feats[k] for k in range(len(feats))) for a in range(3)))
+    return out
+
+def apply_pose_correctives(vertices,joint_rotations,corrective_basis):
+    offs=pose_corrective_offsets(joint_rotations,corrective_basis)
+    if len(vertices)!=len(offs): raise ValueError("vertices/basis length mismatch")
+    return [tuple(float(vertices[i][a])+offs[i][a] for a in range(3)) for i in range(len(vertices))]
+
+def _rv_to_quat(rv):
+    th=math.sqrt(sum(float(x)**2 for x in rv))
+    if th<1e-12: return (1.0,rv[0]/2,rv[1]/2,rv[2]/2)
+    s=math.sin(th/2)/th; return (math.cos(th/2),rv[0]*s,rv[1]*s,rv[2]*s)
+def _quat_to_rv(q):
+    n=math.sqrt(sum(x*x for x in q)); w,x,y,z=(v/n for v in q)
+    if w<0: w,x,y,z=-w,-x,-y,-z
+    d=math.sqrt(x*x+y*y+z*z)
+    if d<1e-12: return (2*x,2*y,2*z)
+    s=2*math.atan2(d,w)/d; return (x*s,y*s,z*s)
+def _quat_mul(a,b):
+    aw,ax,ay,az=a; bw,bx,by,bz=b
+    return (aw*bw-ax*bx-ay*by-az*bz,aw*bx+ax*bw+ay*bz-az*by,aw*by-ax*bz+ay*bw+az*bx,aw*bz+ax*by-ay*bx+az*bw)
+
+def swing_twist_decomposition(rv,twist_axis):
+    """G7: split rotation into swing (perp. axis) * twist (about axis).
+
+    Taylor guard: when the projected quaternion half-angle h satisfies
+    h^2 <= 1e-5 use series for twist angle instead of atan2 division noise.
+    Returns (swing_rv, twist_rv, twist_angle_rad); swing*twist recomposes rv.
+    """
+    if len(rv)!=3 or len(twist_axis)!=3: raise ValueError("rv/axis must be Vec3")
+    an=math.sqrt(sum(float(x)**2 for x in twist_axis))
+    if an<1e-12: raise ValueError("twist_axis zero")
+    axis=tuple(float(x)/an for x in twist_axis)
+    q=_rv_to_quat(tuple(float(x) for x in rv))
+    proj=sum(q[1+i]*axis[i] for i in range(3)); w=q[0]
+    h2=proj*proj  # sin^2(twist/2) along axis (approx. half-angle measure)
+    if h2<=1e-5:
+        # twist/2 = atan2(proj,w); series in proj/w avoids cancellation near 0
+        ratio=proj/w if abs(w)>1e-12 else 0.0
+        half=ratio-ratio**3/3.0+ratio**5/5.0
+        twist_angle=2.0*half
+    else:
+        twist_angle=2.0*math.atan2(proj,w)
+    twist_rv=tuple(axis[i]*twist_angle for i in range(3))
+    tq=_rv_to_quat(twist_rv)
+    swing_q=_quat_mul(q,(tq[0],-tq[1],-tq[2],-tq[3]))
+    return _quat_to_rv(swing_q),twist_rv,twist_angle
+
+def prune_vertices(vertices,triangles,keep,*,uvs=None,vertex_groups=None):
+    """G9: in-place-style pruning with face/UV/group remapping.
+
+    keep: bool mask or iterable of indices. Faces touching pruned verts drop.
+    """
+    n=len(vertices)
+    if keep and isinstance(next(iter(keep)),bool):
+        if len(keep)!=n: raise ValueError("keep mask length mismatch")
+        kept=[i for i,k in enumerate(keep) if k]
+    else:
+        kept=sorted({int(i) for i in keep})
+        if any(i<0 or i>=n for i in kept): raise ValueError("keep index out of range")
+    remap={old:new for new,old in enumerate(kept)}
+    tris=[]; dropped=0
+    for tri in triangles:
+        if len(tri)!=3: raise ValueError("triangle must have 3 indices")
+        if all(int(i) in remap for i in tri): tris.append(tuple(remap[int(i)] for i in tri))
+        else: dropped+=1
+    result={"vertices":[vertices[i] for i in kept],"triangles":tris,"remap":remap,
+            "kept_indices":kept,"dropped_faces":dropped}
+    if uvs is not None:
+        if len(uvs)!=n: raise ValueError("uvs length mismatch")
+        result["uvs"]=[uvs[i] for i in kept]
+    if vertex_groups is not None:
+        result["vertex_groups"]={}
+        for name,vals in vertex_groups.items():
+            if len(vals)!=n: raise ValueError(f"group {name} length mismatch")
+            result["vertex_groups"][name]=[vals[i] for i in kept]
+    return result
+
+MORPH_SCHEMA_VERSIONS: dict[str,dict[str,int]]={
+    "gnm-2": {"identity_dim":64,"expression_dim":32,"joint_count":12},
+    "gnm-3": {"identity_dim":128,"expression_dim":64,"joint_count":16},
+}
+def validate_morph_schema(payload,*,version=None):
+    """G11: validate coefficient payload against a known schema version."""
+    errors=[]
+    if not isinstance(payload,Mapping): return False,["payload must be a mapping"]
+    ver=str(version or payload.get("schema_version",""))
+    spec=MORPH_SCHEMA_VERSIONS.get(ver)
+    if spec is None: return False,[f"unknown schema_version {ver!r}"]
+    for field_name,dim_key in (("identity","identity_dim"),("expression","expression_dim")):
+        vals=payload.get(field_name)
+        if not isinstance(vals,(list,tuple)): errors.append(f"{field_name} must be a list"); continue
+        if len(vals)!=spec[dim_key]: errors.append(f"{field_name} dim {len(vals)} != {spec[dim_key]} for {ver}")
+        if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(float(v)) for v in vals):
+            errors.append(f"{field_name} contains non-finite/non-numeric values")
+    joints=payload.get("joints")
+    if joints is not None and (not isinstance(joints,(list,tuple)) or len(joints)!=spec["joint_count"]):
+        errors.append(f"joints count != {spec['joint_count']} for {ver}")
+    return not errors,errors
+
+def convert_coefficients(coeffs,*,from_version,to_version,kind="identity",std_scale=1.0):
+    """G11: cross-version conversion: zero-pad/truncate + optional std rescale."""
+    if kind not in ("identity","expression"): raise ValueError("kind must be identity/expression")
+    for v in (from_version,to_version):
+        if v not in MORPH_SCHEMA_VERSIONS: raise ValueError(f"unknown schema_version {v!r}")
+    src=MORPH_SCHEMA_VERSIONS[from_version][kind+"_dim"]; dst=MORPH_SCHEMA_VERSIONS[to_version][kind+"_dim"]
+    if len(coeffs)!=src: raise ValueError(f"coeffs dim {len(coeffs)} != {src}")
+    if not math.isfinite(std_scale) or std_scale<=0: raise ValueError("std_scale must be positive")
+    vals=[float(c)*std_scale for c in coeffs[:dst]]
+    return vals+[0.0]*(dst-len(vals))
+
+REGION_VERTEX_COLORS: dict[str,tuple[int,int,int]]={
+    "skin":(232,190,160),"sclera":(245,245,245),"iris":(90,60,35),"cornea":(200,220,235),
+    "gums":(200,110,120),"teeth":(250,248,235),"tongue":(190,90,100),"lips":(180,100,105),
+    "hair":(60,45,35),"brows":(70,55,40),
+}
+def region_vertex_color(region):
+    key=str(region).strip().lower()
+    for name,color in REGION_VERTEX_COLORS.items():
+        if name in key: return color
+    # fall back via UDIM tile of the part name
+    tile=udim_tile_for_part(key)
+    return {UdimTile.SKIN:REGION_VERTEX_COLORS["skin"],UdimTile.TEETH_AND_GUMS:REGION_VERTEX_COLORS["teeth"],
+            UdimTile.TONGUE:REGION_VERTEX_COLORS["tongue"]}.get(tile,REGION_VERTEX_COLORS["sclera"])
+def vertex_colors_for_regions(regions,*,normalize=False):
+    cols=[region_vertex_color(r) for r in regions]
+    return [tuple(c/255.0 for c in col) for col in cols] if normalize else cols
+
+OPENCV_TO_OPENGL: tuple[tuple[float,float,float,float],...]=(
+    (1.0,0.0,0.0,0.0),(0.0,-1.0,0.0,0.0),(0.0,0.0,-1.0,0.0),(0.0,0.0,0.0,1.0))
+def _mat4_mul_local(a,b):
+    return tuple(tuple(sum(a[r][k]*b[k][c] for k in range(4)) for c in range(4)) for r in range(4))
+def opencv_extrinsics_to_opengl(world_to_camera):
+    """G28: OpenCV (x right,y down,z fwd) -> OpenGL (x right,y up,z back)."""
+    if len(world_to_camera)!=4 or any(len(r)!=4 for r in world_to_camera): raise ValueError("extrinsics must be 4x4")
+    return _mat4_mul_local(OPENCV_TO_OPENGL,tuple(tuple(float(v) for v in r) for r in world_to_camera))
+def opengl_extrinsics_to_opencv(world_to_camera):
+    return opencv_extrinsics_to_opengl(world_to_camera)  # involution
+def projection_matrix_from_intrinsics(fx,fy,cx,cy,width,height,near,far):
+    """G28: OpenGL clip projection from OpenCV pinhole intrinsics."""
+    if min(fx,fy,width,height,near)<=0 or far<=near: raise ValueError("invalid intrinsics/near/far")
+    return ((2*fx/width,0.0,1-2*cx/width,0.0),(0.0,2*fy/height,2*cy/height-1,0.0),
+            (0.0,0.0,-(far+near)/(far-near),-2*far*near/(far-near)),(0.0,0.0,-1.0,0.0))
+def intrinsics_from_projection_matrix(P,width,height):
+    if len(P)!=4 or width<=0 or height<=0: raise ValueError("invalid projection/size")
+    return {"fx":P[0][0]*width/2,"fy":P[1][1]*height/2,
+            "cx":(1-P[0][2])*width/2,"cy":(P[1][2]+1)*height/2,"width":width,"height":height}
+
+@dataclass(frozen=True)
+class Rectangle:
+    """G31: axis-aligned 2D rectangle (x0,y0 top-left inclusive, x1,y1 exclusive-ish)."""
+    x0: float; y0: float; x1: float; y1: float
+    def __post_init__(self):
+        if not all(math.isfinite(v) for v in (self.x0,self.y0,self.x1,self.y1)): raise ValueError("rectangle non-finite")
+        if self.x1<=self.x0 or self.y1<=self.y0: raise ValueError("rectangle must have positive area")
+    @property
+    def width(self): return self.x1-self.x0
+    @property
+    def height(self): return self.y1-self.y0
+    @property
+    def area(self): return self.width*self.height
+    @property
+    def center(self): return ((self.x0+self.x1)/2,(self.y0+self.y1)/2)
+    def expand(self,frac,*,image_size=None):
+        dx,dy=self.width*frac,self.height*frac
+        r=Rectangle(self.x0-dx,self.y0-dy,self.x1+dx,self.y1+dy)
+        return r.clamp(image_size) if image_size else r
+    def clamp(self,image_size):
+        w,h=image_size
+        return Rectangle(_clamp(self.x0,0,w-1),_clamp(self.y0,0,h-1),_clamp(self.x1,1,w),_clamp(self.y1,1,h))
+    def intersection(self,other):
+        x0,y0=max(self.x0,other.x0),max(self.y0,other.y0); x1,y1=min(self.x1,other.x1),min(self.y1,other.y1)
+        return Rectangle(x0,y0,x1,y1) if x1>x0 and y1>y0 else None
+
+def roi_from_points(points,*,margin_frac=0.0,image_size=None):
+    pts=[(float(p[0]),float(p[1])) for p in points]
+    if not pts: raise ValueError("points empty")
+    r=Rectangle(min(p[0] for p in pts),min(p[1] for p in pts),max(p[0] for p in pts),max(p[1] for p in pts))
+    # degenerate (single point / line): pad to 1px
+    if r.width<1 or r.height<1: r=Rectangle(r.x0,r.y0,r.x0+max(r.width,1),r.y0+max(r.height,1))
+    return r.expand(margin_frac,image_size=image_size) if margin_frac else (r.clamp(image_size) if image_size else r)
+
+def source_to_roi_transform(roi,output_size):
+    """2x3 affine mapping source pixels -> ROI output pixels."""
+    ow,oh=output_size
+    if ow<=0 or oh<=0: raise ValueError("output_size positive")
+    sx,sy=ow/roi.width,oh/roi.height
+    return ((sx,0.0,-roi.x0*sx),(0.0,sy,-roi.y0*sy))
+def roi_to_source_transform(roi,output_size):
+    ow,oh=output_size
+    if ow<=0 or oh<=0: raise ValueError("output_size positive")
+    sx,sy=roi.width/ow,roi.height/oh
+    return ((sx,0.0,roi.x0),(0.0,sy,roi.y0))
+def apply_affine_2x3(T,point):
+    x,y=float(point[0]),float(point[1])
+    return (T[0][0]*x+T[0][1]*y+T[0][2],T[1][0]*x+T[1][1]*y+T[1][2])
+
+@dataclass(frozen=True)
+class PinholeIntrinsics:
+    """G32: pinhole intrinsics with ROI-crop / resize adjustment."""
+    fx: float; fy: float; cx: float; cy: float; width: int; height: int
+    def __post_init__(self):
+        if min(self.fx,self.fy)<=0 or self.width<=0 or self.height<=0: raise ValueError("invalid intrinsics")
+    @classmethod
+    def from_focal_mm(cls,focal_mm,sensor_width_mm,width,height):
+        if min(focal_mm,sensor_width_mm)<=0: raise ValueError("focal/sensor positive")
+        fx=focal_mm/sensor_width_mm*width
+        return cls(fx,fx,width/2,height/2,int(width),int(height))
+    def to_K(self): return ((self.fx,0.0,self.cx),(0.0,self.fy,self.cy),(0.0,0.0,1.0))
+    def crop(self,roi,output_size=None):
+        ow,oh=output_size or (int(round(roi.width)),int(round(roi.height)))
+        sx,sy=ow/roi.width,oh/roi.height
+        return PinholeIntrinsics(self.fx*sx,self.fy*sy,(self.cx-roi.x0)*sx,(self.cy-roi.y0)*sy,int(ow),int(oh))
+    def resize(self,width,height):
+        sx,sy=width/self.width,height/self.height
+        return PinholeIntrinsics(self.fx*sx,self.fy*sy,self.cx*sx,self.cy*sy,int(width),int(height))
+    def project(self,point_cam):
+        x,y,z=(float(v) for v in point_cam)
+        if z<=1e-9: raise ValueError("point behind camera")
+        return (self.fx*x/z+self.cx,self.fy*y/z+self.cy)
+    def unproject(self,pixel,depth):
+        if depth<=0: raise ValueError("depth positive")
+        return ((pixel[0]-self.cx)*depth/self.fx,(pixel[1]-self.cy)*depth/self.fy,float(depth))
+
+def box_iou(a,b):
+    inter=a.intersection(b)
+    if inter is None: return 0.0
+    return inter.area/(a.area+b.area-inter.area)
+def box_ios(a,b):
+    """Intersection over smaller area (containment-sensitive)."""
+    inter=a.intersection(b)
+    return 0.0 if inter is None else inter.area/min(a.area,b.area)
+
+def sliding_window_rois(image_size,window_size,*,stride=None,scales=(1.0,)):
+    """G33: multi-scale sliding windows, clamped so last window hugs edge."""
+    w,h=image_size; ww,wh=window_size
+    if min(w,h,ww,wh)<=0: raise ValueError("sizes positive")
+    out=[]
+    for scale in scales:
+        if scale<=0: raise ValueError("scale positive")
+        win_w,win_h=min(w,ww*scale),min(h,wh*scale)
+        stx,sty=stride or (max(1.0,win_w/2),max(1.0,win_h/2))
+        xs=[]; x=0.0
+        while x+win_w<w: xs.append(x); x+=stx
+        xs.append(w-win_w)
+        ys=[]; y=0.0
+        while y+win_h<h: ys.append(y); y+=sty
+        ys.append(h-win_h)
+        for yy in sorted(set(ys)):
+            for xx in sorted(set(xs)): out.append(Rectangle(xx,yy,xx+win_w,yy+win_h))
+    return out
+
+def non_max_suppression(boxes,scores,*,iou_threshold=0.5,metric="iou",max_keep=None):
+    """G33: greedy NMS; returns kept indices in descending-score order."""
+    if len(boxes)!=len(scores): raise ValueError("boxes/scores mismatch")
+    if metric not in ("iou","ios"): raise ValueError("metric iou|ios")
+    order=sorted(range(len(boxes)),key=lambda i:-float(scores[i]))
+    kept=[]
+    for i in order:
+        if all((box_iou if metric=="iou" else box_ios)(boxes[i],boxes[k])<=iou_threshold for k in kept):
+            kept.append(i)
+            if max_keep and len(kept)>=max_keep: break
+    return kept
+
+class ConfidenceTracker:
+    """G35: sigma-percentile spike filter over landmark uncertainty."""
+    def __init__(self,*,window=30,percentile=90.0,spike_factor=2.0):
+        if window<3 or not 0<percentile<=100 or spike_factor<=1: raise ValueError("bad tracker params")
+        self.window,self.percentile,self.spike_factor=int(window),float(percentile),float(spike_factor)
+        self._sigmas: collections.deque[float]=collections.deque(maxlen=self.window)
+    def _pct(self):
+        s=sorted(self._sigmas); idx=min(len(s)-1,max(0,math.ceil(self.percentile/100*len(s))-1)); return s[idx]
+    def update(self,sigma):
+        """Return (accepted, threshold). Spikes rejected and not admitted to history."""
+        sig=float(sigma)
+        if not math.isfinite(sig) or sig<0: return False,0.0
+        if len(self._sigmas)<3:
+            self._sigmas.append(sig); return True,float("inf")
+        thr=self._pct()*self.spike_factor
+        if sig>thr: return False,thr
+        self._sigmas.append(sig); return True,thr
+
+class TrackTube:
+    """G35: tentative->confirmed->lost tube over ROI centres with EMA smoothing."""
+    def __init__(self,*,confirm_hits=3,max_misses=5,ema=0.5,max_jump=0.35):
+        if confirm_hits<1 or max_misses<0 or not 0<ema<=1: raise ValueError("bad tube params")
+        self.confirm_hits,self.max_misses,self.ema,self.max_jump=confirm_hits,max_misses,float(ema),float(max_jump)
+        self.state="tentative"; self.hits=0; self.misses=0; self.center=None; self.roi=None
+    def update(self,roi):
+        """roi=None means missed detection. Returns state string."""
+        if self.state=="lost": return self.state
+        if roi is None:
+            self.misses+=1
+            if self.misses>self.max_misses: self.state="lost"
+            elif self.hits>=self.confirm_hits: self.state="coasting"
+            return self.state
+        c=roi.center
+        if self.center is not None:
+            jump=math.hypot(c[0]-self.center[0],c[1]-self.center[1])
+            scale=max(self.roi.width,self.roi.height) if self.roi else 1.0
+            if jump>self.max_jump*scale and self.hits>=self.confirm_hits:
+                return self.update(None)  # outlier treated as miss
+            c=(self.ema*c[0]+(1-self.ema)*self.center[0],self.ema*c[1]+(1-self.ema)*self.center[1])
+        self.center=c; self.roi=roi; self.hits+=1; self.misses=0
+        self.state="confirmed" if self.hits>=self.confirm_hits else "tentative"
+        return self.state
+
+class LandmarkTracker:
+    """G35: ConfidenceTracker gate + TrackTube + landmark EMA smoothing."""
+    def __init__(self,**kw):
+        self.confidence=ConfidenceTracker(); self.tube=TrackTube(**kw); self._smooth=None
+    def update(self,landmarks,sigma,*,image_size=None):
+        accepted,thr=self.confidence.update(sigma)
+        if not accepted or not landmarks:
+            state=self.tube.update(None)
+            return {"accepted":False,"state":state,"landmarks":self._smooth,"sigma_threshold":thr}
+        roi=roi_from_points(landmarks,margin_frac=0.2,image_size=image_size)
+        state=self.tube.update(roi)
+        pts=[(float(p[0]),float(p[1])) for p in landmarks]
+        if self._smooth is not None and len(self._smooth)==len(pts) and state!="lost":
+            a=self.tube.ema
+            pts=[(a*p[0]+(1-a)*s[0],a*p[1]+(1-a)*s[1]) for p,s in zip(pts,self._smooth)]
+        self._smooth=pts
+        return {"accepted":True,"state":state,"landmarks":pts,"roi":roi,"sigma_threshold":thr}

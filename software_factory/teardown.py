@@ -20,8 +20,10 @@ import ast
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
+import struct
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -4232,3 +4234,391 @@ def demo_teardown(repo: Path | None = None) -> dict[str, Any]:
         "receipt_sha256": feature_map["receipt"]["payload_sha256"],
         "license_notice": LICENSE_AND_IP_RULE,
     }
+
+
+# ---------------------------------------------------------------------------
+# Fine features (audit T7/T8): binary header triage + Rust/Go surface.
+# Clean-room stdlib parsers written from public format specifications;
+# no upstream REA code copied. Header facts only: no disassembly, and the
+# license/IP rule above still governs what may be rebuilt from them.
+# ---------------------------------------------------------------------------
+
+_ELF_MACHINES = {0x03: "x86", 0x3E: "x86_64", 0x28: "arm", 0xB7: "aarch64",
+                 0xF3: "riscv", 0x08: "mips", 0x14: "ppc", 0x15: "ppc64"}
+_PE_MACHINES = {0x014C: "x86", 0x8664: "x86_64", 0xAA64: "aarch64",
+                0x01C0: "arm", 0x01C4: "armv7"}
+_MACHO_CPUS = {7: "x86", 0x01000007: "x86_64", 12: "arm", 0x0100000C: "aarch64"}
+_WASM_SECTIONS = {0: "custom", 1: "type", 2: "import", 3: "function", 4: "table",
+                  5: "memory", 6: "global", 7: "export", 8: "start", 9: "element",
+                  10: "code", 11: "data", 12: "datacount"}
+
+
+def _shannon_entropy(data: bytes) -> float:
+    if not data:
+        return 0.0
+    counts = [0] * 256
+    for byte in data:
+        counts[byte] += 1
+    n = len(data)
+    return round(-sum((c / n) * math.log2(c / n) for c in counts if c), 4)
+
+
+def _printable_strings(data: bytes, *, min_len: int = 6, cap: int = 20) -> list[str]:
+    out: list[str] = []
+    for m in re.finditer(rb"[\x20-\x7e]{%d,}" % min_len, data):
+        out.append(m.group(0).decode("ascii", "replace")[:120])
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _triage_elf(data: bytes, info: dict[str, Any]) -> None:
+    if len(data) < 20:
+        info["errors"].append("truncated ELF header")
+        return
+    ei_class, ei_data = data[4], data[5]
+    info["bits"] = {1: 32, 2: 64}.get(ei_class)
+    info["endianness"] = {1: "little", 2: "big"}.get(ei_data)
+    if info["bits"] is None or info["endianness"] is None:
+        info["errors"].append("invalid ELF class/encoding bytes")
+        return
+    en = "<" if ei_data == 1 else ">"
+    e_type, e_machine = struct.unpack_from(en + "HH", data, 16)
+    info["object_type"] = {1: "relocatable", 2: "executable", 3: "shared_object",
+                           4: "core"}.get(e_type, f"type_{e_type}")
+    info["machine"] = _ELF_MACHINES.get(e_machine, f"machine_{e_machine:#x}")
+    header_size = 64 if ei_class == 2 else 52
+    if len(data) >= header_size:
+        if ei_class == 2:
+            entry, phoff, shoff = struct.unpack_from(en + "QQQ", data, 24)
+            phentsize, phnum = struct.unpack_from(en + "HH", data, 54)
+            shentsize, shnum = struct.unpack_from(en + "HH", data, 58)
+        else:
+            entry, phoff, shoff = struct.unpack_from(en + "III", data, 24)
+            phentsize, phnum = struct.unpack_from(en + "HH", data, 42)
+            shentsize, shnum = struct.unpack_from(en + "HH", data, 46)
+        info.update({"entry_point": entry, "program_header_offset": phoff,
+                     "section_header_offset": shoff,
+                     "program_headers": phnum, "section_headers": shnum,
+                     "program_header_entry_size": phentsize,
+                     "section_header_entry_size": shentsize})
+        info["stripped"] = shnum == 0
+    else:
+        info["errors"].append("truncated ELF extended header")
+
+
+def _triage_pe(data: bytes, info: dict[str, Any]) -> None:
+    if len(data) < 0x40:
+        info["errors"].append("truncated DOS header")
+        return
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    info["pe_header_offset"] = pe_off
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+        info["errors"].append("missing PE signature at e_lfanew")
+        return
+    machine, num_sections, timestamp, _symtab, _nsyms, opt_size, chars = (
+        struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+    )
+    info["machine"] = _PE_MACHINES.get(machine, f"machine_{machine:#x}")
+    info["coff_timestamp"] = timestamp
+    info["characteristics"] = chars
+    info["is_dll"] = bool(chars & 0x2000)
+    opt_off = pe_off + 24
+    if opt_size >= 2 and opt_off + 2 <= len(data):
+        magic = struct.unpack_from("<H", data, opt_off)[0]
+        info["bits"] = {0x10B: 32, 0x20B: 64, 0x107: 0}.get(magic)
+        info["optional_header_magic"] = hex(magic)
+        if opt_size >= 20 and opt_off + 20 <= len(data):
+            info["entry_point_rva"] = struct.unpack_from("<I", data, opt_off + 16)[0]
+    sections: list[dict[str, Any]] = []
+    sec_off = opt_off + opt_size
+    for i in range(min(num_sections, 96)):
+        off = sec_off + i * 40
+        if off + 40 > len(data):
+            info["errors"].append("truncated PE section table")
+            break
+        name = data[off:off + 8].split(b"\x00")[0].decode("ascii", "replace")
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, off + 8)
+        sections.append({"name": name, "virtual_size": vsize,
+                         "virtual_address": vaddr, "raw_size": raw_size,
+                         "raw_pointer": raw_ptr})
+    info["sections"] = sections
+    info["section_count"] = num_sections
+
+
+def _triage_macho(data: bytes, info: dict[str, Any], magic: bytes) -> None:
+    fat = magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+    info["fat"] = fat
+    if fat:
+        if len(data) >= 8:
+            en = ">" if magic == b"\xca\xfe\xba\xbe" else "<"
+            info["architecture_count"] = struct.unpack_from(en + "I", data, 4)[0]
+        return
+    en = "<" if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe") else ">"
+    info["bits"] = 64 if magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf") else 32
+    info["endianness"] = "little" if en == "<" else "big"
+    if len(data) < 28:
+        info["errors"].append("truncated Mach-O header")
+        return
+    cpu, _sub, filetype, ncmds, sizeofcmds, flags = struct.unpack_from(
+        en + "IIIIII", data, 4)
+    info["machine"] = _MACHO_CPUS.get(cpu, f"cpu_{cpu:#x}")
+    info["object_type"] = {1: "object", 2: "executable", 6: "dylib",
+                           8: "bundle"}.get(filetype, f"type_{filetype}")
+    info["load_commands"] = ncmds
+    info["load_commands_bytes"] = sizeofcmds
+    info["flags"] = flags
+
+
+def _read_uleb(data: bytes, pos: int) -> tuple[int, int]:
+    result = shift = 0
+    while pos < len(data) and shift < 64:
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return result, pos
+        shift += 7
+    raise ValueError("truncated LEB128")
+
+
+def _triage_wasm(data: bytes, info: dict[str, Any]) -> None:
+    if len(data) < 8:
+        info["errors"].append("truncated WASM header")
+        return
+    info["wasm_version"] = struct.unpack_from("<I", data, 4)[0]
+    sections: list[dict[str, Any]] = []
+    pos = 8
+    try:
+        while pos < len(data) and len(sections) < 64:
+            section_id = data[pos]
+            size, pos = _read_uleb(data, pos + 1)
+            sections.append({"id": section_id,
+                             "name": _WASM_SECTIONS.get(section_id, f"section_{section_id}"),
+                             "size": size, "offset": pos})
+            pos += size
+            if pos > len(data):
+                info["errors"].append("WASM section overruns file")
+                break
+    except ValueError as exc:
+        info["errors"].append(str(exc))
+    info["sections"] = sections
+
+
+def triage_binary_bytes(data: bytes, *, name: str = "") -> dict[str, Any]:
+    """Parse ELF/PE/Mach-O/WASM/ZIP/ar/ASAR headers from bytes (T8).
+
+    Bounds-checked and total: malformed input yields ``errors`` entries,
+    never an exception. Facts are header-level only (format, machine,
+    sections, entry point, entropy, string sample) for clean-room triage.
+    """
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError("data must be bytes")
+    data = bytes(data)
+    info: dict[str, Any] = {
+        "name": name, "size_bytes": len(data),
+        "sha256": _sha256_bytes(data), "format": "unknown", "errors": [],
+        "entropy_bits_per_byte": _shannon_entropy(data),
+        "strings_sample": _printable_strings(data),
+    }
+    if data[:4] == b"\x7fELF":
+        info["format"] = "elf"
+        _triage_elf(data, info)
+    elif data[:2] == b"MZ":
+        info["format"] = "pe"
+        _triage_pe(data, info)
+    elif data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+                      b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        info["format"] = "mach_o"
+        _triage_macho(data, info, data[:4])
+    elif data[:4] == b"\x00asm":
+        info["format"] = "wasm"
+        _triage_wasm(data, info)
+    elif data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        info["format"] = "zip"
+    elif data[:8] == b"!<arch>\n":
+        info["format"] = "ar_archive"
+    elif len(data) >= 16:
+        # ASAR: two uint32 pickle sizes then a JSON header length.
+        header_size, json_size = struct.unpack_from("<II", data, 4)[0], None
+        json_size = struct.unpack_from("<I", data, 12)[0]
+        if 0 < json_size <= len(data) - 16 and data[16:17] == b"{":
+            try:
+                header = json.loads(data[16:16 + json_size].decode("utf-8"))
+                info["format"] = "asar"
+                info["asar_header_size"] = header_size
+                info["asar_top_level_entries"] = sorted(
+                    (header.get("files") or {}).keys())[:64]
+            except (ValueError, UnicodeDecodeError):
+                pass
+    info["recognized"] = info["format"] != "unknown"
+    info["parse_ok"] = info["recognized"] and not info["errors"]
+    return info
+
+
+def triage_binary(path: Path | str) -> dict[str, Any]:
+    """Triage a binary/artifact file on disk; see :func:`triage_binary_bytes`."""
+    p = Path(path)
+    return triage_binary_bytes(p.read_bytes(), name=p.name)
+
+
+# --- Rust / Go contract surface (T7) ---------------------------------------
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def extract_rust_surface(text: str, rel_path: str = "") -> dict[str, Any]:
+    """Extract Rust symbols, enums, consts, config structs, clap flags (T7).
+
+    Returns the shared ``_empty_surface()`` shape under ``surface`` plus
+    ``symbols``/``imports`` lists, mirroring the JS/TS extractor's contract.
+    Regex-level (no rustc); comments and string contents may over-match.
+    """
+    surface = _empty_surface()
+    symbols: list[dict[str, Any]] = []
+    imports: list[str] = []
+    for m in re.finditer(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([\w:]+(?:::\{[^}]*\})?)\s*;", text):
+        imports.append(m.group(1))
+    for m in re.finditer(
+        r"(?m)^\s*(pub(?:\([^)]*\))?\s+)?(async\s+)?fn\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)",
+        text,
+    ):
+        symbols.append({"name": m.group(3), "kind": "function",
+                        "visibility": "pub" if m.group(1) else "private",
+                        "async": bool(m.group(2)), "params": m.group(4).strip()[:160],
+                        "file": rel_path, "line": _line_of(text, m.start())})
+    for m in re.finditer(r"(?m)^\s*(pub(?:\([^)]*\))?\s+)?(struct|trait|type|mod)\s+([A-Za-z_]\w*)", text):
+        kind = {"struct": "struct", "trait": "trait", "type": "type_alias",
+                "mod": "module"}[m.group(2)]
+        symbols.append({"name": m.group(3), "kind": kind,
+                        "visibility": "pub" if m.group(1) else "private",
+                        "file": rel_path, "line": _line_of(text, m.start())})
+        if m.group(2) == "struct":
+            body = re.match(r"\s*(?:<[^>]*>)?\s*\{([^}]*)\}", text[m.end():])
+            if body:
+                fields = []
+                for raw_field in re.split(r",(?![^<>]*>)", body.group(1)):
+                    fm = re.match(r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
+                                  r"([a-z_]\w*)\s*:\s*(.+)$", raw_field.strip(), re.DOTALL)
+                    if fm:
+                        fields.append({"name": fm.group(1),
+                                       "type": fm.group(2).strip()[:80],
+                                       "default": None})
+                if fields:
+                    surface["config_classes"].append({
+                        "name": m.group(3), "kind": "rust_struct",
+                        "fields": fields[:64], "file": rel_path,
+                        "line": _line_of(text, m.start())})
+    for m in re.finditer(r"(?m)^\s*(pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\{([^}]*)\}", text):
+        members = []
+        for raw_variant in re.split(r",(?![^()]*\))", m.group(3)):
+            vm = re.match(
+                r"\s*(?:#\[[^\]]*\]\s*)*([A-Z]\w*)\s*(?:\([^)]*\)|\{[^}]*\})?\s*(?:=\s*(.+))?$",
+                raw_variant.strip(), re.DOTALL)
+            if vm:
+                members.append({"name": vm.group(1),
+                                "value": (vm.group(2) or "").strip()[:80]})
+        if members:
+            surface["enums"].append({"name": m.group(2), "kind": "rust_enum",
+                                     "members": members[:96], "file": rel_path,
+                                     "line": _line_of(text, m.start())})
+    for m in re.finditer(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(const|static)\s+([A-Z][A-Z0-9_]*)\s*:\s*[^=]+=\s*([^;\n]+);", text):
+        surface["constants"].append({"name": m.group(2), "value": m.group(3).strip()[:80],
+                                     "shape": "literal", "file": rel_path,
+                                     "line": _line_of(text, m.start())})
+    seen_flags: set[str] = set()
+    for m in re.finditer(r"#\[(?:arg|clap)\(([^)]*)\)\]\s*(?:pub\s+)?([a-z_]\w*)?", text):
+        attrs, field_name = m.group(1), m.group(2)
+        long_m = re.search(r'long\s*=\s*"([a-z0-9-]+)"', attrs)
+        if long_m:
+            flag = "--" + long_m.group(1)
+        elif re.search(r"\blong\b", attrs) and field_name:
+            flag = "--" + field_name.replace("_", "-")
+        else:
+            continue
+        if flag not in seen_flags:
+            seen_flags.add(flag)
+            surface["cli_flags"].append({"flag": flag, "framework": "clap",
+                                         "default": None, "file": rel_path,
+                                         "line": _line_of(text, m.start())})
+    return {"language": "rust", "surface": surface, "symbols": symbols,
+            "imports": sorted(set(imports))}
+
+
+def extract_go_surface(text: str, rel_path: str = "") -> dict[str, Any]:
+    """Extract Go symbols, struct/interface types, consts, flag.* CLI (T7)."""
+    surface = _empty_surface()
+    symbols: list[dict[str, Any]] = []
+    imports: list[str] = []
+    for m in re.finditer(r'(?m)^\s*(?:[\w.]+\s+)?"([^"]+)"\s*$', text):
+        imports.append(m.group(1))
+    for m in re.finditer(r"(?m)^func\s+(?:\(([^)]*)\)\s+)?([A-Za-z_]\w*)\s*\(([^)]*)\)", text):
+        symbols.append({"name": m.group(2), "kind": "method" if m.group(1) else "function",
+                        "receiver": (m.group(1) or "").strip(),
+                        "visibility": "exported" if m.group(2)[0].isupper() else "private",
+                        "params": m.group(3).strip()[:160],
+                        "file": rel_path, "line": _line_of(text, m.start())})
+    for m in re.finditer(r"(?m)^type\s+([A-Za-z_]\w*)\s+(struct|interface)\s*\{([^}]*)\}", text):
+        fields = []
+        for fm in re.finditer(r"(?m)^\s*([A-Za-z_]\w*)\s+([\w.*\[\]mapchan<>\s]+?)(?:\s+`[^`]*`)?\s*$", m.group(3)):
+            fields.append({"name": fm.group(1), "type": fm.group(2).strip()[:80],
+                           "default": None})
+        symbols.append({"name": m.group(1), "kind": m.group(2),
+                        "visibility": "exported" if m.group(1)[0].isupper() else "private",
+                        "file": rel_path, "line": _line_of(text, m.start())})
+        if fields:
+            surface["config_classes"].append({
+                "name": m.group(1), "kind": f"go_{m.group(2)}",
+                "fields": fields[:64], "file": rel_path,
+                "line": _line_of(text, m.start())})
+    # const blocks (iota enums) and single consts
+    for m in re.finditer(r"(?ms)^const\s*\((.*?)\)", text):
+        members, is_iota = [], "iota" in m.group(1)
+        for raw_line in m.group(1).splitlines():
+            cm = re.match(
+                r"\s*([A-Za-z_]\w*)(?:\s+[\w.\[\]]+)?\s*(?:=\s*(.+?))?\s*(?://.*)?$",
+                raw_line)
+            if not cm or cm.group(1) == "_":
+                continue
+            members.append({"name": cm.group(1),
+                            "value": (cm.group(2) or ("iota" if is_iota else "")).strip()[:80]})
+        if is_iota and len(members) >= 2:
+            surface["enums"].append({"name": members[0]["name"] + "…",
+                                     "kind": "go_iota", "members": members[:96],
+                                     "file": rel_path, "line": _line_of(text, m.start())})
+        else:
+            for member in members:
+                if member["value"]:
+                    surface["constants"].append({**member, "shape": "literal",
+                                                 "file": rel_path,
+                                                 "line": _line_of(text, m.start())})
+    for m in re.finditer(r'(?m)^const\s+([A-Za-z_]\w*)(?:\s+[\w.]+)?\s*=\s*(.+)$', text):
+        surface["constants"].append({"name": m.group(1), "value": m.group(2).strip()[:80],
+                                     "shape": "literal", "file": rel_path,
+                                     "line": _line_of(text, m.start())})
+    seen_flags = set()
+    for m in re.finditer(r'flag\.(String|Int|Bool|Float64|Duration|Uint)\(\s*"([a-zA-Z0-9][\w-]*)"', text):
+        flag = "--" + m.group(2)
+        if flag not in seen_flags:
+            seen_flags.add(flag)
+            surface["cli_flags"].append({"flag": flag, "framework": "go_flag",
+                                         "default": None, "file": rel_path,
+                                         "line": _line_of(text, m.start())})
+    return {"language": "go", "surface": surface, "symbols": symbols,
+            "imports": sorted(set(imports))}
+
+
+def analyze_source_surface(
+    text: str, *, language: str, rel_path: str = ""
+) -> dict[str, Any]:
+    """Dispatch to the Rust/Go/JS-TS surface extractor by language (T7)."""
+    lang = str(language).strip().lower()
+    if lang in ("rust", "rs"):
+        return extract_rust_surface(text, rel_path)
+    if lang in ("go", "golang"):
+        return extract_go_surface(text, rel_path)
+    if lang in ("javascript", "typescript", "js", "ts"):
+        return {"language": lang, "surface": _extract_js_ts_surface(text, rel_path),
+                "symbols": [], "imports": []}
+    raise ValueError(f"unsupported language for surface extraction: {language!r}")

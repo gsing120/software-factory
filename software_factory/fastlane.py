@@ -785,3 +785,137 @@ def demo_fastlane() -> dict[str, Any]:
         hotspots = scan_repo(root)
     return {"demo": "fuzzy-dedupe O(n^2) -> O(n)", "verdict": verdict.to_dict(),
             "hotspots": [h.to_dict() for h in hotspots[:3]]}
+
+
+# ---------------------------------------------------------------------------
+# Fine lanes A: toolchain doctor (FL4) + diff-scope enforcement (FL9)
+# ---------------------------------------------------------------------------
+
+def fast_doctor() -> dict[str, Any]:
+    """Check profiler/runtime toolchain availability without executing workloads.
+
+    Pure stdlib, non-executing: only ``shutil.which`` / ``find_spec`` probes.
+    Verdict is ``win`` when the in-process Python profilers fastlane relies on
+    (cProfile + tracemalloc) and git (for diff-scope) are present.
+    """
+    import importlib.util
+    import platform
+    import shutil
+
+    def _module(name: str) -> bool:
+        try:
+            return importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):
+            return False
+
+    runtimes = {
+        name: shutil.which(name)
+        for name in ("python3", "node", "go", "cargo", "java", "ruby", "php", "dotnet")
+    }
+    profilers = {
+        "cProfile": _module("cProfile"),
+        "tracemalloc": _module("tracemalloc"),
+        "pstats": _module("pstats"),
+        "perf": shutil.which("perf"),
+        "py-spy": shutil.which("py-spy"),
+        "hyperfine": shutil.which("hyperfine"),
+        "time": shutil.which("time"),
+    }
+    git_path = shutil.which("git")
+    reasons: list[str] = []
+    if not profilers["cProfile"]:
+        reasons.append("cProfile unavailable: profile_command cannot run")
+    if not profilers["tracemalloc"]:
+        reasons.append("tracemalloc unavailable: memory profiling degraded")
+    if not git_path:
+        reasons.append("git unavailable: diff-scope enforcement needs a diff text")
+    return {
+        "verdict": "win" if not reasons else "inconclusive",
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "runtimes": runtimes,
+        "runtimes_available": sorted(k for k, v in runtimes.items() if v),
+        "profilers": profilers,
+        "git": git_path,
+        "resource_module": _module("resource"),
+        "reasons": reasons,
+    }
+
+
+def parse_diff_changed_files(diff_text: str) -> list[str]:
+    """Changed paths from a unified diff (``+++ b/`` and rename targets)."""
+    changed: list[str] = []
+    for line in (diff_text or "").splitlines():
+        path = ""
+        if line.startswith("+++ "):
+            path = line[4:].strip().split("\t")[0]
+        elif line.startswith("rename to "):
+            path = line[len("rename to "):].strip()
+        elif line.startswith("copy to "):
+            path = line[len("copy to "):].strip()
+        if path.startswith("b/"):
+            path = path[2:]
+        if path and path != "/dev/null" and path not in changed:
+            changed.append(path)
+    return changed
+
+
+def check_diff_scope(
+    allowed: list[str] | tuple[str, ...],
+    *,
+    diff_text: str = "",
+    changed_files: list[str] | tuple[str, ...] | None = None,
+    repo: Path | str | None = None,
+) -> dict[str, Any]:
+    """Enforce that a change only touches the hotspot scope (FL9).
+
+    ``allowed`` entries are exact paths, directory prefixes (``src/``), or
+    fnmatch globs (``src/*.py``). Source of changed files, in order:
+    ``changed_files``, ``diff_text``, or ``git -C repo diff --name-only HEAD``
+    plus untracked files. Empty diff is ``inconclusive`` (nothing proved);
+    any out-of-scope file is ``rejected`` (fail closed).
+    """
+    import fnmatch
+
+    if changed_files is not None:
+        changed = list(changed_files)
+    elif diff_text:
+        changed = parse_diff_changed_files(diff_text)
+    elif repo is not None:
+        changed = []
+        for argv in (
+            ["git", "-C", str(repo), "diff", "--name-only", "HEAD"],
+            ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
+        ):
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            if proc.returncode != 0:
+                return {"verdict": "rejected", "changed_files": [], "in_scope": [],
+                        "out_of_scope": [], "allowed": list(allowed),
+                        "reasons": [f"git diff failed: {proc.stderr.strip()[:200]}"]}
+            for line in proc.stdout.splitlines():
+                if line.strip() and line.strip() not in changed:
+                    changed.append(line.strip())
+    else:
+        changed = []
+
+    def _in_scope(path: str) -> bool:
+        norm = path.replace("\\", "/").lstrip("./")
+        for entry in allowed:
+            pat = str(entry).replace("\\", "/").lstrip("./")
+            if norm == pat or norm.startswith(pat.rstrip("/") + "/"):
+                return True
+            if any(ch in pat for ch in "*?[") and fnmatch.fnmatch(norm, pat):
+                return True
+        return False
+
+    in_scope = [p for p in changed if _in_scope(p)]
+    out_scope = [p for p in changed if not _in_scope(p)]
+    if not changed:
+        verdict, reasons = "inconclusive", ["empty diff: no change to scope-check"]
+    elif out_scope:
+        verdict = "rejected"
+        reasons = [f"out-of-scope file: {p}" for p in out_scope]
+    else:
+        verdict, reasons = "win", []
+    return {"verdict": verdict, "changed_files": changed, "in_scope": in_scope,
+            "out_of_scope": out_scope, "allowed": list(allowed), "reasons": reasons}

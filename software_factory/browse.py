@@ -2434,3 +2434,181 @@ def demo_browse() -> dict[str, Any]:
         "ssrf_blocked": ssrf_res["verdict"] == "rejected",
         "unsafe_scheme_blocked": scheme_res["verdict"] == "rejected",
     }
+
+
+# ---------------------------------------------------------------------------
+# Fine lanes A: batch fetch + robots.txt (B12), structured data / images (B10/B11)
+# ---------------------------------------------------------------------------
+
+def fetch_batch(
+    targets: list[str] | tuple[str, ...],
+    *,
+    max_workers: int = 4,
+    **fetch_kwargs: Any,
+) -> list[dict[str, Any]]:
+    """Concurrent bounded batch fetch; order preserved, failures isolated.
+
+    Each target goes through :func:`fetch_page` (same SSRF/injection brakes);
+    an exception on one target becomes a ``rejected`` result, never a crash
+    of the whole batch. ``max_workers`` is clamped to 1..16.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = max(1, min(16, int(max_workers)))
+    items = list(targets)
+    if not items:
+        return []
+
+    def _one(target: str) -> dict[str, Any]:
+        try:
+            return fetch_page(target, **fetch_kwargs)
+        except Exception as exc:  # isolate per-target failure
+            return {"verdict": "rejected", "mode": "fetch", "url": str(target),
+                    "status": 0, "content_type": "",
+                    "reasons": [f"batch fetch failed: {type(exc).__name__}: {exc}"],
+                    "injection_alerts": [], "blocked_links": []}
+
+    if workers == 1 or len(items) == 1:
+        return [_one(t) for t in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_one, items))
+
+
+def parse_robots_txt(text: str) -> dict[str, Any]:
+    """Parse robots.txt into groups + sitemaps (RFC 9309 subset, pure stdlib)."""
+    groups: list[dict[str, Any]] = []
+    sitemaps: list[str] = []
+    current: dict[str, Any] | None = None
+    seen_rule = False
+    for raw in (text or "").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        field, value = (part.strip() for part in line.split(":", 1))
+        field = field.lower()
+        if field == "sitemap":
+            if value:
+                sitemaps.append(value)
+            continue
+        if field == "user-agent":
+            if current is None or seen_rule:
+                current = {"agents": [], "allow": [], "disallow": [], "crawl_delay": None}
+                groups.append(current)
+                seen_rule = False
+            current["agents"].append(value.lower())
+            continue
+        if current is None:
+            continue
+        seen_rule = True
+        if field in ("allow", "disallow") and value:
+            current[field].append(value)
+        elif field == "crawl-delay":
+            try:
+                current["crawl_delay"] = float(value)
+            except ValueError:
+                pass
+    return {"groups": groups, "sitemaps": sitemaps}
+
+
+def _robots_pattern_matches(pattern: str, path: str) -> bool:
+    regex = "^" + re.escape(pattern).replace(r"\*", ".*")
+    if pattern.endswith("$"):
+        regex = regex[:-2] + "$"  # escaped \$ -> end anchor
+    return re.search(regex, path) is not None
+
+
+def robots_allows(
+    rules: dict[str, Any] | str,
+    url_or_path: str,
+    *,
+    user_agent: str = "*",
+) -> dict[str, Any]:
+    """Longest-match Allow/Disallow decision for ``user_agent`` (Allow wins ties)."""
+    parsed = parse_robots_txt(rules) if isinstance(rules, str) else rules
+    path = urllib.parse.urlparse(url_or_path).path or "/"
+    if "?" in url_or_path:
+        path += "?" + urllib.parse.urlparse(url_or_path).query
+    agent = user_agent.lower()
+    groups = [g for g in parsed.get("groups", [])
+              if agent in g["agents"] or any(a != "*" and a in agent for a in g["agents"])]
+    if not groups:
+        groups = [g for g in parsed.get("groups", []) if "*" in g["agents"]]
+    best: tuple[int, bool, str] | None = None  # (length, is_allow, pattern)
+    crawl_delay = None
+    for group in groups:
+        if group.get("crawl_delay") is not None:
+            crawl_delay = group["crawl_delay"]
+        for is_allow, key in ((True, "allow"), (False, "disallow")):
+            for pattern in group[key]:
+                if _robots_pattern_matches(pattern, path):
+                    cand = (len(pattern), is_allow, pattern)
+                    if best is None or cand[0] > best[0] or (cand[0] == best[0] and is_allow):
+                        best = cand
+    return {
+        "allowed": True if best is None else best[1],
+        "matched_rule": None if best is None else ("allow" if best[1] else "disallow"),
+        "matched_pattern": None if best is None else best[2],
+        "path": path,
+        "user_agent": user_agent,
+        "crawl_delay": crawl_delay,
+        "sitemaps": list(parsed.get("sitemaps", [])),
+    }
+
+
+def extract_images(html_text: str, *, base_url: str = "") -> list[dict[str, str]]:
+    """All ``<img>`` with resolved src, alt, and dimensions (data: URIs kept)."""
+    builder = _DomTreeBuilder()
+    builder.feed(html_text or "")
+    builder.close()
+    images: list[dict[str, str]] = []
+
+    def _walk(node: _DomNode) -> None:
+        if node.tag == "img":
+            src = node.attrs.get("src", "") or node.attrs.get("data-src", "")
+            if src:
+                resolved = src if src.startswith("data:") else urllib.parse.urljoin(base_url, src)
+                images.append({"src": resolved, "alt": node.attrs.get("alt", ""),
+                               "width": node.attrs.get("width", ""),
+                               "height": node.attrs.get("height", ""),
+                               "loading": node.attrs.get("loading", "")})
+        for child in node.children:
+            _walk(child)
+
+    _walk(builder.root)
+    return images
+
+
+def extract_structured_data(html_text: str, *, base_url: str = "") -> dict[str, Any]:
+    """JSON-LD blocks + OpenGraph/Twitter meta + canonical + images in one pass."""
+    parser = _DomExtractor(base_url)
+    parser.feed(html_text or "")
+    parser.close()
+    parsed = parser.finalize()
+    meta = parsed.get("meta") or {}
+    # meta may be dict or list of dicts depending on extractor vintage.
+    meta_pairs: list[tuple[str, str]] = []
+    if isinstance(meta, dict):
+        meta_pairs = [(str(k), str(v)) for k, v in meta.items()]
+    else:
+        for entry in meta:
+            if isinstance(entry, dict):
+                key = entry.get("property") or entry.get("name") or ""
+                if key:
+                    meta_pairs.append((str(key), str(entry.get("content", ""))))
+    open_graph = {k[3:]: v for k, v in meta_pairs if k.startswith("og:")}
+    twitter = {k[8:]: v for k, v in meta_pairs if k.startswith("twitter:")}
+    canonical = ""
+    m = re.search(r'<link[^>]+rel=["\']canonical["\'][^>]*>', html_text or "", re.IGNORECASE)
+    if m:
+        href = re.search(r'href=["\']([^"\']+)["\']', m.group(0), re.IGNORECASE)
+        if href:
+            canonical = urllib.parse.urljoin(base_url, href.group(1))
+    return {
+        "title": parsed.get("title", ""),
+        "json_ld": parsed.get("json_ld", []),
+        "open_graph": open_graph,
+        "twitter": twitter,
+        "canonical": canonical,
+        "images": extract_images(html_text, base_url=base_url),
+        "meta": dict(meta_pairs),
+    }

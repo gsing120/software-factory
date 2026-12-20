@@ -26,6 +26,7 @@ import hmac
 import json
 import math
 import os
+import re
 import statistics
 import tempfile
 import time
@@ -1547,4 +1548,161 @@ def demo_decay(repo: Path | None = None, *, signing_key: str | None = None) -> d
         "tamper_detected": tamper_detected,
         "contract_guard_passed": contract_guard_passed,
         "verdict": "win" if win else "rejected",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fine features (audit D15/D16): entity extraction + engine wiring helpers.
+# Clean-room stdlib implementation; no upstream Caudal code copied.
+# ---------------------------------------------------------------------------
+
+_ENTITY_PATH_RE = re.compile(
+    r"(?<![\w./-])((?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,10}|[\w.-]+\.(?:py|rs|go|js|ts|tsx|jsx|md|toml|json|ya?ml|rt|sh|html|css))(?![\w/-])"
+)
+_ENTITY_FLAG_RE = re.compile(r"(?<![\w-])(--[a-z][a-z0-9]*(?:-[a-z0-9]+)*)")
+_ENTITY_CODE_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,}(?:-[A-Z0-9]+)+-\d+|[A-Z]{2,}-\d+)\b")
+_ENTITY_BACKTICK_RE = re.compile(r"`([A-Za-z_][\w.]*(?:\(\))?)`")
+_ENTITY_CAMEL_RE = re.compile(r"\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+)\b")
+_ENTITY_SNAKE_RE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+){1,})\b")
+_ENTITY_STOPWORDS = frozenset({
+    "snake_case", "camel_case", "hello_world", "foo_bar", "test_case",
+})
+_ENTITY_KIND_WEIGHT = {"path": 1.2, "code": 1.1, "symbol": 1.0, "flag": 0.8}
+
+
+def extract_entities(
+    text: str,
+    *,
+    max_entities: int = 32,
+    include_kinds: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract deterministic attention entities from a message or diff (D15).
+
+    Returns ``[{key, kind, name, count, weight}]`` sorted by ``(-count, key)``
+    where ``key`` is namespaced (``path:...``/``symbol:...``/``flag:...``/
+    ``code:...``) so it can be touched directly in an :class:`AttentionLedger`.
+    Pure regex over the text; no model call, no network.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
+    if max_entities < 1:
+        raise ValueError("max_entities must be >= 1")
+    allowed = None if include_kinds is None else {str(k) for k in include_kinds}
+    counts: dict[tuple[str, str], int] = {}
+
+    def _add(kind: str, name: str) -> None:
+        name = name.strip().strip(".,;:()[]{}<>\"'")
+        if not name or name.lower() in _ENTITY_STOPWORDS:
+            return
+        if allowed is not None and kind not in allowed:
+            return
+        counts[(kind, name)] = counts.get((kind, name), 0) + 1
+
+    # Paths first so their segments are not double-counted as symbols.
+    masked = list(text)
+    for m in _ENTITY_PATH_RE.finditer(text):
+        _add("path", m.group(1))
+        for i in range(m.start(1), m.end(1)):
+            masked[i] = " "
+    rest = "".join(masked)
+    for m in _ENTITY_FLAG_RE.finditer(rest):
+        _add("flag", m.group(1))
+    for m in _ENTITY_CODE_RE.finditer(rest):
+        _add("code", m.group(1))
+    for m in _ENTITY_BACKTICK_RE.finditer(rest):
+        _add("symbol", m.group(1).removesuffix("()"))
+    for m in _ENTITY_CAMEL_RE.finditer(rest):
+        _add("symbol", m.group(1))
+    for m in _ENTITY_SNAKE_RE.finditer(rest):
+        _add("symbol", m.group(1))
+
+    entities = [
+        {
+            "key": f"{kind}:{name}",
+            "kind": kind,
+            "name": name,
+            "count": count,
+            "weight": _ENTITY_KIND_WEIGHT.get(kind, 1.0),
+        }
+        for (kind, name), count in counts.items()
+    ]
+    entities.sort(key=lambda e: (-e["count"], e["key"]))
+    return entities[:max_entities]
+
+
+def ingest_text_into_ledger(
+    ledger: AttentionLedger,
+    text: str,
+    *,
+    turn: int | None = None,
+    now_ts: float | None = None,
+    link_cooccurring: bool = True,
+    max_entities: int = 24,
+    link_weight: float = 0.3,
+) -> dict[str, Any]:
+    """Engine wiring helper (D15/D16): touch entities found in ``text``.
+
+    Co-occurring entities are linked (bounded pairwise, consecutive in rank
+    order) so spreading activation in :meth:`AttentionLedger.touch` keeps
+    related topics warm together. Returns a JSON-safe summary; the caller
+    (engine/loops/trace) decides when to persist the ledger.
+    """
+    entities = extract_entities(text, max_entities=max_entities)
+    touched: list[str] = []
+    for ent in entities:
+        ledger.touch(
+            ent["key"], turn=turn, weight=ent["weight"], now_ts=now_ts,
+            propagate=False,
+        )
+        touched.append(ent["key"])
+    links_created = 0
+    if link_cooccurring:
+        for a, b in zip(touched, touched[1:]):
+            if b not in ledger.links.get(a, {}):
+                links_created += 1
+            ledger.link(a, b, weight=link_weight, now_ts=now_ts)
+    return {
+        "entities": entities,
+        "touched": touched,
+        "links_created": links_created,
+        "current_turn": ledger.current_turn,
+        "ledger_size": len(ledger),
+    }
+
+
+def plan_context_refresh(
+    ledger: AttentionLedger,
+    *,
+    threshold: float = DEFAULT_EVICTION_THRESHOLD,
+    top_k: int = 20,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Pure (non-mutating) refresh plan for engine/context wiring (D16).
+
+    Classifies every tracked key as keep / evict-candidate / pinned and emits
+    ordered ``refresh_actions`` so an orchestrator can apply eviction or
+    re-packing explicitly instead of the ledger silently mutating context.
+    """
+    if top_k < 1:
+        raise ValueError("top_k must be >= 1")
+    ranked = ledger.rank_keys(threshold=threshold, now_ts=now_ts)
+    keep = [r for r in ranked if not r["stale"]][:top_k]
+    overflow = [r for r in ranked if not r["stale"]][top_k:]
+    evict = [r for r in ranked if r["stale"]]
+    actions: list[dict[str, Any]] = []
+    for r in keep:
+        actions.append({"action": "keep", "key": r["key"], "score": r["score"]})
+    for r in overflow:
+        actions.append({"action": "demote_over_budget", "key": r["key"], "score": r["score"]})
+    for r in evict:
+        actions.append({"action": "evict_stale", "key": r["key"], "score": r["score"]})
+    return {
+        "threshold": threshold,
+        "top_k": top_k,
+        "keep_keys": [r["key"] for r in keep],
+        "demote_keys": [r["key"] for r in overflow],
+        "evict_candidate_keys": [r["key"] for r in evict],
+        "pinned_keys": [r["key"] for r in ranked if r["pinned"]],
+        "refresh_actions": actions,
+        "total_entries": len(ranked),
     }

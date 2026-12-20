@@ -26,6 +26,8 @@ Zero third-party dependencies (Python 3.11+ standard library only).
 from __future__ import annotations
 
 import ast
+import copy
+import difflib
 import hashlib
 import hmac
 import inspect
@@ -2599,3 +2601,395 @@ def scaffold_loops(repo: Path) -> list[Path]:
             path.write_text(text, encoding="utf-8")
             written.append(path)
     return written
+
+
+# ---------------------------------------------------------------------------
+# Fine features (audit L11/L12/L13): template registry, human approval
+# gate, iteration/worktree diff capture. Clean-room stdlib implementation.
+# ---------------------------------------------------------------------------
+
+
+def _template_spec_dict(
+    loop_id: str, goal: str, criteria: list[dict[str, Any]], tags: list[str]
+) -> dict[str, Any]:
+    return {
+        "loop_id": loop_id,
+        "goal": goal,
+        "maker": {"name": "helium-maker", "role": "maker", "model_tier": "helium"},
+        "checker": {"name": "neon-checker", "role": "checker", "model_tier": "neon"},
+        "completion_criteria": {
+            "contract_id": f"{loop_id}-contract",
+            "summary": goal,
+            "criteria": criteria,
+            "require_all": True,
+            "forbid_half_done": True,
+        },
+        "budget": {"max_iterations": 5, "max_tokens": 20000, "max_seconds": 120.0},
+        "record_heal_lessons": True,
+        "tags": tags,
+    }
+
+
+def builtin_loop_templates() -> dict[str, dict[str, Any]]:
+    """Reusable LOOP templates (L13) as plain spec dicts."""
+    return {
+        "bugfix": {
+            "description": "Fix a defect; regression tests must pass, no TODO left.",
+            "spec": _template_spec_dict(
+                "LOOP-BUGFIX", "Fix the reported defect without regressions",
+                [
+                    {"id": "tests-pass", "description": "Test suite passes",
+                     "kind": "command", "target": "python3 -m unittest discover -s tests"},
+                    {"id": "no-todo", "description": "No TODO/FIXME left in artifact",
+                     "kind": "not_regex", "target": r"\b(TODO|FIXME)\b"},
+                    {"id": "ban-hygiene", "description": "No banned patterns introduced",
+                     "kind": "ban_hygiene"},
+                ],
+                ["bugfix"],
+            ),
+        },
+        "feature": {
+            "description": "Ship a feature with assertions proving behaviour.",
+            "spec": _template_spec_dict(
+                "LOOP-FEATURE", "Implement the feature end to end",
+                [
+                    {"id": "assertions", "description": "Artifact carries real assertions",
+                     "kind": "min_assertions", "min_count": 3},
+                    {"id": "tests-pass", "description": "Test suite passes",
+                     "kind": "command", "target": "python3 -m unittest discover -s tests"},
+                    {"id": "ban-hygiene", "description": "No banned patterns introduced",
+                     "kind": "ban_hygiene"},
+                ],
+                ["feature"],
+            ),
+        },
+        "refactor": {
+            "description": "Behaviour-preserving refactor guarded by the test suite.",
+            "spec": _template_spec_dict(
+                "LOOP-REFACTOR", "Refactor without changing behaviour",
+                [
+                    {"id": "tests-pass", "description": "Test suite passes unchanged",
+                     "kind": "command", "target": "python3 -m unittest discover -s tests"},
+                    {"id": "no-todo", "description": "No TODO/FIXME left in artifact",
+                     "kind": "not_regex", "target": r"\b(TODO|FIXME)\b"},
+                ],
+                ["refactor"],
+            ),
+        },
+    }
+
+
+class LoopTemplateRegistry:
+    """Named, validated, persistable registry of loop templates (L13)."""
+
+    def __init__(self, *, include_builtins: bool = True) -> None:
+        self._templates: dict[str, dict[str, Any]] = {}
+        if include_builtins:
+            for name, entry in builtin_loop_templates().items():
+                self.register(name, entry["spec"], description=entry["description"])
+
+    def register(
+        self, name: str, spec: LoopSpec | dict[str, Any], *, description: str = ""
+    ) -> dict[str, Any]:
+        key = str(name).strip().lower()
+        if not key:
+            raise ValueError("template name must be non-empty")
+        spec_dict = spec.to_dict() if isinstance(spec, LoopSpec) else copy.deepcopy(spec)
+        errors = LoopSpec.from_dict(copy.deepcopy(spec_dict)).validate()
+        if errors:
+            raise ValueError(f"invalid loop template {key!r}: {'; '.join(errors)}")
+        self._templates[key] = {
+            "name": key,
+            "description": str(description),
+            "spec": spec_dict,
+            "spec_sha256": _sha256_json(spec_dict),
+        }
+        return self.describe(key)
+
+    def describe(self, name: str) -> dict[str, Any]:
+        entry = self._templates.get(str(name).strip().lower())
+        if entry is None:
+            raise KeyError(f"unknown loop template: {name!r}")
+        return {"name": entry["name"], "description": entry["description"],
+                "spec_sha256": entry["spec_sha256"],
+                "tags": list(entry["spec"].get("tags") or [])}
+
+    def list_templates(self) -> list[dict[str, Any]]:
+        return [self.describe(name) for name in sorted(self._templates)]
+
+    def instantiate(
+        self,
+        name: str,
+        *,
+        loop_id: str | None = None,
+        goal: str | None = None,
+        budget: LoopBudget | dict[str, Any] | None = None,
+        tags: list[str] | None = None,
+    ) -> LoopSpec:
+        """Materialise a fresh validated LoopSpec; registry copy is untouched."""
+        entry = self._templates.get(str(name).strip().lower())
+        if entry is None:
+            raise KeyError(f"unknown loop template: {name!r}")
+        spec_dict = copy.deepcopy(entry["spec"])
+        if loop_id is not None:
+            spec_dict["loop_id"] = str(loop_id)
+        if goal is not None:
+            spec_dict["goal"] = str(goal)
+        if budget is not None:
+            spec_dict["budget"] = (
+                budget.to_dict() if isinstance(budget, LoopBudget) else dict(budget)
+            )
+        if tags is not None:
+            spec_dict["tags"] = [str(t) for t in tags]
+        spec = LoopSpec.from_dict(spec_dict)
+        errors = spec.validate()
+        if errors:
+            raise ValueError(f"instantiated template invalid: {'; '.join(errors)}")
+        return spec
+
+    def save(self, path: Path) -> Path:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"schema_version": "1.0", "templates": self._templates}
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+        return path
+
+    @classmethod
+    def load(cls, path: Path) -> "LoopTemplateRegistry":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        registry = cls(include_builtins=False)
+        for name, entry in sorted((data.get("templates") or {}).items()):
+            registry.register(name, entry["spec"],
+                              description=str(entry.get("description") or ""))
+        return registry
+
+
+class HumanApprovalGate:
+    """Human-in-the-loop approval checkpoint (L11).
+
+    A request binds an approval to the exact payload hash; the approver must
+    differ from the requester, decisions are single-shot, and requests can
+    expire. Nothing is approved by default.
+    """
+
+    def __init__(self) -> None:
+        self._requests: dict[str, dict[str, Any]] = {}
+        self._seq = 0
+
+    def request(
+        self,
+        *,
+        requested_by: str,
+        subject: str,
+        payload_sha256: str,
+        expires_at: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if not str(requested_by).strip():
+            raise ValueError("requested_by must be non-empty")
+        if not re.fullmatch(r"[0-9a-f]{64}", str(payload_sha256)):
+            raise ValueError("payload_sha256 must be a lowercase sha256 hex digest")
+        self._seq += 1
+        approval_id = f"APR-{self._seq:04d}-{payload_sha256[:8]}"
+        record = {
+            "approval_id": approval_id,
+            "requested_by": str(requested_by).strip(),
+            "subject": str(subject),
+            "payload_sha256": payload_sha256,
+            "status": "pending",
+            "decided_by": None,
+            "decision_note": "",
+            "requested_at": time.time() if now is None else float(now),
+            "expires_at": expires_at,
+            "decided_at": None,
+        }
+        self._requests[approval_id] = record
+        return dict(record)
+
+    def _decide(self, approval_id: str, *, decided_by: str, approve: bool,
+                note: str, now: float | None) -> dict[str, Any]:
+        record = self._requests.get(approval_id)
+        if record is None:
+            raise KeyError(f"unknown approval_id: {approval_id!r}")
+        if record["status"] != "pending":
+            raise ValueError(f"approval {approval_id} already {record['status']}")
+        if str(decided_by).strip().lower() == record["requested_by"].lower():
+            raise ValueError("approver must differ from requester (no self-approval)")
+        decided_at = time.time() if now is None else float(now)
+        if record["expires_at"] is not None and decided_at > record["expires_at"]:
+            record["status"] = "expired"
+            raise ValueError(f"approval {approval_id} expired before decision")
+        record.update({
+            "status": "approved" if approve else "rejected",
+            "decided_by": str(decided_by).strip(),
+            "decision_note": str(note),
+            "decided_at": decided_at,
+        })
+        return dict(record)
+
+    def approve(self, approval_id: str, *, decided_by: str, note: str = "",
+                now: float | None = None) -> dict[str, Any]:
+        return self._decide(approval_id, decided_by=decided_by, approve=True,
+                            note=note, now=now)
+
+    def reject(self, approval_id: str, *, decided_by: str, note: str = "",
+               now: float | None = None) -> dict[str, Any]:
+        return self._decide(approval_id, decided_by=decided_by, approve=False,
+                            note=note, now=now)
+
+    def is_approved(self, approval_id: str, *, payload_sha256: str,
+                    now: float | None = None) -> bool:
+        record = self._requests.get(approval_id)
+        if record is None or record["status"] != "approved":
+            return False
+        if record["payload_sha256"] != payload_sha256:
+            return False
+        if record["expires_at"] is not None:
+            at = time.time() if now is None else float(now)
+            if at > record["expires_at"]:
+                return False
+        return True
+
+    def status(self, approval_id: str) -> dict[str, Any] | None:
+        record = self._requests.get(approval_id)
+        return None if record is None else dict(record)
+
+    def pending(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._requests.values() if r["status"] == "pending"]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"seq": self._seq,
+                "requests": [dict(r) for r in self._requests.values()]}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "HumanApprovalGate":
+        gate = cls()
+        gate._seq = int(data.get("seq") or 0)
+        for record in data.get("requests") or []:
+            gate._requests[str(record["approval_id"])] = dict(record)
+        return gate
+
+
+def run_loop_with_approval(
+    spec: LoopSpec,
+    maker_fn: MakerCallable,
+    checker_fn: CheckerCallable | None = None,
+    *,
+    gate: HumanApprovalGate,
+    approval_id: str,
+    repo: Path | None = None,
+    hmac_key: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Run a loop only behind an approved, spec-bound human gate (L11).
+
+    Without approval the maker is never invoked and the result is
+    ``awaiting_human_approval`` with ``done=False`` (default deny).
+    """
+    if not gate.is_approved(approval_id, payload_sha256=spec.spec_sha256(), now=now):
+        return {
+            "loop_id": spec.loop_id,
+            "status": "awaiting_human_approval",
+            "verdict": "rejected",
+            "done": False,
+            "approval_id": approval_id,
+            "approval_status": (gate.status(approval_id) or {}).get("status", "unknown"),
+            "spec_sha256": spec.spec_sha256(),
+            "iterations_used": 0,
+        }
+    result = run_loop(spec, maker_fn, checker_fn, repo=repo, hmac_key=hmac_key)
+    result["approval_id"] = approval_id
+    result["approval_status"] = "approved"
+    return result
+
+
+def capture_iteration_diff(
+    before: dict[str, str],
+    after: dict[str, str],
+    *,
+    max_diff_lines: int = 400,
+) -> dict[str, Any]:
+    """Unified-diff capture between two artifact snapshots (L12)."""
+    files: list[dict[str, Any]] = []
+    total_added = total_removed = 0
+    for name in sorted(set(before) | set(after)):
+        old, new = before.get(name), after.get(name)
+        if old == new:
+            continue
+        diff_lines = list(difflib.unified_diff(
+            (old or "").splitlines(), (new or "").splitlines(),
+            fromfile=f"a/{name}", tofile=f"b/{name}", lineterm="",
+        ))
+        added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+        removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+        total_added += added
+        total_removed += removed
+        files.append({
+            "path": name,
+            "change": "created" if old is None else "deleted" if new is None else "modified",
+            "added_lines": added,
+            "removed_lines": removed,
+            "before_sha256": _sha256_text(old) if old is not None else None,
+            "after_sha256": _sha256_text(new) if new is not None else None,
+            "diff": "\n".join(diff_lines[:max_diff_lines]),
+            "diff_truncated": len(diff_lines) > max_diff_lines,
+        })
+    return {
+        "files_changed": len(files),
+        "total_added_lines": total_added,
+        "total_removed_lines": total_removed,
+        "files": files,
+        "diff_sha256": _sha256_json(
+            [{k: f[k] for k in ("path", "change", "added_lines", "removed_lines")}
+             for f in files]
+        ),
+    }
+
+
+def capture_worktree_diff(repo: Path, *, max_patch_bytes: int = 65536) -> dict[str, Any]:
+    """Capture git worktree diff state for an iteration (L12), read-only.
+
+    Uses argv-form git (no shell); returns ``is_git_repo=False`` instead of
+    raising when ``repo`` is not a work tree.
+    """
+    repo = Path(repo)
+
+    def _git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+
+    probe = _git("rev-parse", "--is-inside-work-tree")
+    if probe.returncode != 0 or probe.stdout.strip() != "true":
+        return {"is_git_repo": False, "repo": str(repo), "files": [],
+                "patch": "", "patch_truncated": False, "diff_sha256": _sha256_text("")}
+    status = _git("status", "--porcelain=v1")
+    numstat = _git("diff", "--numstat", "HEAD")
+    patch = _git("diff", "HEAD").stdout
+    files: list[dict[str, Any]] = []
+    for line in status.stdout.splitlines():
+        if len(line) >= 4:
+            files.append({"status": line[:2].strip() or "?", "path": line[3:].strip()})
+    stats: dict[str, dict[str, Any]] = {}
+    for line in numstat.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            stats[parts[2]] = {
+                "added_lines": int(parts[0]) if parts[0].isdigit() else None,
+                "removed_lines": int(parts[1]) if parts[1].isdigit() else None,
+            }
+    for entry in files:
+        entry.update(stats.get(entry["path"], {}))
+    patch_bytes = patch.encode("utf-8")
+    return {
+        "is_git_repo": True,
+        "repo": str(repo),
+        "files": files,
+        "files_changed": len(files),
+        "patch": patch_bytes[:max_patch_bytes].decode("utf-8", "replace"),
+        "patch_truncated": len(patch_bytes) > max_patch_bytes,
+        "diff_sha256": hashlib.sha256(patch_bytes).hexdigest(),
+    }

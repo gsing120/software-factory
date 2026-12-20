@@ -1079,6 +1079,12 @@ def eval_pipe(pipe: str) -> Mesh:
                 args[2],
                 int(args[3]) if len(args) > 3 else 24,
             )
+        elif name == "gear":
+            mesh = gear_mesh(
+                args[0] if len(args) > 0 else 0.5,
+                int(args[1]) if len(args) > 1 else 12,
+                args[2] if len(args) > 2 else 0.4,
+            )
         elif mesh is None:
             raise ValueError(f"pipe must start with a primitive, got {name!r}")
         elif name == "bevel":
@@ -2181,3 +2187,252 @@ def demo_mesh() -> dict[str, Any]:
         "container": check_mesh_contract(container),
         "doctor": model_doctor(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Fine lanes A: gear/loft primitives, material DSL, transactional scene,
+# SVG blueprint export. Clean-room: behaviour only, no Sculta (GPL) code.
+# ---------------------------------------------------------------------------
+
+def gear_mesh(
+    module: float = 0.5,
+    teeth: int = 12,
+    thickness: float = 0.4,
+    *,
+    bore_radius: float = 0.0,
+) -> Mesh:
+    """Watertight spur-gear blank: trapezoidal teeth extruded along Z.
+
+    Pitch radius = module*teeth/2; tip = pitch+module, root = pitch-1.25*module.
+    ``bore_radius`` is recorded in dims only (a through-hole needs CSG, which
+    stays with the external engine); it must be below the root radius.
+    """
+    _validate_positive_finite("gear", module=module, thickness=thickness)
+    if teeth < 6:
+        raise ValueError("gear teeth must be >= 6")
+    pitch_r = module * teeth / 2.0
+    tip_r, root_r = pitch_r + module, pitch_r - 1.25 * module
+    if root_r <= 0:
+        raise ValueError("gear root radius must be positive (raise teeth/module)")
+    if bore_radius < 0 or bore_radius >= root_r:
+        raise ValueError("gear bore_radius must be in [0, root_radius)")
+    pts: list[tuple[float, float]] = []
+    step = 2 * math.pi / teeth
+    # Per tooth: root arc, rising flank, tip arc, falling flank (fractions of pitch).
+    for i in range(teeth):
+        a0 = i * step
+        for frac, r in ((0.0, root_r), (0.30, root_r), (0.42, tip_r),
+                        (0.58, tip_r), (0.70, root_r)):
+            a = a0 + frac * step
+            pts.append((r * math.cos(a), r * math.sin(a)))
+    mesh = extrude2d_mesh(pts, thickness)
+    mesh.kind = "gear"
+    mesh.dims = (float(module), float(teeth), float(thickness), float(bore_radius))
+    return mesh
+
+
+def loft_mesh(
+    rings: list[tuple[float, float]],
+    *,
+    segments: int = 24,
+) -> Mesh:
+    """Watertight loft through circular rings ``[(z, radius), ...]`` (capped)."""
+    if len(rings) < 2:
+        raise ValueError("loft needs at least 2 rings")
+    if segments < 3:
+        raise ValueError("loft segments must be >= 3")
+    clean: list[tuple[float, float]] = []
+    for z, r in rings:
+        if not (math.isfinite(z) and math.isfinite(r)) or r <= 0:
+            raise ValueError("loft ring radius must be positive finite")
+        clean.append((float(z), float(r)))
+    if any(clean[i + 1][0] <= clean[i][0] for i in range(len(clean) - 1)):
+        raise ValueError("loft ring z values must be strictly increasing")
+    mesh = Mesh(kind="loft", dims=tuple(v for ring in clean for v in ring))
+    for z, r in clean:
+        for i in range(segments):
+            a = 2 * math.pi * i / segments
+            mesh.vertices.append((r * math.cos(a), r * math.sin(a), z))
+    for ring in range(len(clean) - 1):
+        base, nxt = ring * segments, (ring + 1) * segments
+        for i in range(segments):
+            j = (i + 1) % segments
+            _quad(mesh, base + i, base + j, nxt + j, nxt + i)
+    bottom_c = len(mesh.vertices); mesh.vertices.append((0.0, 0.0, clean[0][0]))
+    top_c = len(mesh.vertices); mesh.vertices.append((0.0, 0.0, clean[-1][0]))
+    top_base = (len(clean) - 1) * segments
+    for i in range(segments):
+        j = (i + 1) % segments
+        mesh.triangles.append((bottom_c, j, i))
+        mesh.triangles.append((top_c, top_base + i, top_base + j))
+    return orient_outward(mesh)
+
+
+_MAT_KW_RE = re.compile(r"(\w+)\s*=\s*('[^']*'|\"[^\"]*\"|[^,]+)")
+
+
+def parse_material_dsl(text: str) -> MaterialSpec:
+    """Parse ``mat(name='steel', color='#8A94A6', roughness=0.35, metallic=0.9)``
+    (also ``color(...)`` / bare kwargs) into a validated ``MaterialSpec``."""
+    body = text.strip()
+    m = re.match(r"(?:mat|material|color)\((.*)\)$", body, re.DOTALL)
+    if m:
+        body = m.group(1).strip()
+    kwargs: dict[str, Any] = {}
+    positional: list[str] = []
+    for part in [p.strip() for p in body.split(",") if p.strip()]:
+        km = _MAT_KW_RE.fullmatch(part)
+        if km and km.group(1) in {
+            "name", "color", "color_hex", "roughness", "metallic", "subsurface",
+            "specular", "ior", "clearcoat", "transmission", "alpha_mode",
+        }:
+            kwargs[km.group(1)] = km.group(2).strip().strip("'\"")
+        else:
+            positional.append(part.strip("'\""))
+    name = str(kwargs.pop("name", positional[0] if positional else "material"))
+    color = str(kwargs.pop("color", kwargs.pop("color_hex",
+                positional[1] if len(positional) > 1 else "#B8C0CC")))
+    if not color.startswith("#"):
+        color = "#" + color
+    hex_to_srgb(color)  # validates
+    numeric: dict[str, float] = {}
+    for key in ("roughness", "metallic", "subsurface", "specular", "ior",
+                "clearcoat", "transmission"):
+        if key in kwargs:
+            val = float(kwargs.pop(key))
+            if not math.isfinite(val) or not (0.0 <= val <= 3.0):
+                raise ValueError(f"material {key} out of range: {val}")
+            numeric[key] = val
+    return MaterialSpec(name=name, color_hex=color.upper(),
+                        alpha_mode=str(kwargs.pop("alpha_mode", "OPAQUE")).upper(),
+                        **numeric)
+
+
+def eval_pipe_with_material(pipe: str, *, part_name: str = "part") -> tuple[MeshPart, MaterialSpec]:
+    """Evaluate a pipe whose final step may be ``mat(...)``/``color(...)``.
+
+    Geometry steps go through :func:`eval_pipe` unchanged; the material step
+    is peeled off first so ``box(1,1,1) | mat(name='steel', metallic=0.9)``
+    yields a named ``MeshPart`` + ``MaterialSpec`` ready for GLB/OBJ+MTL.
+    """
+    steps = [s.strip() for s in pipe.split("|") if s.strip()]
+    if not steps:
+        raise ValueError("empty pipe")
+    material = MaterialSpec(name="default", color_hex="#B8C0CC")
+    if re.match(r"(mat|material|color)\(", steps[-1]):
+        material = parse_material_dsl(steps.pop())
+    if not steps:
+        raise ValueError("pipe has a material but no geometry")
+    mesh = eval_pipe(" | ".join(steps))
+    part = MeshPart(name=part_name, category="pipe", material=material.name, mesh=mesh)
+    return part, material
+
+
+class MeshScene:
+    """Transactional multi-part scene: checkpoint / rollback / undo.
+
+    ``strict=True`` (default) contract-checks every added part (watertight,
+    outward, budget) and refuses it without mutating the scene on failure.
+    """
+
+    def __init__(self, *, strict: bool = True) -> None:
+        self.strict = strict
+        self.parts: dict[str, MeshPart] = {}
+        self.materials: dict[str, MaterialSpec] = {}
+        self._checkpoints: list[tuple[str, dict[str, MeshPart], dict[str, MaterialSpec]]] = []
+        self._undo: list[tuple[dict[str, MeshPart], dict[str, MaterialSpec]]] = []
+
+    def _snapshot(self):
+        import copy
+        return copy.deepcopy(self.parts), copy.deepcopy(self.materials)
+
+    def checkpoint(self, name: str = "") -> int:
+        parts, mats = self._snapshot()
+        self._checkpoints.append((name or f"checkpoint-{len(self._checkpoints) + 1}", parts, mats))
+        return len(self._checkpoints)
+
+    def rollback(self, name: str = "") -> bool:
+        """Restore the named (or latest) checkpoint; False if none matches."""
+        for idx in range(len(self._checkpoints) - 1, -1, -1):
+            if not name or self._checkpoints[idx][0] == name:
+                _, parts, mats = self._checkpoints.pop(idx)
+                self._undo.append(self._snapshot())
+                self.parts, self.materials = parts, mats
+                return True
+        return False
+
+    def undo(self) -> bool:
+        if not self._undo:
+            return False
+        self.parts, self.materials = self._undo.pop()
+        return True
+
+    def add_part(self, part: MeshPart, material: MaterialSpec | None = None) -> dict[str, Any]:
+        contract = check_mesh_contract(part.mesh)
+        if self.strict and not contract.get("ok", contract.get("verdict") == "win"):
+            # check_mesh_contract shape varies by lane vintage; fall back to stats.
+            stats = contract.get("stats", {})
+            if not (stats.get("watertight") and stats.get("volume", 0) > 0):
+                raise ValueError(f"strict scene refused part {part.name!r}: {contract}")
+        self._undo.append(self._snapshot())
+        self.parts[part.name] = part
+        if material is not None:
+            self.materials[material.name] = material
+        return contract
+
+    def add_pipe(self, name: str, pipe: str) -> dict[str, Any]:
+        part, material = eval_pipe_with_material(pipe, part_name=name)
+        return self.add_part(part, material)
+
+    def remove(self, name: str) -> bool:
+        if name not in self.parts:
+            return False
+        self._undo.append(self._snapshot())
+        del self.parts[name]
+        return True
+
+    def merged(self) -> Mesh:
+        return merge_parts(list(self.parts.values()))
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "parts": sorted(self.parts),
+            "materials": sorted(self.materials),
+            "checkpoints": [c[0] for c in self._checkpoints],
+            "triangles": sum(len(p.mesh.triangles) for p in self.parts.values()),
+            "vertices": sum(len(p.mesh.vertices) for p in self.parts.values()),
+        }
+
+
+def export_svg_blueprint(mesh: Mesh, path: Path | str | None = None, *, title: str = "blueprint") -> str:
+    """Three orthographic wireframe views (XY/XZ/YZ) as a standalone SVG string."""
+    if not mesh.vertices:
+        raise ValueError("blueprint needs a non-empty mesh")
+    edges = sorted({tuple(sorted((a, b))) for tri in mesh.triangles
+                    for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0]))})
+    views = (("XY (front)", 0, 1), ("XZ (top)", 0, 2), ("YZ (side)", 1, 2))
+    panel, pad = 260, 28
+    chunks = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {panel * 3} {panel + 40}" '
+              f'role="img" aria-label="{title}">',
+              f'<text x="10" y="20" font-family="monospace" font-size="13">{title} '
+              f'({len(mesh.vertices)} verts, {len(mesh.triangles)} tris)</text>']
+    for vi, (label, ax, ay) in enumerate(views):
+        xs = [v[ax] for v in mesh.vertices]; ys = [v[ay] for v in mesh.vertices]
+        span = max(max(xs) - min(xs), max(ys) - min(ys), 1e-9)
+        scale = (panel - 2 * pad) / span
+        ox = vi * panel + pad - min(xs) * scale
+        oy = 40 + pad + max(ys) * scale  # flip Y for screen coords
+        chunks.append(f'<text x="{vi * panel + pad}" y="{panel + 34}" '
+                      f'font-family="monospace" font-size="11">{label}</text>')
+        for a, b in edges:
+            va, vb = mesh.vertices[a], mesh.vertices[b]
+            chunks.append(
+                f'<line x1="{ox + va[ax] * scale:.2f}" y1="{oy - va[ay] * scale:.2f}" '
+                f'x2="{ox + vb[ax] * scale:.2f}" y2="{oy - vb[ay] * scale:.2f}" '
+                'stroke="#2563EB" stroke-width="0.6"/>')
+    chunks.append("</svg>")
+    svg = "\n".join(chunks)
+    if path is not None:
+        out = Path(path); out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(svg + "\n", encoding="utf-8")
+    return svg

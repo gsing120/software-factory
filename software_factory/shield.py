@@ -2643,3 +2643,88 @@ def demo_shield() -> dict[str, Any]:
             "findings": hard_report["findings"],
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Fine lanes A: finding baseline (new-only gating) + GitHub annotations.
+# (Diff scanning + SARIF 2.1.0 already exist above: scan_diff_text /
+# format_shield_sarif -- not duplicated here.)
+# ---------------------------------------------------------------------------
+
+def shield_finding_fingerprint(finding: dict[str, Any]) -> str:
+    """Stable fingerprint: rule + file + line-independent message core.
+
+    Line numbers are excluded so unrelated edits above a finding do not
+    resurrect it as "new"; the snippet is excluded so redaction changes and
+    whitespace churn do not either.
+    """
+    core = "|".join([
+        str(finding.get("rule_id", "")),
+        str(finding.get("file", "")).replace("\\", "/"),
+        re.sub(r"\d+", "#", str(finding.get("message", ""))).strip().lower(),
+    ])
+    return hashlib.sha256(core.encode("utf-8")).hexdigest()[:16]
+
+
+def build_shield_baseline(scan_result: dict[str, Any]) -> dict[str, Any]:
+    """Snapshot current findings as an accepted baseline (JSON-serializable)."""
+    entries = []
+    seen: set[str] = set()
+    for finding in scan_result.get("findings") or []:
+        fp = shield_finding_fingerprint(finding)
+        if fp in seen:
+            continue
+        seen.add(fp)
+        entries.append({"fingerprint": fp, "rule_id": finding.get("rule_id", ""),
+                        "file": finding.get("file", ""), "line": finding.get("line", 0),
+                        "severity": finding.get("severity", "")})
+    entries.sort(key=lambda e: e["fingerprint"])
+    return {"schema_version": SCHEMA_VERSION, "tool": TOOL_NAME,
+            "kind": "shield-baseline", "count": len(entries), "entries": entries}
+
+
+def apply_shield_baseline(
+    scan_result: dict[str, Any],
+    baseline: dict[str, Any],
+    *,
+    fail_under: int = 80,
+) -> dict[str, Any]:
+    """Split findings into baseline-known vs new; verdict gates on NEW only.
+
+    A critical new finding blocks regardless of score (same rule as
+    ``scan_path``). Fixed baseline entries (no longer present) are reported
+    so the baseline can be pruned instead of rotting.
+    """
+    known = {str(e.get("fingerprint")) for e in baseline.get("entries") or []}
+    new_findings, known_findings = [], []
+    present: set[str] = set()
+    for finding in scan_result.get("findings") or []:
+        fp = shield_finding_fingerprint(finding)
+        present.add(fp)
+        (known_findings if fp in known else new_findings).append(
+            {**finding, "fingerprint": fp})
+    files_scanned = int(scan_result.get("files_scanned") or 0) or 1
+    score, verdict, critical = _compute_score_and_verdict(
+        new_findings, fail_under=fail_under, files_scanned=files_scanned)
+    return {
+        "verdict": verdict, "score": score, "fail_under": fail_under,
+        "critical_count": critical,
+        "new_findings": new_findings, "new_count": len(new_findings),
+        "known_findings": known_findings, "known_count": len(known_findings),
+        "fixed_fingerprints": sorted(known - present),
+        "baseline_count": len(known),
+    }
+
+
+def format_shield_github_annotations(scan_result: dict[str, Any]) -> list[str]:
+    """GitHub Actions workflow-command annotations (``::error file=..,line=..::``)."""
+    level = {"critical": "error", "high": "error", "medium": "warning"}
+    out: list[str] = []
+    for finding in scan_result.get("findings") or []:
+        cmd = level.get(str(finding.get("severity", "medium")).lower(), "warning")
+        title = str(finding.get("rule_id", "SHIELD")).replace("\n", " ")
+        message = str(finding.get("message", "")).replace("\n", " ").replace("\r", " ")
+        out.append(
+            f"::{cmd} file={finding.get('file', '<input>')},"
+            f"line={max(1, int(finding.get('line', 1)))},title={title}::{message}")
+    return out

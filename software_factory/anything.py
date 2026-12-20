@@ -28,7 +28,9 @@ import io
 import json
 import math
 import os
+import random
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -2600,3 +2602,263 @@ def scaffold_anything(repo: Path) -> list[Path]:
             path.write_text(content, encoding="utf-8")
             written.append(path)
     return written
+
+
+# ---------------------------------------------------------------------------
+# Fine features (audit A12/A13/A15): clock/RNG pinning, shadow proxy,
+# black-box CLI recorder. Clean-room stdlib; no upstream code copied.
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def pinned_clock_and_rng(
+    *,
+    seed: int = 0,
+    epoch: float = 1_700_000_000.0,
+    tick_s: float = 0.001,
+):
+    """Pin ``time.time``/``time.time_ns`` and the ``random`` module (A12).
+
+    Inside the block, ``time.time()`` returns ``epoch`` plus a deterministic
+    ``tick_s`` increment per call and ``random`` is seeded with ``seed``;
+    both are restored exactly on exit (including the prior RNG state), so
+    differential replays of clock/RNG-sensitive pieces are reproducible.
+    Scope note: code holding its own ``from time import time`` reference or
+    calling ``datetime.now`` directly is not pinned.
+    """
+    if not math.isfinite(epoch):
+        raise ValueError("epoch must be finite")
+    if tick_s < 0:
+        raise ValueError("tick_s must be >= 0")
+    real_time, real_time_ns = time.time, time.time_ns
+    rng_state = random.getstate()
+    calls = {"n": 0}
+
+    def _pinned_time() -> float:
+        value = epoch + calls["n"] * tick_s
+        calls["n"] += 1
+        return value
+
+    def _pinned_time_ns() -> int:
+        return int(_pinned_time() * 1_000_000_000)
+
+    time.time = _pinned_time  # type: ignore[misc]
+    time.time_ns = _pinned_time_ns  # type: ignore[misc]
+    random.seed(seed)
+    try:
+        yield {"seed": seed, "epoch": epoch, "tick_s": tick_s}
+    finally:
+        time.time = real_time  # type: ignore[misc]
+        time.time_ns = real_time_ns  # type: ignore[misc]
+        random.setstate(rng_state)
+
+
+class ShadowProxy:
+    """Strangler-fig shadow wrapper (A13).
+
+    The legacy callable stays authoritative: its return value (or exception)
+    is what the caller sees. The candidate runs on deep-copied arguments,
+    its outcome is compared, and mismatches are recorded for a cutover
+    decision. Candidate exceptions never leak to the caller.
+    """
+
+    def __init__(
+        self,
+        legacy: Callable[..., Any],
+        candidate: Callable[..., Any],
+        *,
+        name: str = "shadow",
+        float_tol: float = DEFAULT_FLOAT_TOL,
+    ) -> None:
+        if not callable(legacy) or not callable(candidate):
+            raise TypeError("legacy and candidate must be callable")
+        self.legacy, self.candidate = legacy, candidate
+        self.name = str(name) or "shadow"
+        self.float_tol = float_tol
+        self.comparisons: list[dict[str, Any]] = []
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        cand_args, cand_kwargs = copy.deepcopy(args), copy.deepcopy(kwargs)
+        cand_result: Any = None
+        cand_exc: BaseException | None = None
+        try:
+            cand_result = self.candidate(*cand_args, **cand_kwargs)
+        except BaseException as exc:  # recorded, never raised to caller
+            cand_exc = exc
+        try:
+            legacy_result = self.legacy(*args, **kwargs)
+        except BaseException as legacy_exc:
+            match = cand_exc is not None and type(cand_exc) is type(legacy_exc)
+            self.comparisons.append({
+                "args": _to_json_safe(list(args)),
+                "kwargs": _to_json_safe(kwargs),
+                "legacy": {"exception": type(legacy_exc).__name__},
+                "candidate": (
+                    {"exception": type(cand_exc).__name__}
+                    if cand_exc is not None
+                    else {"return": _to_json_safe(cand_result)}
+                ),
+                "match": bool(match),
+            })
+            raise
+        if cand_exc is not None:
+            match, cand_view = False, {"exception": type(cand_exc).__name__}
+        else:
+            match = _values_equal(
+                _to_json_safe(legacy_result), _to_json_safe(cand_result),
+                float_tol=self.float_tol,
+            )
+            cand_view = {"return": _to_json_safe(cand_result)}
+        self.comparisons.append({
+            "args": _to_json_safe(list(args)),
+            "kwargs": _to_json_safe(kwargs),
+            "legacy": {"return": _to_json_safe(legacy_result)},
+            "candidate": cand_view,
+            "match": bool(match),
+        })
+        return legacy_result
+
+    def report(self) -> dict[str, Any]:
+        calls = len(self.comparisons)
+        matches = sum(1 for c in self.comparisons if c["match"])
+        return {
+            "name": self.name,
+            "calls": calls,
+            "matches": matches,
+            "mismatches": calls - matches,
+            "match_rate": round(matches / calls, 6) if calls else 0.0,
+            "ready_to_cutover": calls > 0 and matches == calls,
+            "mismatch_details": [c for c in self.comparisons if not c["match"]][:20],
+        }
+
+    def reset(self) -> None:
+        self.comparisons.clear()
+
+
+_BLACK_BOX_OUTPUT_CAP = 8192
+
+
+def _run_black_box_case(
+    command: list[str], case: dict[str, Any], *, timeout_s: float, cwd: str | None
+) -> dict[str, Any]:
+    argv = [str(a) for a in (case.get("argv") or [])]
+    stdin = case.get("stdin")
+    started = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            command + argv,
+            input=None if stdin is None else str(stdin),
+            capture_output=True, text=True, timeout=timeout_s, cwd=cwd,
+            env={"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"},
+            check=False,
+        )
+        exit_code, stdout, stderr, timed_out = (
+            proc.returncode, proc.stdout, proc.stderr, False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        exit_code, timed_out = -1, True
+        stdout = (exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        stderr = (exc.stderr or b"").decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+    return {
+        "name": str(case.get("name") or "case"),
+        "argv": argv,
+        "stdin": None if stdin is None else str(stdin),
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "stdout": stdout[:_BLACK_BOX_OUTPUT_CAP],
+        "stderr": stderr[:_BLACK_BOX_OUTPUT_CAP],
+        "stdout_sha256": _sha256_bytes(stdout.encode("utf-8")),
+        "stderr_sha256": _sha256_bytes(stderr.encode("utf-8")),
+        "duration_ms": round((time.perf_counter() - started) * 1000.0, 3),
+    }
+
+
+def record_black_box(
+    command: list[str] | tuple[str, ...],
+    cases: list[dict[str, Any]],
+    *,
+    timeout_s: float = 10.0,
+    cwd: str | Path | None = None,
+    receipt_key: str | None = None,
+) -> dict[str, Any]:
+    """Record golden traces from a CLI/binary as a black box (A15).
+
+    ``command`` must be an argv list (never a shell string); each case is
+    ``{name, argv, stdin}``. Environment is reduced to PATH/LANG so secrets
+    do not leak into the recorded process. Returns traces plus a signed
+    receipt verifiable with :func:`verify_recording_receipt`.
+    """
+    if isinstance(command, str) or not command:
+        raise ValueError("command must be a non-empty argv list, not a shell string")
+    if not cases:
+        raise ValueError("cases must be non-empty")
+    if timeout_s <= 0:
+        raise ValueError("timeout_s must be > 0")
+    cmd = [str(c) for c in command]
+    traces = [
+        _run_black_box_case(cmd, case, timeout_s=timeout_s,
+                            cwd=None if cwd is None else str(cwd))
+        for case in cases
+    ]
+    payload = {
+        "kind": "black_box",
+        "command": cmd,
+        "traces_count": len(traces),
+        "traces_sha256": _sha256_json(traces),
+    }
+    return {
+        "kind": "black_box",
+        "command": cmd,
+        "traces": traces,
+        "receipt": build_anything_receipt(
+            payload, receipt_type="black_box_recording", receipt_key=receipt_key
+        ),
+    }
+
+
+def verify_black_box(
+    recording: dict[str, Any],
+    candidate_command: list[str] | tuple[str, ...],
+    *,
+    timeout_s: float = 10.0,
+    cwd: str | Path | None = None,
+    receipt_key: str = "",
+) -> dict[str, Any]:
+    """Replay a black-box recording against a candidate binary (A15).
+
+    Default-deny: ``win`` only when the recording receipt verifies and every
+    case reproduces exit code, stdout and stderr exactly.
+    """
+    if isinstance(candidate_command, str) or not candidate_command:
+        raise ValueError("candidate_command must be a non-empty argv list")
+    receipt_ok, receipt_errors = verify_recording_receipt(
+        recording, receipt_key=receipt_key
+    )
+    traces = recording.get("traces") or []
+    results: list[dict[str, Any]] = []
+    for trace in traces:
+        replay = _run_black_box_case(
+            [str(c) for c in candidate_command],
+            {"name": trace.get("name"), "argv": trace.get("argv") or [],
+             "stdin": trace.get("stdin")},
+            timeout_s=timeout_s, cwd=None if cwd is None else str(cwd),
+        )
+        match = (
+            replay["exit_code"] == trace.get("exit_code")
+            and replay["stdout_sha256"] == trace.get("stdout_sha256")
+            and replay["stderr_sha256"] == trace.get("stderr_sha256")
+            and not replay["timed_out"]
+        )
+        results.append({"name": trace.get("name"), "match": bool(match),
+                        "expected_exit_code": trace.get("exit_code"),
+                        "actual_exit_code": replay["exit_code"]})
+    matched = sum(1 for r in results if r["match"])
+    win = receipt_ok and bool(results) and matched == len(results)
+    return {
+        "verdict": "win" if win else "rejected",
+        "receipt_verified": receipt_ok,
+        "receipt_errors": receipt_errors,
+        "cases_total": len(results),
+        "cases_matched": matched,
+        "results": results,
+    }

@@ -3010,3 +3010,101 @@ def demo_scene(out_dir: Path | None = None) -> dict[str, Any]:
         "watertight_3d_count": watertight_3d_count,
         "scenes": scenes,
     }
+
+
+# ---------------------------------------------------------------------------
+# Fine lanes A: citation validation + export (BibTeX / Markdown / JSON).
+# (Citations panel, STL/GLB export, theme + reduced-motion + print CSS
+# already exist above -- not duplicated here.)
+# ---------------------------------------------------------------------------
+
+_DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$")
+_PMID_RE = re.compile(r"^\d{1,9}$")
+
+
+def scene_citations_for(sentence: str) -> list[dict[str, Any]]:
+    """Public accessor: peer-reviewed citations for an anima sentence."""
+    return _anima_citations(sentence)
+
+
+def validate_citations(citations: list[dict[str, Any]]) -> dict[str, Any]:
+    """Structural check: authors/year/journal present, DOI + PMID well-formed."""
+    errors: list[str] = []
+    for idx, cite in enumerate(citations or []):
+        for field_name in ("authors", "year", "journal", "doi", "pmid"):
+            if not cite.get(field_name):
+                errors.append(f"citation {idx}: missing {field_name}")
+        if cite.get("doi") and not _DOI_RE.match(str(cite["doi"])):
+            errors.append(f"citation {idx}: malformed DOI {cite['doi']!r}")
+        if cite.get("pmid") and not _PMID_RE.match(str(cite["pmid"])):
+            errors.append(f"citation {idx}: malformed PMID {cite['pmid']!r}")
+        year = cite.get("year")
+        if year and not (isinstance(year, int) and 1800 <= year <= 2100):
+            errors.append(f"citation {idx}: implausible year {year!r}")
+    return {"ok": not errors, "count": len(citations or []), "errors": errors}
+
+
+def _citation_key(cite: dict[str, Any], idx: int) -> str:
+    first_author = re.sub(r"[^A-Za-z]", "", str(cite.get("authors", "ref")).split(",")[0].split()[0])
+    return f"{first_author.lower()}{cite.get('year', '')}_{idx + 1}"
+
+
+def format_scene_citations(
+    source: "list[dict[str, Any]] | dict[str, Any] | str",
+    *,
+    fmt: str = "markdown",
+) -> str:
+    """Export citations as ``markdown`` | ``bibtex`` | ``json``.
+
+    ``source`` may be a citation list, a ``render_scene`` result dict, or a
+    raw anima sentence. Raises on malformed citations (fail closed) rather
+    than exporting a broken reference.
+    """
+    if isinstance(source, str):
+        citations = _anima_citations(source)
+    elif isinstance(source, dict):
+        citations = list(source.get("citations") or [])
+    else:
+        citations = list(source or [])
+    check = validate_citations(citations)
+    if citations and not check["ok"]:
+        raise ValueError(f"invalid citations: {check['errors']}")
+    fmt = fmt.lower()
+    if fmt == "json":
+        return json.dumps(citations, indent=2, sort_keys=True) + "\n"
+    if fmt == "bibtex":
+        entries = []
+        for idx, cite in enumerate(citations):
+            authors = " and ".join(a.strip() for a in str(cite["authors"]).split(","))
+            entries.append(
+                f"@article{{{_citation_key(cite, idx)},\n"
+                f"  author = {{{authors}}},\n"
+                f"  title = {{{cite.get('title', '')}}},\n"
+                f"  journal = {{{cite['journal']}}},\n"
+                f"  year = {{{cite['year']}}},\n"
+                f"  doi = {{{cite['doi']}}},\n"
+                f"  pmid = {{{cite['pmid']}}}\n}}")
+        return "\n\n".join(entries) + ("\n" if entries else "")
+    if fmt == "markdown":
+        lines = [
+            f"{idx + 1}. {cite['authors']} ({cite['year']}). "
+            f"{cite.get('title', '')} *{cite['journal']}*. "
+            f"DOI: {cite['doi']} · PMID: {cite['pmid']}"
+            for idx, cite in enumerate(citations)
+        ]
+        return "\n".join(lines) + ("\n" if lines else "")
+    raise ValueError(f"unsupported citation format {fmt!r} (markdown|bibtex|json)")
+
+
+def export_scene_citations(
+    source: "list[dict[str, Any]] | dict[str, Any] | str",
+    path: Path | str,
+    *,
+    fmt: str = "",
+) -> Path:
+    """Write citations to ``path``; format inferred from suffix when omitted."""
+    out = Path(path)
+    resolved = fmt or {".bib": "bibtex", ".json": "json"}.get(out.suffix.lower(), "markdown")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(format_scene_citations(source, fmt=resolved), encoding="utf-8")
+    return out

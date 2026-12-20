@@ -3364,3 +3364,207 @@ def sha256_file(path: Path | str, *, chunk_size: int = 1024 * 1024) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Fine features wave 2 (4DAnyone F11/F14/F17/F27/F32)
+# Clean-room stdlib; Apache-2.0 attribution in module docstring preserved.
+# Excluded upstream parts (GVHMR/Sapiens2/Wan LoRA/SMPL-X) not used.
+# ---------------------------------------------------------------------------
+
+CANONICAL_FPS: tuple[Fraction,...]=tuple(Fraction(a,b) for a,b in
+    ((12,1),(15,1),(24000,1001),(24,1),(25,1),(30000,1001),(30,1),(48,1),(50,1),(60000,1001),(60,1)))
+
+def choose_canonical_fps(timestamps,*,candidates=CANONICAL_FPS):
+    """F11: PTS-aware rational CFR clock selection.
+
+    Scores each candidate by mean absolute deviation of frame PTS from the
+    ideal CFR grid anchored at first PTS (duplicates/drops counted via
+    nearest grid index collisions/gaps). Returns best Fraction + report.
+    """
+    pts=[Fraction(str(t)).limit_denominator(10**6) if not isinstance(t,Fraction) else t for t in timestamps]
+    if len(pts)<2: raise MultiviewContractError("need >=2 timestamps")
+    if any(pts[i+1]<=pts[i] for i in range(len(pts)-1)): raise MultiviewContractError("timestamps must strictly increase")
+    best=None
+    for fps in candidates:
+        fps=Fraction(fps)
+        if fps<=0: continue
+        idx=[round(float((t-pts[0])*fps)) for t in pts]
+        err=sum(abs(float(t-pts[0])-i/float(fps)) for t,i in zip(pts,idx))/len(pts)
+        dups=len(idx)-len(set(idx)); gaps=(idx[-1]+1)-len(set(idx)) if idx else 0
+        score=err+ (dups+gaps)/float(fps)/max(len(pts),1)
+        rec={"fps":fps,"fps_float":float(fps),"mean_abs_error_s":err,"duplicate_slots":dups,
+             "dropped_slots":max(gaps,0),"frame_count":len(pts),
+             "duration_s":float(pts[-1]-pts[0]),"score":score}
+        if best is None or score<best["score"]: best=rec
+    if best is None: raise MultiviewContractError("no positive fps candidates")
+    return best
+
+# Rattle-own skeleton topology (not Sapiens2/Goliath/MHR schema)
+RATTLE_SKELETON_BONES: tuple[tuple[str,str],...]=(
+    ("pelvis","spine"),("spine","chest"),("chest","neck"),("neck","head"),
+    ("chest","shoulder_l"),("shoulder_l","elbow_l"),("elbow_l","wrist_l"),
+    ("chest","shoulder_r"),("shoulder_r","elbow_r"),("elbow_r","wrist_r"),
+    ("pelvis","hip_l"),("hip_l","knee_l"),("knee_l","ankle_l"),
+    ("pelvis","hip_r"),("hip_r","knee_r"),("knee_r","ankle_r"))
+
+def render_skeleton_2d(joints,width,height,*,bones=RATTLE_SKELETON_BONES,thickness=2):
+    """F14: depth-aware 2D skeleton raster -> RGBA bytearray.
+
+    joints: name -> (x_px,y_px[,depth]); nearer (smaller depth) drawn brighter
+    and last (painter's order far-to-near).
+    """
+    if width<=0 or height<=0 or thickness<1: raise MultiviewContractError("bad canvas/thickness")
+    buf=bytearray(width*height*4)
+    segs=[]
+    for a,b in bones:
+        if a not in joints or b not in joints: continue
+        ja,jb=joints[a],joints[b]
+        depth=0.5*((ja[2] if len(ja)>2 else 1.0)+(jb[2] if len(jb)>2 else 1.0))
+        segs.append((depth,ja,jb))
+    if not segs: raise MultiviewContractError("no drawable bones (joint names mismatch)")
+    dmin=min(s[0] for s in segs); dmax=max(s[0] for s in segs); span=max(dmax-dmin,1e-9)
+    for depth,ja,jb in sorted(segs,key=lambda s:-s[0]):
+        bright=int(120+135*(1-(depth-dmin)/span))
+        steps=max(2,int(math.hypot(jb[0]-ja[0],jb[1]-ja[1])*2))
+        for i in range(steps+1):
+            x=ja[0]+(jb[0]-ja[0])*i/steps; y=ja[1]+(jb[1]-ja[1])*i/steps
+            for dy in range(thickness):
+                for dx in range(thickness):
+                    px,py=int(round(x))+dx,int(round(y))+dy
+                    if 0<=px<width and 0<=py<height:
+                        o=(py*width+px)*4; buf[o:o+4]=bytes((bright,bright//2,255-bright,255))
+    for j in joints.values():
+        px,py=int(round(j[0])),int(round(j[1]))
+        if 0<=px<width and 0<=py<height:
+            o=(py*width+px)*4; buf[o:o+4]=bytes((255,255,255,255))
+    return buf
+
+def estimate_body_height(joints):
+    """F14: height from limb-ratio chain ankle->knee->hip->pelvis->...->head.
+
+    Works on 2D or 3D joints (same units as input); averages left/right legs,
+    adds head radius proxy = 0.5*neck-head segment. Falls back to y/z extent.
+    """
+    def dist(a,b):
+        ja,jb=joints[a],joints[b]
+        return math.sqrt(sum((float(ja[i])-float(jb[i]))**2 for i in range(min(len(ja),len(jb)))))
+    chains=[]
+    for side in ("l","r"):
+        names=[f"ankle_{side}",f"knee_{side}",f"hip_{side}","pelvis","spine","chest","neck","head"]
+        if all(n in joints for n in names):
+            chains.append(sum(dist(names[i],names[i+1]) for i in range(len(names)-1))
+                          +0.5*dist("neck","head"))
+    if chains: return sum(chains)/len(chains)
+    if not joints: raise MultiviewContractError("joints empty")
+    axis=2 if all(len(j)>2 for j in joints.values()) else 1
+    vals=[float(j[axis]) for j in joints.values()]
+    return max(vals)-min(vals)
+
+RUN_REQUEST_SCHEMA="rattle-run-request/1"
+def _run_request_payload(source,references,view_plan,options):
+    refs=normalize_reference_paths(source,references)
+    plan=view_plan.to_dict() if hasattr(view_plan,"to_dict") else dict(view_plan or {})
+    return {"schema":RUN_REQUEST_SCHEMA,"source":str(Path(source).expanduser().resolve()),
+            "references":[str(p) for p in refs],"view_plan":plan,"options":dict(options or {})}
+def save_run_request(output_dir,source,*,references=None,view_plan=None,options=None):
+    """F17: persist run_request.json; forward-only (identical ok, differing refused)."""
+    dst=Path(output_dir); dst.mkdir(parents=True,exist_ok=True)
+    payload=_run_request_payload(source,references,view_plan,options)
+    path=dst/"run_request.json"
+    if path.exists():
+        existing=json.loads(path.read_text(encoding="utf-8"))
+        if existing!=payload: raise MultiviewContractError("run_request.json already exists with different request (forward-only)")
+        return path
+    write_json_atomic(path,payload); return path
+def read_run_request(output_dir):
+    path=Path(output_dir)/"run_request.json"
+    if not path.is_file(): raise MultiviewContractError(f"missing run_request.json in {output_dir}")
+    payload=json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload,Mapping) or payload.get("schema")!=RUN_REQUEST_SCHEMA:
+        raise MultiviewContractError("invalid run_request schema")
+    # re-validate references against source (dedup/count rules)
+    normalize_reference_paths(payload["source"],payload.get("references") or [])
+    return dict(payload)
+
+class OutputDirectory:
+    """F17: forward-only output dir bound to one run request."""
+    def __init__(self,path,source,**kw):
+        self.path=Path(path); self.request_path=save_run_request(self.path,source,**kw)
+        self.request=read_run_request(self.path)
+    def product_path(self,name):
+        p=(self.path/name).resolve()
+        if self.path.resolve() not in p.parents and p!=self.path.resolve():
+            raise MultiviewContractError("product path escapes output directory")
+        return p
+
+def initialize_from_hull(points,*,previous_points=None,k=4,dt=1.0,opacity=0.1):
+    """F27: per-point Gaussian init: kNN scale + nearest-prev velocity."""
+    pts=[tuple(float(c) for c in p) for p in points]
+    if not pts or any(len(p)!=3 for p in pts): raise MultiviewContractError("points must be non-empty Vec3 list")
+    if k<1 or dt<=0 or not 0<opacity<1: raise MultiviewContractError("bad k/dt/opacity")
+    prev=[tuple(float(c) for c in p) for p in (previous_points or [])]
+    out=[]
+    for i,p in enumerate(pts):
+        dists=sorted(math.dist(p,q) for j,q in enumerate(pts) if j!=i)
+        neigh=dists[:k]
+        scale=(sum(neigh)/len(neigh)) if neigh else 0.01
+        scale=max(scale,1e-4)
+        vel=(0.0,0.0,0.0)
+        if prev:
+            q=min(prev,key=lambda q:math.dist(p,q))
+            vel=tuple((p[a]-q[a])/dt for a in range(3))
+        out.append({"position":p,"scale":scale,"log_scale":math.log(scale),
+                    "velocity":vel,"opacity":opacity,"rotation_xyzw":(0.0,0.0,0.0,1.0)})
+    return out
+
+class PipelineLifecycle:
+    """F32: resumable pipeline with .restart.json source-identity guard.
+
+    begin() creates/validates restart marker; checkpoint(stage) records
+    progress; resume with different source fingerprint is refused;
+    cleanup_products() removes only named products inside the dir;
+    complete() removes the marker.
+    """
+    STAGES=("capture","carve","train","export")
+    def __init__(self,output_dir,source_fingerprint):
+        if not str(source_fingerprint).strip(): raise MultiviewContractError("source_fingerprint required")
+        self.dir=Path(output_dir); self.fingerprint=str(source_fingerprint)
+        self.marker=self.dir/".restart.json"; self.state=None
+    def begin(self):
+        self.dir.mkdir(parents=True,exist_ok=True)
+        if self.marker.exists():
+            data=json.loads(self.marker.read_text(encoding="utf-8"))
+            if data.get("source_fingerprint")!=self.fingerprint:
+                raise MultiviewContractError(".restart.json source identity mismatch; refusing resume")
+            self.state=data; return dict(data)
+        self.state={"source_fingerprint":self.fingerprint,"completed_stages":[],"products":[]}
+        write_json_atomic(self.marker,self.state); return dict(self.state)
+    def checkpoint(self,stage,*,products=()):
+        if self.state is None: self.begin()
+        if stage not in self.STAGES: raise MultiviewContractError(f"unknown stage {stage!r}")
+        if stage not in self.state["completed_stages"]: self.state["completed_stages"].append(stage)
+        for prod in products:
+            name=str(prod)
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                raise MultiviewContractError("product must be relative inside output dir")
+            if name not in self.state["products"]: self.state["products"].append(name)
+        write_json_atomic(self.marker,self.state); return dict(self.state)
+    def next_stage(self):
+        if self.state is None: self.begin()
+        for s in self.STAGES:
+            if s not in self.state["completed_stages"]: return s
+        return None
+    def cleanup_products(self):
+        if self.state is None: self.begin()
+        removed=[]
+        for name in list(self.state["products"]):
+            p=(self.dir/name).resolve()
+            if self.dir.resolve() not in p.parents: raise MultiviewContractError("product escapes output dir")
+            if p.is_dir(): shutil.rmtree(p); removed.append(name)
+            elif p.exists(): p.unlink(); removed.append(name)
+        self.state["products"]=[]; write_json_atomic(self.marker,self.state)
+        return removed
+    def complete(self):
+        if self.next_stage() is not None: raise MultiviewContractError("cannot complete: stages remain")
+        self.marker.unlink(missing_ok=True); self.state=None

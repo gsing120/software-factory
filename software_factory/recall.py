@@ -852,3 +852,179 @@ def recall_context(
                 touched.add(src)
                 attention_ledger.touch(src, turn=current_turn)
     return "\n".join(lines), kept
+
+
+# ---------------------------------------------------------------------------
+# Fine lanes A: namespaces / multi-index (R9) + loopback HTTP server (R10)
+# ---------------------------------------------------------------------------
+
+class RecallNamespaces:
+    """Named collection of independent ``RecallIndex`` instances.
+
+    Each namespace keeps its own corpus/IDF; ``query_all`` merges hits across
+    namespaces (tagged with ``namespace``) sorted by score.
+    """
+
+    def __init__(self) -> None:
+        self._indexes: dict[str, RecallIndex] = {}
+
+    def create(self, name: str, **index_kwargs: Any) -> RecallIndex:
+        if not name or not str(name).strip():
+            raise ValueError("namespace name must be non-empty")
+        if name not in self._indexes:
+            self._indexes[name] = RecallIndex(**index_kwargs)
+        return self._indexes[name]
+
+    def get(self, name: str) -> RecallIndex:
+        if name not in self._indexes:
+            raise KeyError(f"unknown recall namespace: {name!r}")
+        return self._indexes[name]
+
+    def delete(self, name: str) -> bool:
+        return self._indexes.pop(name, None) is not None
+
+    def names(self) -> list[str]:
+        return sorted(self._indexes)
+
+    def upsert(self, namespace: str, doc_id: str, source: str, text: str,
+               metadata: dict[str, Any] | None = None) -> int:
+        return self.create(namespace).upsert_doc(doc_id, source, text, metadata=metadata)
+
+    def query(self, namespace: str, text: str, **kwargs: Any) -> dict[str, Any]:
+        result = self.get(namespace).query(text, **kwargs)
+        result["namespace"] = namespace
+        return result
+
+    def query_all(self, text: str, *, top_k: int = 5, **kwargs: Any) -> dict[str, Any]:
+        hits: list[dict[str, Any]] = []
+        chunks = 0
+        for name in self.names():
+            result = self._indexes[name].query(text, top_k=top_k, **kwargs)
+            chunks += int(result.get("corpus_chunks", 0))
+            hits.extend({**hit, "namespace": name} for hit in result.get("hits", []))
+        hits.sort(key=lambda h: (-float(h.get("score", 0.0)), h["namespace"], h.get("source", "")))
+        return {"query": text, "hits": hits[:top_k], "corpus_chunks": chunks,
+                "namespaces": self.names()}
+
+    def save_all(self, path: Path | str) -> Path:
+        out = Path(path); out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"schema_version": RECALL_SCHEMA_VERSION, "namespaces": {}}
+        for name, index in sorted(self._indexes.items()):
+            payload["namespaces"][name] = {
+                "k1": index.k1, "b": index.b, "alpha": index.alpha,
+                "chunks": [{"doc_id": c.get("doc_id", c["source"]), "source": c["source"],
+                            "text": c["text"], "tokens": c["tokens"],
+                            "metadata": c.get("metadata") or {}} for c in index.chunks],
+            }
+        out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return out
+
+    @classmethod
+    def load_all(cls, path: Path | str) -> "RecallNamespaces":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        manager = cls()
+        for name, spec in (data.get("namespaces") or {}).items():
+            index = manager.create(name, k1=float(spec.get("k1", 1.5)),
+                                   b=float(spec.get("b", 0.75)),
+                                   alpha=float(spec.get("alpha", 0.5)))
+            for item in spec.get("chunks", []):
+                index.chunks.append({
+                    "doc_id": item.get("doc_id", item["source"]), "source": item["source"],
+                    "text": item["text"],
+                    "tokens": list(item.get("tokens") or _tokens(item.get("text", ""))),
+                    "metadata": dict(item.get("metadata") or {}),
+                })
+            index.build()
+        return manager
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def make_recall_http_server(
+    store: "RecallIndex | RecallNamespaces",
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    default_namespace: str = "default",
+):
+    """Loopback-only stdlib HTTP search server (optional, never auto-started).
+
+    Endpoints: ``GET /health``, ``GET /namespaces``,
+    ``POST /query`` and ``POST /v1/search`` with
+    ``{query, namespace?, top_k?, filters?, min_score?}``,
+    ``POST /upsert`` with ``{namespace?, doc_id, source, text, metadata?}``.
+    Refuses non-loopback binds. Returns a ``ThreadingHTTPServer`` the caller
+    runs (``serve_forever`` in a thread) and shuts down; port 0 = ephemeral.
+    """
+    import http.server
+
+    if host not in _LOOPBACK_HOSTS:
+        raise ValueError(f"recall HTTP server is loopback-only, refused host {host!r}")
+    manager = store if isinstance(store, RecallNamespaces) else None
+    if manager is None:
+        manager = RecallNamespaces()
+        manager._indexes[default_namespace] = store  # same process, shared index
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:  # keep test/CLI output clean
+            pass
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 1_000_000:
+                raise ValueError("request body must be 1..1000000 bytes")
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("request body must be a JSON object")
+            return data
+
+        def do_GET(self) -> None:  # noqa: N802 (stdlib handler name)
+            if self.path in ("/health", "/"):
+                self._send(200, {"ok": True, "tool": RECALL_TOOL_NAME,
+                                 "namespaces": manager.names()})
+            elif self.path == "/namespaces":
+                self._send(200, {"namespaces": manager.names()})
+            else:
+                self._send(404, {"error": f"unknown path {self.path}"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            try:
+                data = self._body()
+                namespace = str(data.get("namespace") or default_namespace)
+                if self.path in ("/query", "/v1/search"):
+                    query_text = str(data.get("query") or data.get("text") or "")
+                    if not query_text.strip():
+                        raise ValueError("query must be non-empty")
+                    if namespace == "*":
+                        result = manager.query_all(
+                            query_text, top_k=int(data.get("top_k", 5)),
+                            filters=data.get("filters"),
+                            min_score=float(data.get("min_score", 0.0)))
+                    else:
+                        result = manager.query(
+                            namespace, query_text, top_k=int(data.get("top_k", 5)),
+                            filters=data.get("filters"),
+                            min_score=float(data.get("min_score", 0.0)))
+                    self._send(200, result)
+                elif self.path == "/upsert":
+                    added = manager.upsert(
+                        namespace, str(data["doc_id"]), str(data.get("source") or data["doc_id"]),
+                        str(data["text"]), metadata=data.get("metadata"))
+                    self._send(200, {"namespace": namespace, "chunks_added": added})
+                else:
+                    self._send(404, {"error": f"unknown path {self.path}"})
+            except KeyError as exc:
+                self._send(404, {"error": str(exc)})
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                self._send(400, {"error": str(exc)})
+
+    return http.server.ThreadingHTTPServer((host, port), _Handler)

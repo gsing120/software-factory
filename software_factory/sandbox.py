@@ -2543,6 +2543,166 @@ __all__ = [
     "rattle_sandbox_readme",
     "rattle_sandbox_rt_source",
     "run_in_sandbox",
+    "plan_sandbox_policy",
     "scaffold_sandbox",
     "verify_sandbox_receipt",
+    "verify_sandbox_run_report",
+    "verify_workspace_manifest",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Fine features (audit SB14): sandbox verify helpers. Clean-room stdlib.
+# ---------------------------------------------------------------------------
+
+
+def verify_workspace_manifest(
+    root: Path | str, expected_manifest: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Verify a workspace tree against an expected SHA-256 manifest (SB14).
+
+    Reports missing/extra/changed files and symlink escapes; ``ok`` only
+    when the tree matches the manifest exactly. Read-only.
+    """
+    if not isinstance(expected_manifest, dict):
+        raise TypeError("expected_manifest must be a dict")
+    actual = _snapshot_manifest(Path(root))
+    missing = sorted(set(expected_manifest) - set(actual))
+    extra = sorted(set(actual) - set(expected_manifest))
+    changed: list[dict[str, Any]] = []
+    for rel in sorted(set(actual) & set(expected_manifest)):
+        exp, act = expected_manifest[rel], actual[rel]
+        if not isinstance(exp, dict) or exp.get("sha256") != act.get("sha256") \
+                or exp.get("type", "file") != act.get("type", "file"):
+            changed.append({
+                "path": rel,
+                "expected_sha256": exp.get("sha256") if isinstance(exp, dict) else None,
+                "actual_sha256": act.get("sha256"),
+            })
+    symlink_escapes = sorted(
+        rel for rel, entry in actual.items()
+        if entry.get("type") == "symlink" and entry.get("escapes_root")
+    )
+    ok = not (missing or extra or changed or symlink_escapes)
+    return {
+        "ok": ok,
+        "root": str(root),
+        "files_checked": len(expected_manifest),
+        "missing": missing,
+        "extra": extra,
+        "changed": changed,
+        "symlink_escapes": symlink_escapes,
+    }
+
+
+def verify_sandbox_run_report(
+    report: dict[str, Any], *, signing_key: str = ""
+) -> dict[str, Any]:
+    """Composite offline verification of a ``run_in_sandbox`` report (SB14).
+
+    Re-verifies the receipt AND recomputes the verdict from the report's own
+    fields, so a forged ``verdict="win"`` (or a receipt that no longer
+    matches the claimed outcome) is rejected even if each piece alone
+    looks plausible. Default-deny on missing fields.
+    """
+    errors: list[str] = []
+    if not isinstance(report, dict):
+        return {"ok": False, "errors": ["report must be a dict"],
+                "receipt_verified": False, "recomputed_verdict": None}
+    receipt = report.get("receipt")
+    if isinstance(receipt, dict):
+        receipt_ok, receipt_errors = verify_sandbox_receipt(
+            receipt, signing_key=signing_key)
+        errors.extend(f"receipt: {e}" for e in receipt_errors)
+        payload = receipt.get("payload") or {}
+        for field_name in ("exit_code", "timed_out", "verdict"):
+            if field_name in payload and payload[field_name] != report.get(field_name):
+                errors.append(
+                    f"report {field_name}={report.get(field_name)!r} does not "
+                    f"match receipt payload {payload[field_name]!r}")
+    else:
+        receipt_ok = False
+        errors.append("missing receipt dict")
+    violations = report.get("effects_violations")
+    if not isinstance(violations, list):
+        violations = []
+        errors.append("missing effects_violations list")
+    sealed = report.get("sealed_violations")
+    if not isinstance(sealed, list):
+        sealed = []
+        errors.append("missing sealed_violations list")
+    recomputed, reasons = evaluate_sandbox_verdict(
+        exit_code=int(report.get("exit_code", -1)),
+        timed_out=bool(report.get("timed_out", True)),
+        effects_violations=violations,
+        sealed_violations=[str(s) for s in sealed],
+        secrets_stripped=bool(report.get("secrets_stripped", False)),
+        receipt_verified=receipt_ok,
+    )
+    claimed = report.get("verdict")
+    if claimed != recomputed:
+        errors.append(
+            f"claimed verdict {claimed!r} != recomputed verdict {recomputed!r} "
+            f"({'; '.join(reasons) or 'no failure reasons'})")
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "receipt_verified": receipt_ok,
+        "claimed_verdict": claimed,
+        "recomputed_verdict": recomputed,
+        "reasons": reasons,
+    }
+
+
+def plan_sandbox_policy(
+    command: str | Sequence[str],
+    *,
+    effects: EffectsContract | None = None,
+    limits: ResourceLimits | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Dry-run verify a sandbox policy without executing anything (SB14).
+
+    Validates the effects contract and resource limits, previews exactly
+    which environment keys would be stripped, the planned rlimits and the
+    isolation capabilities, and surfaces risk warnings (open network,
+    subprocess allowed, writable workspace) before a real run is approved.
+    """
+    eff = effects or EffectsContract()
+    lim = limits or ResourceLimits()
+    errors = list(eff.validate()) + list(lim.validate())
+    argv = [command] if isinstance(command, str) else [str(c) for c in command]
+    if not argv or not argv[0].strip():
+        errors.append("command must be non-empty")
+    with tempfile.TemporaryDirectory(prefix="sf-sandbox-plan-") as tmp:
+        clean_env, stripped_keys, secrets_ok = build_sandbox_env(
+            eff, sandbox_tmp=Path(tmp), base_env=base_env)
+    warnings: list[str] = []
+    if eff.network == "allow":
+        warnings.append("network='allow' permits unrestricted egress")
+    if eff.effective_allow_subprocess:
+        warnings.append("subprocess execution is allowed inside the sandbox")
+    if eff.filesystem == "workspace":
+        warnings.append("filesystem='workspace' permits writes anywhere in the workspace")
+    if not eff.sealed_files:
+        warnings.append("no sealed_files configured; tamper check covers nothing")
+    if not secrets_ok:
+        errors.append("secret-like env keys would survive sanitization")
+    caps = detect_isolation_capabilities()
+    if eff.network == "none" and not caps.get("unshare_user_net"):
+        warnings.append(
+            "unshare user+net namespace unavailable; network denial relies "
+            "on the audit-hook guard only")
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "command": argv,
+        "effects_contract": eff.to_dict(),
+        "limits": lim.to_dict(),
+        "planned_rlimits": _planned_rlimits(lim),
+        "env_keys_kept": sorted(clean_env.keys()),
+        "env_keys_stripped": stripped_keys,
+        "secrets_stripped": secrets_ok,
+        "capabilities": caps,
+    }
