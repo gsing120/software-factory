@@ -14,6 +14,7 @@ Surveyed from `skills.sh` and upstream GitHub repositories on **2026-12-20**. Al
 | `gastownhall-beads` | `gastownhall/beads` (`internal/templates/skills/beads/`) | 2.3K | 100/100 clean | Persistent DAG task ledger surviving crashes and restarts |
 | `icm-architect` | `RinDig/icm-architect` (`main`, MIT) | 641 | 100/100 clean (zero telemetry/beacons) | Interpretable Context Methodology (L0–L4 hierarchy, numbered stages, `CONTEXT.md` contracts, check-gated `check.md`, walk test) fine-tuned for Rattle (`icm-rattle` spine) |
 | `fast-anything` | `EL4CTEO/fast-anything` (`skills/fast-anything/`, MIT/Apache-2.0) | 255 | 100/100 clean | Profile real command, private-copy fix, identical-output + noise-clear verification; converted to Rattle Fastlane harness (`sf fast`, `.rt` verdict core), no upstream code copied |
+| `sculta` | `wrong-nebula/sculta` (`SKILL.md`, GPL-3.0) | n/a (33,330 repo stars Dec 20, 2026) | 100/100 clean | Agent-first 3D pipe DSL (`box \| bevel \| shell`), watertight contract; converted to independent MIT Rattle Mesh lane (`sf model`, `.rt` verdict core), Sculta kept as optional external engine only, no upstream code copied |
 
 ## Top 20 Researched Skills (Including Related Patterns)
 

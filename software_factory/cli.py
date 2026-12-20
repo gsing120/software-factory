@@ -25,6 +25,15 @@ from .fastlane import benchmark_commands, demo_fastlane, plan_fastlane, scan_rep
 from .gates import verify_receipt_file
 from .intake import fetch_github_issues, parse_markdown_spec
 from .ledger import FactoryLedger, validate_dag
+from .mesh import (
+    check_mesh_contract,
+    demo_mesh,
+    eval_pipe,
+    export_obj,
+    export_stl,
+    model_doctor,
+    scaffold_mesh,
+)
 from .models import FactoryState, WorkOrder
 from .runners import AgentRunner, AgyRunner, CommandRunner, MockRunner
 from .spine import audit_spine, scaffold_spine
@@ -272,6 +281,56 @@ def _cmd_fast(args: argparse.Namespace) -> int:
           f"Fastlane demo ({result['demo']}): {v['verdict']} {v['speedup']:.2f}x, "
           f"output_same={v['output_same']}, {v['before_median_s']*1000:.1f}ms -> {v['after_median_s']*1000:.1f}ms")
     return 0 if v["verdict"] == "win" else 1
+
+
+def _cmd_model(args: argparse.Namespace) -> int:
+    """Rattle Mesh lane: agent-first 3D modeling under a Rattle contract."""
+    if args.model_cmd == "doctor":
+        report = model_doctor()
+        print(json.dumps(report, indent=2) if args.json else
+              f"Built-in: {report['built_in']}\nExternal engine: {report['external_engine']}\n"
+              f"sculta binary: {report['sculta_binary'] or 'not installed'}\nRoute: {report['route']}")
+        return 0
+    if args.model_cmd == "demo":
+        result = demo_mesh()
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            for label, pipe, check in (
+                ("Flange", result["pipe"], result["flange"]),
+                ("Container", result["container_pipe"], result["container"]),
+            ):
+                stats = check["stats"]
+                print(f"{label}: {pipe} -> {check['verdict']} | watertight={stats['watertight']} "
+                      f"volume={stats['volume']} triangles={stats['triangles']} bbox={stats['bbox']}")
+        ok = result["flange"]["verdict"] == "win" and result["container"]["verdict"] == "win"
+        return 0 if ok else 1
+    if args.model_cmd == "plan":
+        written = scaffold_mesh(Path(args.repo))
+        print(json.dumps({"scaffolded": [str(p) for p in written]}, indent=2) if args.json else
+              f"Rattle Mesh plan: scaffolded {[str(p) for p in written] or 'already current'}")
+        return 0
+    # eval
+    try:
+        mesh = eval_pipe(args.pipe)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    check = check_mesh_contract(mesh, max_triangles=args.max_triangles)
+    exported = None
+    if args.out and check["verdict"] == "win":
+        out = Path(args.out)
+        exported = str(export_obj(mesh, out) if out.suffix.lower() == ".obj" else export_stl(mesh, out))
+    result = {"pipe": args.pipe, **check, "exported": exported}
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        stats = check["stats"]
+        print(f"Rattle Mesh: {args.pipe} -> {check['verdict']} | watertight={stats['watertight']} "
+              f"volume={stats['volume']} triangles={stats['triangles']} bbox={stats['bbox']}"
+              + (f" | exported {exported}" if exported else "")
+              + (f" | {'; '.join(check['reasons'])}" if check["reasons"] else ""))
+    return 0 if check["verdict"] == "win" else 1
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -677,6 +736,22 @@ def build_parser() -> argparse.ArgumentParser:
     pf_demo.add_argument("--repo", default=".")
     pf_demo.add_argument("--json", action="store_true")
     p_fast.set_defaults(func=_cmd_fast)
+
+    p_model = sub.add_parser("model", help="Rattle Mesh: agent-first 3D modeling lane (Sculta-style pipe DSL)")
+    model_sub = p_model.add_subparsers(dest="model_cmd", required=True)
+    pm_eval = model_sub.add_parser("eval", help="Evaluate a pipe line, e.g. 'box(4,2,0.4) | bevel(0.08)', check contract, export STL/OBJ")
+    pm_eval.add_argument("pipe")
+    pm_eval.add_argument("--out", default="", help="Export path (.stl or .obj); only written on a win verdict")
+    pm_eval.add_argument("--max-triangles", type=int, default=200_000)
+    pm_eval.add_argument("--json", action="store_true")
+    pm_demo = model_sub.add_parser("demo", help="One-click flange + container proof under contract")
+    pm_demo.add_argument("--json", action="store_true")
+    pm_plan = model_sub.add_parser("plan", help="Scaffold Rattle mesh contract + .rt verdict core into a repo")
+    pm_plan.add_argument("--repo", default=".")
+    pm_plan.add_argument("--json", action="store_true")
+    pm_doc = model_sub.add_parser("doctor", help="Show built-in lane vs external Sculta engine routing")
+    pm_doc.add_argument("--json", action="store_true")
+    p_model.set_defaults(func=_cmd_model)
 
     p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
     p_demo.add_argument("--dir", default="")

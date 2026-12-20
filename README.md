@@ -11,6 +11,7 @@ Open-source, zero-dependency Python 3.11+ autonomous **software factory** synthe
 - **ICM Architect Spine (`icm-rattle`)**: synthesizes [`RinDig/icm-architect`](https://github.com/RinDig/icm-architect) (arXiv:2603.16021) fine-tuned for Rattle (`01_contracts` → `02_falsify` → `03_implement` → `04_verify` → `05_certify`), enforcing ≤ 60-line `AGENTS.md`, vendor pointers (`CLAUDE.md`, `GEMINI.md`), ≤ 8,000-token stage context loads, `output/check.md` gates, and an automated 7-check Walk Test (`sf spine audit`).
 - **One-Click Blueprints (`sf build`)**: builds the interactive [`rattle-arena`](https://github.com/gsing120/rattle-arena) killer demo end to end through the real `FactoryEngine` (git worktrees, escalation, Rattle contract guard, sealed hashes, cold review, signed receipts).
 - **Rattle Fastlane (`sf fast`)**: contract-first performance optimization harness converted from the Fast Anything workflow and written around Rattle — hotspot scan (12+ languages), `contracts/fast-anything.md`, verdict core in Rattle (`rattle-fastlane/src/lib.rt`), interleaved A/B verification where a win requires byte-identical output, >= 1.10x speedup clear of noise, and memory <= 1.25x. See [docs/FASTLANE-RATTLE.md](docs/FASTLANE-RATTLE.md).
+- **Rattle Mesh (`sf model`)**: agent-first 3D modeling lane converted from the Sculta pipe-DSL idea and written around Rattle — one line like `box(4, 2, 0.4) | bevel(0.08)` or `box(3, 2, 1.5) | shell(0.12)` produces a watertight, contract-checked mesh with deterministic STL/OBJ export; CSG routes to the external Sculta engine (GPL-3.0, never bundled). See [docs/MESH-RATTLE.md](docs/MESH-RATTLE.md).
 
 ## Features
 
@@ -46,6 +47,11 @@ sf fast scan --repo .
 sf fast plan --repo .
 sf fast verify --repo . --before "python3 slow.py" --after "python3 fast.py"
 
+# Rattle Mesh: agent-first 3D modeling under contract (watertight or no export)
+sf model demo
+sf model eval 'box(4, 2, 0.4) | bevel(0.08)' --out flange.stl
+sf model doctor
+
 # Run the zero-token end-to-end demo (real git repo + Helium -> Carbon escalation + signed receipts)
 sf demo
 
@@ -72,6 +78,7 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 | `sf spine init\|audit` | Scaffold an ICM Architect spine (`icm` / `icm-rattle`) or run the 7-check Walk Test (0–100) |
 | `sf build <target>` | One-click build a built-in blueprint (`rattle-arena`) or `spec.md` with ICM spine & receipts |
 | `sf fast scan\|plan\|verify\|demo` | Rattle Fastlane performance harness: hotspot scan, Rattle contract + `.rt` scaffold, A/B equivalence/noise/memory verdict |
+| `sf model eval\|demo\|plan\|doctor` | Rattle Mesh 3D lane: pipe DSL, watertight contract check, STL/OBJ export, Sculta engine routing |
 | `sf doctor` | Score repository readiness 0–100 (plus optional `spine_score`) with actionable fixes |
 | `sf models` | Print routing table (`--preset antigravity\|hybrid-claude\|claude`) |
 | `sf plan <spec.md>` | Decompose a spec into a validated DAG (`--offline` uses deterministic markdown parser) |
@@ -86,6 +93,7 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 - [Top 20 Open-Source Software Factories & Synthesis](docs/TOP-20-FACTORIES.md)
 - [Skills Catalog (Installed & Rejected)](docs/SKILLS-CATALOG.md)
 - [Architecture & Token Economics](docs/ARCHITECTURE.md)
+- [Rattle Fastlane](docs/FASTLANE-RATTLE.md) · [Rattle Mesh](docs/MESH-RATTLE.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## Tests
