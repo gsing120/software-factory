@@ -12,11 +12,13 @@ from software_factory.anything import (
     BUNDLED_LEGACY_INVOICE_SOURCE,
     BUNDLED_LEGACY_MODULE_SOURCE,
     MigrationSession,
+    analyze_worth_it,
     demo_anything,
     extract_anything_contract,
     load_recording,
     migration_is_complete,
     piece_differential_is_win,
+    record_from_unittest,
     record_module,
     recording_is_valid,
     scaffold_anything,
@@ -407,6 +409,210 @@ class TestMigrationSessionAndDemo(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent
         repo_guard = check_rattle_contracts(repo_root)
         self.assertTrue(repo_guard.passed, repo_guard.output_tail)
+
+
+class TestAnythingFineFeatures(unittest.TestCase):
+    def test_migration_session_enforces_leaf_first_dependency_order(self) -> None:
+        source = (
+            "def leaf_a(x: int) -> int:\n"
+            "    return x + 1\n\n"
+            "def leaf_b(x: int) -> int:\n"
+            "    return x * 2\n\n"
+            "def caller(x: int) -> int:\n"
+            "    return leaf_a(x) + leaf_b(x)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="sf-anything-order-") as tmp:
+            mod_path = Path(tmp) / "depmod.py"
+            mod_path.write_text(source, encoding="utf-8")
+            rec = record_module(
+                mod_path,
+                workload_calls=[
+                    {"function": "caller", "args": [2]},
+                    {"function": "caller", "args": [5]},
+                ],
+            )
+            self.assertEqual(rec["verdict"], "win")
+            session = MigrationSession(rec)
+
+            # Attempting caller before callees are migrated MUST be rejected
+            premature = session.attempt_piece("caller", lambda x: (x + 1) + (x * 2))
+            self.assertEqual(premature["status"], "rejected")
+            self.assertEqual(premature["verdict"], "rejected")
+            self.assertFalse(premature["counted"])
+            self.assertEqual(premature["missing_dependencies"], ["leaf_a", "leaf_b"])
+            self.assertTrue(any("leaf_a" in r and "leaf_b" in r for r in premature["reasons"]))
+            self.assertEqual(session.progress()["pieces_migrated"], 0)
+
+            # Migrating only leaf_a still blocks caller (leaf_b missing)
+            self.assertTrue(session.attempt_piece("leaf_a", lambda x: x + 1)["counted"])
+            still_blocked = session.attempt_piece("caller", lambda x: (x + 1) + (x * 2))
+            self.assertEqual(still_blocked["status"], "rejected")
+            self.assertEqual(still_blocked["missing_dependencies"], ["leaf_b"])
+
+            # Optional enforce_order=False allows out-of-order migration when explicitly requested
+            bypass_session = MigrationSession(rec)
+            bypass = bypass_session.attempt_piece(
+                "caller",
+                lambda x: (x + 1) + (x * 2),
+                enforce_order=False,
+            )
+            self.assertTrue(bypass["counted"])
+            self.assertEqual(bypass["verdict"], "win")
+
+            # After leaf_b is also migrated, caller succeeds under strict order
+            self.assertTrue(session.attempt_piece("leaf_b", lambda x: x * 2)["counted"])
+            ok_caller = session.attempt_piece("caller", lambda x: (x + 1) + (x * 2))
+            self.assertTrue(ok_caller["counted"])
+            self.assertEqual(ok_caller["status"], "migrated")
+            self.assertTrue(session.progress()["all_migrated"])
+
+    def test_analyze_worth_it_ranks_hotspots_and_roi(self) -> None:
+        synthetic_recording = {
+            "module_name": "billing",
+            "functions": {
+                "cold_fn": {"depends_on": []},
+                "warm_fn": {"depends_on": []},
+                "hot_fn": {"depends_on": ["cold_fn"]},
+            },
+            "traces": [
+                {"function": "cold_fn", "duration_ms": 0.05},
+                {"function": "cold_fn", "duration_ms": 0.05},
+                {"function": "warm_fn", "duration_ms": 1.0},
+                {"function": "warm_fn", "duration_ms": 2.0},
+                {"function": "hot_fn", "duration_ms": 5.0},
+                {"function": "hot_fn", "duration_ms": 10.0},
+                {"function": "hot_fn", "duration_ms": 15.0},
+                {"function": "hot_fn", "duration_ms": 20.0},
+            ],
+        }
+        report = analyze_worth_it(synthetic_recording)
+        self.assertEqual(report["total_calls"], 8)
+        self.assertAlmostEqual(report["total_duration_ms"], 53.1, places=3)
+        self.assertEqual(report["top_candidate"], "hot_fn")
+        self.assertIn("hot_fn", report["hotspots"])
+
+        by_name = {f["name"]: f for f in report["ranked_functions"]}
+        self.assertEqual([f["name"] for f in report["ranked_functions"]], ["hot_fn", "warm_fn", "cold_fn"])
+        self.assertEqual(by_name["hot_fn"]["call_count"], 4)
+        self.assertAlmostEqual(by_name["hot_fn"]["total_duration_ms"], 50.0, places=3)
+        self.assertAlmostEqual(by_name["hot_fn"]["avg_duration_ms"], 12.5, places=3)
+        self.assertAlmostEqual(by_name["hot_fn"]["p95_duration_ms"], 20.0, places=3)
+        self.assertGreater(by_name["hot_fn"]["amdahl_speedup_ceiling"], 10.0)
+        self.assertEqual(by_name["hot_fn"]["recommendation"], "high")
+        self.assertEqual(by_name["cold_fn"]["recommendation"], "low")
+
+    def test_capture_and_differential_verify_stdio_side_effects(self) -> None:
+        source = (
+            "import sys\n\n"
+            "def emit_leaf(label: str) -> int:\n"
+            "    print(f'leaf:{label}')\n"
+            "    sys.stderr.write(f'warn:{label}\\n')\n"
+            "    return len(label)\n\n"
+            "def emit_caller(label: str) -> int:\n"
+            "    print('start')\n"
+            "    n = emit_leaf(label)\n"
+            "    print('end')\n"
+            "    return n * 2\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="sf-anything-stdio-") as tmp:
+            mod_path = Path(tmp) / "noisy.py"
+            mod_path.write_text(source, encoding="utf-8")
+            rec = record_module(
+                mod_path,
+                workload_calls=[{"function": "emit_caller", "args": ["abc"]}],
+            )
+            self.assertEqual(rec["verdict"], "win")
+            by_fn = {t["function"]: t for t in rec["traces"]}
+            self.assertEqual(by_fn["emit_leaf"]["stdout"], "leaf:abc\n")
+            self.assertEqual(by_fn["emit_leaf"]["stderr"], "warn:abc\n")
+            self.assertEqual(by_fn["emit_caller"]["stdout"], "start\nleaf:abc\nend\n")
+            self.assertEqual(by_fn["emit_caller"]["stderr"], "warn:abc\n")
+
+            # Candidate with same return value but missing stdout/stderr fails when verify_stdio=True
+            res_silent_strict = verify_piece_differential(
+                rec,
+                "emit_leaf",
+                lambda label: len(label),
+                verify_stdio=True,
+            )
+            self.assertFalse(res_silent_strict["counted"])
+            self.assertEqual(res_silent_strict["verdict"], "rejected")
+            self.assertEqual(res_silent_strict["mismatches_count"], 1)
+            self.assertIn("stdout/stderr", res_silent_strict["mismatches"][0]["reason"])
+
+            # Same silent candidate passes when verify_stdio=False (default backward-compat)
+            res_silent_default = verify_piece_differential(
+                rec,
+                "emit_leaf",
+                lambda label: len(label),
+            )
+            self.assertTrue(res_silent_default["counted"])
+
+            # Candidate reproducing exact stdout/stderr passes verify_stdio=True
+            res_exact = verify_piece_differential(
+                rec,
+                "emit_leaf",
+                candidate_code=(
+                    "import sys\n"
+                    "def emit_leaf(label):\n"
+                    "    print(f'leaf:{label}')\n"
+                    "    sys.stderr.write(f'warn:{label}\\n')\n"
+                    "    return len(label)\n"
+                ),
+                verify_stdio=True,
+            )
+            self.assertTrue(res_exact["counted"])
+            self.assertEqual(res_exact["verdict"], "win")
+
+    def test_record_from_unittest_discovers_and_records_traces(self) -> None:
+        mod_source = (
+            "def square(n: int) -> int:\n"
+            "    return n * n\n\n"
+            "def sum_squares(nums: list[int]) -> int:\n"
+            "    if not nums:\n"
+            "        raise ValueError('empty')\n"
+            "    return sum(square(x) for x in nums)\n"
+        )
+        test_source = (
+            "import unittest\n"
+            "from math_sample import square, sum_squares\n\n"
+            "class TestMathSample(unittest.TestCase):\n"
+            "    def test_square(self):\n"
+            "        self.assertEqual(square(3), 9)\n"
+            "        self.assertEqual(square(-4), 16)\n\n"
+            "    def test_sum_squares(self):\n"
+            "        self.assertEqual(sum_squares([1, 2, 3]), 14)\n"
+            "        with self.assertRaises(ValueError):\n"
+            "            sum_squares([])\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="sf-anything-ut-") as tmp:
+            root = Path(tmp)
+            mod_path = root / "math_sample.py"
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            test_file = tests_dir / "test_math_sample.py"
+            out_file = root / "ut_recording.json"
+            mod_path.write_text(mod_source, encoding="utf-8")
+            test_file.write_text(test_source, encoding="utf-8")
+
+            # Discover from directory
+            rec_dir = record_from_unittest(mod_path, tests_dir, out_path=out_file)
+            self.assertEqual(rec_dir["verdict"], "win", rec_dir)
+            self.assertEqual(rec_dir["topological_order"], ["square", "sum_squares"])
+            self.assertGreaterEqual(rec_dir["traces_count"], 7)
+            self.assertTrue(rec_dir["unittest_summary"]["was_successful"])
+            self.assertEqual(rec_dir["unittest_summary"]["tests_run"], 2)
+            ok, errs = verify_recording_receipt(rec_dir)
+            self.assertTrue(ok, errs)
+
+            # Discover from single test file
+            rec_file = record_from_unittest(mod_path, test_file)
+            self.assertEqual(rec_file["verdict"], "win", rec_file)
+            self.assertEqual(rec_file["traces_count"], rec_dir["traces_count"])
+
+            # Missing test path rejected under default deny
+            rec_missing = record_from_unittest(mod_path, root / "no_such_tests")
+            self.assertEqual(rec_missing["verdict"], "rejected")
 
 
 if __name__ == "__main__":

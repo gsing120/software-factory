@@ -23,6 +23,7 @@ Every rendered scene produces:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import hmac
 import html
@@ -43,6 +44,8 @@ from .mesh import (
     compute_vertex_normals,
     cone_mesh,
     cyl_mesh,
+    export_glb,
+    export_stl,
     hex_to_srgb,
     orient_outward,
     signed_volume,
@@ -221,6 +224,12 @@ _SKILL_KEYWORDS: dict[str, tuple[tuple[str, int], ...]] = {
         ("neural", 4),
         ("synapse", 5),
         ("action potential", 5),
+        ("dopamine", 6),
+        ("dopamine receptor", 8),
+        ("receptor", 5),
+        ("gpcr", 6),
+        ("neurotransmitter", 5),
+        ("ligand", 4),
         ("spike", 3),
         ("metabolic", 5),
         ("metabolism", 5),
@@ -804,9 +813,28 @@ def _render_teardown_svg(sentence: str) -> str:
 # Skill 2: anatomy (3D)
 # ---------------------------------------------------------------------------
 
+def _anatomy_callouts(
+    chambers: list[tuple[str, str, str]],
+    anchors: tuple[tuple[int, int], ...],
+) -> str:
+    out = ['    <g class="scene-layer" data-depth="3">']
+    for i, ((label, desc, color), (ax, ay)) in enumerate(zip(chambers, anchors)):
+        cy = 128 + i * 78
+        out.append(
+            f'      <polyline points="{ax},{ay} 478,{cy} 508,{cy}" class="sf-leader"/>\n'
+            f'      <circle cx="{ax}" cy="{ay}" r="3.5" fill="{color}"/>\n'
+            f'      <rect x="512" y="{cy - 20}" width="250" height="42" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>\n'
+            f'      <rect x="512" y="{cy - 20}" width="5" height="42" rx="2" fill="{color}"/>\n'
+            f'      <text x="526" y="{cy - 3}" class="sf-label">{_esc(label)}</text>\n'
+            f'      <text x="526" y="{cy + 13}" class="sf-mono">{_esc(desc)}</text>'
+        )
+    out.append("    </g>")
+    return "\n".join(out)
+
+
 def _render_anatomy_svg(sentence: str) -> str:
     low = sentence.lower()
-    if any(k in low for k in ("eye", "retina", "cornea", "lens")):
+    if any(k in low for k in ("eye", "retina", "cornea", "ocular")):
         organ = "OCULAR CROSS-SECTION"
         chambers = [
             ("CORNEA DOME", "Refractive anterior surface", "#38BDF8"),
@@ -814,15 +842,94 @@ def _render_anatomy_svg(sentence: str) -> str:
             ("VITREOUS CHAMBER", "Iso-pressure optical cavity", "#FB7185"),
             ("OPTIC RETINA", "Photoreceptor nerve pathway", "#F59E0B"),
         ]
-    elif any(k in low for k in ("brain", "cortex", "hippocampus")):
+        anchors = ((162, 250), (218, 250), (305, 250), (396, 258))
+        body = (
+            '    <g class="scene-layer" data-depth="0" data-anatomy-mode="eye">\n'
+            '      <!-- Sclera globe & optic nerve stalk -->\n'
+            '      <ellipse cx="288" cy="378" rx="140" ry="26" fill="#E2E8F0" opacity="0.7"/>\n'
+            '      <path d="M 392 232 L 456 222 L 460 278 L 392 268 Z" fill="#FDE68A" stroke="#B45309" stroke-width="1.8"/>\n'
+            '      <circle cx="290" cy="250" r="118" fill="#F8FAFC" stroke="#334155" stroke-width="2.4"/>\n'
+            '      <!-- Anterior corneal bulge -->\n'
+            '      <path d="M 188 184 C 136 212, 136 288, 188 316" fill="#E0F2FE" stroke="#0284C7" stroke-width="2.4"/>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="1">\n'
+            '      <!-- Choroid + Retina inner arcs -->\n'
+            '      <path d="M 218 156 A 104 104 0 1 1 218 344" fill="none" stroke="#FB7185" stroke-width="10"/>\n'
+            '      <path d="M 224 166 A 94 94 0 1 1 224 334" fill="#FFF1F2" stroke="#F59E0B" stroke-width="5"/>\n'
+            '      <!-- Iris flaps & biconvex crystalline lens -->\n'
+            '      <path d="M 192 184 L 198 228" stroke="#0369A1" stroke-width="8" stroke-linecap="round"/>\n'
+            '      <path d="M 192 316 L 198 272" stroke="#0369A1" stroke-width="8" stroke-linecap="round"/>\n'
+            '      <ellipse cx="222" cy="250" rx="18" ry="42" fill="#DDD6FE" stroke="#6D28D9" stroke-width="2">\n'
+            '        <animate attributeName="rx" values="17;21;17" dur="2.6s" repeatCount="indefinite"/>\n'
+            "      </ellipse>\n"
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="2">\n'
+            '      <!-- Refracted light rays converging onto fovea -->\n'
+            '      <polyline points="82,212 162,216 222,222 384,250" fill="none" stroke="#0EA5E9" stroke-width="2" stroke-dasharray="8 6" class="flow-arterial">\n'
+            '        <animate attributeName="stroke-dashoffset" from="28" to="0" dur="1.4s" repeatCount="indefinite"/>\n'
+            "      </polyline>\n"
+            '      <polyline points="82,250 154,250 222,250 384,250" fill="none" stroke="#38BDF8" stroke-width="2" stroke-dasharray="8 6" class="flow-arterial">\n'
+            '        <animate attributeName="stroke-dashoffset" from="28" to="0" dur="1.4s" repeatCount="indefinite"/>\n'
+            "      </polyline>\n"
+            '      <polyline points="82,288 162,284 222,278 384,250" fill="none" stroke="#0EA5E9" stroke-width="2" stroke-dasharray="8 6" class="flow-arterial">\n'
+            '        <animate attributeName="stroke-dashoffset" from="28" to="0" dur="1.4s" repeatCount="indefinite"/>\n'
+            "      </polyline>\n"
+            '      <circle cx="384" cy="250" r="6" fill="#F59E0B">\n'
+            '        <animate attributeName="r" values="4;8;4" dur="1.8s" repeatCount="indefinite"/>\n'
+            "      </circle>\n"
+            "    </g>\n"
+            + _anatomy_callouts(chambers, anchors)
+        )
+        footer = "OPTICS: 59D // SECTION: SAGITTAL // MODE: 3D"
+    elif any(k in low for k in ("brain", "cortex", "hippocampus", "cerebr")):
         organ = "CEREBRAL CROSS-SECTION"
         chambers = [
             ("CEREBRAL CORTEX", "Folded neocortical outer shell", "#FB7185"),
             ("CORPUS CALLOSUM", "Interhemispheric white tract", "#38BDF8"),
             ("THALAMUS CORE", "Sensory relay hub", "#A78BFA"),
-            ("BRAINSTEM VESSELS", "Basilar arterial supply", "#F59E0B"),
+            ("CEREBELLUM & STEM", "Motor coordination & pons", "#F59E0B"),
         ]
-    elif any(k in low for k in ("cell", "nucleus", "mitochondria")):
+        anchors = ((260, 152), (288, 224), (298, 266), (344, 336))
+        body = (
+            '    <g class="scene-layer" data-depth="0" data-anatomy-mode="brain">\n'
+            '      <ellipse cx="285" cy="386" rx="135" ry="22" fill="#E2E8F0" opacity="0.7"/>\n'
+            '      <!-- Gyri/sulci outer cerebral hemisphere -->\n'
+            '      <path d="M 142 260 C 122 212, 152 152, 204 136 C 234 114, 298 110, 342 132 '
+            'C 396 138, 434 186, 424 244 C 420 286, 386 306, 346 304 C 314 316, 250 314, 208 296 '
+            'C 168 298, 148 282, 142 260 Z" fill="#FECDD3" stroke="#9F1239" stroke-width="2.2"/>\n'
+            '      <!-- Cerebellum & brainstem -->\n'
+            '      <ellipse cx="358" cy="322" rx="46" ry="30" fill="#FDE68A" stroke="#B45309" stroke-width="2"/>\n'
+            '      <path d="M 326 318 Q 358 308 390 318 M 326 330 Q 358 320 390 330" fill="none" stroke="#D97706" stroke-width="1.5"/>\n'
+            '      <path d="M 284 300 C 282 332, 292 362, 304 388 L 330 384 C 322 356, 318 330, 318 302 Z" '
+            'fill="#FED7AA" stroke="#C2410C" stroke-width="1.8"/>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="1">\n'
+            '      <!-- Sulci folds -->\n'
+            '      <path d="M 184 186 C 216 170, 232 204, 266 184 M 272 142 C 296 168, 326 154, 356 178 '
+            'M 166 238 C 194 224, 214 246, 238 232 M 342 208 C 368 222, 388 214, 404 236" '
+            'fill="none" stroke="#BE123C" stroke-width="2" stroke-linecap="round"/>\n'
+            '      <!-- Corpus callosum arch -->\n'
+            '      <path d="M 218 238 C 236 196, 336 194, 360 236 C 334 220, 246 222, 218 238 Z" '
+            'fill="#BAE6FD" stroke="#0284C7" stroke-width="2"/>\n'
+            '      <!-- Thalamus & hippocampus -->\n'
+            '      <ellipse cx="296" cy="264" rx="34" ry="20" fill="#DDD6FE" stroke="#6D28D9" stroke-width="1.8"/>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="2">\n'
+            '      <!-- Animated cortical-thalamic neural pathways -->\n'
+            '      <path d="M 192 202 Q 254 176 296 264 T 386 218" fill="none" stroke="#0EA5E9" stroke-width="2.6" stroke-dasharray="8 8" class="flow-arterial">\n'
+            '        <animate attributeName="stroke-dashoffset" from="32" to="0" dur="1.5s" repeatCount="indefinite"/>\n'
+            "      </path>\n"
+            '      <circle cx="296" cy="264" r="6" fill="#7C3AED">\n'
+            '        <animate attributeName="r" values="4.5;8;4.5" dur="1.6s" repeatCount="indefinite"/>\n'
+            "      </circle>\n"
+            '      <circle cx="222" cy="182" r="5" fill="#E11D48">\n'
+            '        <animate attributeName="opacity" values="0.35;1;0.35" dur="1.3s" repeatCount="indefinite"/>\n'
+            "      </circle>\n"
+            "    </g>\n"
+            + _anatomy_callouts(chambers, anchors)
+        )
+        footer = "NEURONS: 86B // SECTION: SAGITTAL // MODE: 3D"
+    elif any(k in low for k in ("cell", "nucleus", "mitochondria", "organelle")):
         organ = "EUKARYOTIC CELL SECTION"
         chambers = [
             ("PLASMA MEMBRANE", "Phospholipid bilayer envelope", "#38BDF8"),
@@ -830,6 +937,85 @@ def _render_anatomy_svg(sentence: str) -> str:
             ("MITOCHONDRIA", "ATP oxidative phosphorylation", "#FB7185"),
             ("GOLGI VESICLES", "Secretory transport tubules", "#F59E0B"),
         ]
+        anchors = ((156, 200), (266, 236), (368, 212), (330, 326))
+        body = (
+            '    <g class="scene-layer" data-depth="0" data-anatomy-mode="cell">\n'
+            '      <!-- Outer phospholipid plasma membrane -->\n'
+            '      <ellipse cx="286" cy="256" rx="154" ry="122" fill="#E0F2FE" stroke="#0284C7" stroke-width="5"/>\n'
+            '      <ellipse cx="286" cy="256" rx="146" ry="114" fill="#F0F9FF" stroke="#38BDF8" stroke-width="1.5" stroke-dasharray="5 3"/>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="1">\n'
+            '      <!-- Nucleus + nucleolus + rough ER folds -->\n'
+            '      <circle cx="256" cy="242" r="56" fill="#EDE9FE" stroke="#6D28D9" stroke-width="2.4" stroke-dasharray="10 3"/>\n'
+            '      <circle cx="250" cy="238" r="20" fill="#A78BFA" stroke="#4C1D95" stroke-width="1.6"/>\n'
+            '      <path d="M 192 204 C 174 224, 174 268, 198 294 M 180 212 C 160 234, 162 276, 188 304" '
+            'fill="none" stroke="#6366F1" stroke-width="3" stroke-linecap="round"/>\n'
+            '      <!-- Mitochondria with cristae -->\n'
+            '      <g transform="translate(366, 210) rotate(-25)">\n'
+            '        <ellipse cx="0" cy="0" rx="34" ry="16" fill="#FECDD3" stroke="#BE123C" stroke-width="2"/>\n'
+            '        <path d="M -24 0 L -16 -8 L -8 8 L 0 -8 L 8 8 L 16 -8 L 24 0" fill="none" stroke="#E11D48" stroke-width="1.8"/>\n'
+            "      </g>\n"
+            '      <g transform="translate(216, 332) rotate(18)">\n'
+            '        <ellipse cx="0" cy="0" rx="28" ry="13" fill="#FECDD3" stroke="#BE123C" stroke-width="2"/>\n'
+            '        <path d="M -18 0 L -10 -6 L -2 6 L 6 -6 L 14 6 L 20 0" fill="none" stroke="#E11D48" stroke-width="1.6"/>\n'
+            "      </g>\n"
+            '      <!-- Golgi apparatus cisternae -->\n'
+            '      <path d="M 304 312 Q 344 294 374 316 M 300 326 Q 344 308 378 330 M 308 340 Q 344 324 370 344" '
+            'fill="none" stroke="#D97706" stroke-width="4.5" stroke-linecap="round"/>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="2">\n'
+            '      <!-- Secretory vesicles budding & migrating to membrane -->\n'
+            '      <circle cx="366" cy="310" r="6" fill="#F59E0B" stroke="#92400E" stroke-width="1.2" class="flow-arterial">\n'
+            '        <animate attributeName="cx" values="356;410;356" dur="2.6s" repeatCount="indefinite"/>\n'
+            '        <animate attributeName="cy" values="316;278;316" dur="2.6s" repeatCount="indefinite"/>\n'
+            "      </circle>\n"
+            '      <circle cx="250" cy="238" r="8" fill="#7C3AED" opacity="0.5">\n'
+            '        <animate attributeName="r" values="6;12;6" dur="2.2s" repeatCount="indefinite"/>\n'
+            '      </circle>\n'
+            "    </g>\n"
+            + _anatomy_callouts(chambers, anchors)
+        )
+        footer = "SCALE: 15 µm // ORGANELLES: 4 // MODE: 3D"
+    elif any(k in low for k in (
+        "instrument", "spectrometer", "microscope", "oscilloscope", "lidar",
+        "telemetry", "sensor", "device", "system", "cad", "satellite", "reactor", "module",
+    )):
+        organ = "TECHNICAL ISOMETRIC CAD INSTRUMENT"
+        chambers = [
+            ("OPTICAL / SENSOR CORE", "Precision iso-mounted detector", "#38BDF8"),
+            ("MAIN CHASSIS HOUSING", "CNC anodized aluminum shell", "#64748B"),
+            ("THERMAL & POWER BUS", "Regulated low-noise rail", "#F59E0B"),
+            ("SIGNAL TELEMETRY I/O", "Shielded bus & calibration port", "#10B981"),
+        ]
+        anchors = ((288, 178), (376, 232), (242, 294), (358, 326))
+        ox, oy = 285.0, 315.0
+        base_chassis = _iso_prism(0.0, 0.0, 0.0, 170.0, 110.0, 26.0, top_fill="#CBD5E1", left_fill="#64748B", right_fill="#475569", ox=ox, oy=oy)
+        mid_bus = _iso_prism(-18.0, 0.0, 36.0, 116.0, 74.0, 30.0, top_fill="#FBBF24", left_fill="#D97706", right_fill="#B45309", ox=ox, oy=oy)
+        sensor_head = _iso_prism(22.0, -8.0, 82.0, 72.0, 58.0, 34.0, top_fill="#38BDF8", left_fill="#0284C7", right_fill="#0369A1", ox=ox, oy=oy)
+        io_port = _iso_prism(68.0, 22.0, 18.0, 34.0, 30.0, 22.0, top_fill="#34D399", left_fill="#059669", right_fill="#047857", ox=ox, oy=oy)
+        p_s = _iso(22.0, -8.0, 102.0, ox, oy)
+        p_io = _iso(68.0, 22.0, 32.0, ox, oy)
+        body = (
+            '    <g class="scene-layer" data-depth="0" data-anatomy-mode="cad-instrument">\n'
+            f"      {base_chassis}\n"
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="1">\n'
+            f"      {mid_bus}\n"
+            f"      {io_port}\n"
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="2">\n'
+            f"      {sensor_head}\n"
+            f'      <line x1="{p_s[0]}" y1="{p_s[1]}" x2="{p_io[0]}" y2="{p_io[1]}" '
+            'stroke="#10B981" stroke-width="2.6" stroke-dasharray="8 6" class="flow-arterial">\n'
+            '        <animate attributeName="stroke-dashoffset" from="28" to="0" dur="1.3s" repeatCount="indefinite"/>\n'
+            "      </line>\n"
+            f'      <circle cx="{p_s[0]}" cy="{p_s[1]}" r="5.5" fill="#0EA5E9">\n'
+            '        <animate attributeName="r" values="4;7.5;4" dur="1.8s" repeatCount="indefinite"/>\n'
+            "      </circle>\n"
+            "    </g>\n"
+            + _anatomy_callouts(chambers, anchors)
+        )
+        footer = "CAD: ISO-30 // TOL: ±0.01mm // MODE: 3D"
     else:
         organ = "CARDIAC CROSS-SECTION"
         chambers = [
@@ -838,64 +1024,49 @@ def _render_anatomy_svg(sentence: str) -> str:
             ("LEFT VENTRICLE", "High-pressure myocardial pump", "#E11D48"),
             ("SEPTAL WALL", "Layered muscular partition", "#F59E0B"),
         ]
-
-    body = f'''    <g class="scene-layer" data-depth="0">
-      <!-- Outer anatomical envelope & isometric section base -->
-      <ellipse cx="285" cy="366" rx="145" ry="42" fill="#E2E8F0" opacity="0.7"/>
-      <path d="M 160 250 C 155 155, 250 118, 295 150 C 348 112, 432 162, 420 255 C 408 338, 336 378, 292 388 C 245 376, 166 332, 160 250 Z"
-            fill="#FECDD3" stroke="#9F1239" stroke-width="2.2">
-        <animateTransform attributeName="transform" type="scale" additive="sum"
-                          values="1 1; 1.018 1.018; 1 1" dur="1.4s" repeatCount="indefinite"/>
-      </path>
-    </g>
-    <g class="scene-layer" data-depth="1">
-      <!-- Inner cut-plane muscular/tissue wall -->
-      <path d="M 182 248 C 178 178, 252 146, 292 172 C 335 144, 404 182, 396 252 C 386 318, 326 354, 292 362 C 254 352, 188 314, 182 248 Z"
-            fill="#FDA4AF" stroke="#BE123C" stroke-width="1.6"/>
-      <!-- Chambers -->
-      <ellipse cx="244" cy="222" rx="44" ry="34" fill="#DBEAFE" stroke="#1D4ED8" stroke-width="1.8"/>
-      <ellipse cx="336" cy="224" rx="42" ry="32" fill="#FFE4E6" stroke="#BE123C" stroke-width="1.8"/>
-      <ellipse cx="250" cy="300" rx="42" ry="38" fill="#BFDBFE" stroke="#1E40AF" stroke-width="1.8"/>
-      <ellipse cx="334" cy="298" rx="48" ry="44" fill="#FECDD3" stroke="#9F1239" stroke-width="1.8"/>
-      <!-- Septum divider -->
-      <path d="M 292 172 L 292 360" stroke="#9F1239" stroke-width="5" stroke-linecap="round"/>
-    </g>
-    <g class="scene-layer" data-depth="2">
-      <!-- Vessels & animated pulsing vascular flow -->
-      <path d="M 244 190 C 238 124, 268 92, 316 96 C 362 100, 384 134, 372 176"
-            fill="none" stroke="#EF4444" stroke-width="14" stroke-linecap="round"/>
-      <path d="M 244 190 C 238 124, 268 92, 316 96 C 362 100, 384 134, 372 176"
-            fill="none" stroke="#FEF2F2" stroke-width="3" stroke-dasharray="10 10" class="flow-arterial">
-        <animate attributeName="stroke-dashoffset" from="40" to="0" dur="1.4s" repeatCount="indefinite"/>
-      </path>
-      <path d="M 206 112 C 216 146, 224 172, 236 206 C 244 238, 246 266, 250 296"
-            fill="none" stroke="#2563EB" stroke-width="11" stroke-linecap="round"/>
-      <path d="M 206 112 C 216 146, 224 172, 236 206 C 244 238, 246 266, 250 296"
-            fill="none" stroke="#EFF6FF" stroke-width="2.6" stroke-dasharray="8 8" class="flow-venous">
-        <animate attributeName="stroke-dashoffset" from="32" to="0" dur="1.6s" repeatCount="indefinite"/>
-      </path>
-      <!-- Pulsing chamber valve indicators -->
-      <circle cx="248" cy="260" r="6" fill="#2563EB">
-        <animate attributeName="r" values="4.5;7.5;4.5" dur="1.4s" repeatCount="indefinite"/>
-      </circle>
-      <circle cx="334" cy="260" r="6" fill="#E11D48">
-        <animate attributeName="r" values="4.5;7.5;4.5" dur="1.4s" begin="0.35s" repeatCount="indefinite"/>
-      </circle>
-    </g>
-    <g class="scene-layer" data-depth="3">'''
-
-    anchors = ((342, 110), (244, 222), (336, 298), (292, 344))
-    for i, ((label, desc, color), (ax, ay)) in enumerate(zip(chambers, anchors)):
-        cy = 128 + i * 78
-        body += (
-            f'\n      <polyline points="{ax},{ay} 478,{cy} 508,{cy}" class="sf-leader"/>'
-            f'\n      <circle cx="{ax}" cy="{ay}" r="3.5" fill="{color}"/>'
-            f'\n      <rect x="512" y="{cy - 20}" width="250" height="42" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>'
-            f'\n      <rect x="512" y="{cy - 20}" width="5" height="42" rx="2" fill="{color}"/>'
-            f'\n      <text x="526" y="{cy - 3}" class="sf-label">{_esc(label)}</text>'
-            f'\n      <text x="526" y="{cy + 13}" class="sf-mono">{_esc(desc)}</text>'
+        anchors = ((342, 110), (244, 222), (336, 298), (292, 344))
+        body = (
+            '    <g class="scene-layer" data-depth="0" data-anatomy-mode="heart">\n'
+            '      <!-- Outer anatomical envelope & isometric section base -->\n'
+            '      <ellipse cx="285" cy="366" rx="145" ry="42" fill="#E2E8F0" opacity="0.7"/>\n'
+            '      <path d="M 160 250 C 155 155, 250 118, 295 150 C 348 112, 432 162, 420 255 C 408 338, 336 378, 292 388 C 245 376, 166 332, 160 250 Z"\n'
+            '            fill="#FECDD3" stroke="#9F1239" stroke-width="2.2">\n'
+            '        <animateTransform attributeName="transform" type="scale" additive="sum"\n'
+            '                          values="1 1; 1.018 1.018; 1 1" dur="1.4s" repeatCount="indefinite"/>\n'
+            "      </path>\n"
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="1">\n'
+            '      <path d="M 182 248 C 178 178, 252 146, 292 172 C 335 144, 404 182, 396 252 C 386 318, 326 354, 292 362 C 254 352, 188 314, 182 248 Z"\n'
+            '            fill="#FDA4AF" stroke="#BE123C" stroke-width="1.6"/>\n'
+            '      <ellipse cx="244" cy="222" rx="44" ry="34" fill="#DBEAFE" stroke="#1D4ED8" stroke-width="1.8"/>\n'
+            '      <ellipse cx="336" cy="224" rx="42" ry="32" fill="#FFE4E6" stroke="#BE123C" stroke-width="1.8"/>\n'
+            '      <ellipse cx="250" cy="300" rx="42" ry="38" fill="#BFDBFE" stroke="#1E40AF" stroke-width="1.8"/>\n'
+            '      <ellipse cx="334" cy="298" rx="48" ry="44" fill="#FECDD3" stroke="#9F1239" stroke-width="1.8"/>\n'
+            '      <path d="M 292 172 L 292 360" stroke="#9F1239" stroke-width="5" stroke-linecap="round"/>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="2">\n'
+            '      <path d="M 244 190 C 238 124, 268 92, 316 96 C 362 100, 384 134, 372 176"\n'
+            '            fill="none" stroke="#EF4444" stroke-width="14" stroke-linecap="round"/>\n'
+            '      <path d="M 244 190 C 238 124, 268 92, 316 96 C 362 100, 384 134, 372 176"\n'
+            '            fill="none" stroke="#FEF2F2" stroke-width="3" stroke-dasharray="10 10" class="flow-arterial">\n'
+            '        <animate attributeName="stroke-dashoffset" from="40" to="0" dur="1.4s" repeatCount="indefinite"/>\n'
+            "      </path>\n"
+            '      <path d="M 206 112 C 216 146, 224 172, 236 206 C 244 238, 246 266, 250 296"\n'
+            '            fill="none" stroke="#2563EB" stroke-width="11" stroke-linecap="round"/>\n'
+            '      <path d="M 206 112 C 216 146, 224 172, 236 206 C 244 238, 246 266, 250 296"\n'
+            '            fill="none" stroke="#EFF6FF" stroke-width="2.6" stroke-dasharray="8 8" class="flow-venous">\n'
+            '        <animate attributeName="stroke-dashoffset" from="32" to="0" dur="1.6s" repeatCount="indefinite"/>\n'
+            "      </path>\n"
+            '      <circle cx="248" cy="260" r="6" fill="#2563EB">\n'
+            '        <animate attributeName="r" values="4.5;7.5;4.5" dur="1.4s" repeatCount="indefinite"/>\n'
+            "      </circle>\n"
+            '      <circle cx="334" cy="260" r="6" fill="#E11D48">\n'
+            '        <animate attributeName="r" values="4.5;7.5;4.5" dur="1.4s" begin="0.35s" repeatCount="indefinite"/>\n'
+            "      </circle>\n"
+            "    </g>\n"
+            + _anatomy_callouts(chambers, anchors)
         )
-    body += "\n    </g>"
+        footer = "BPM: 72 // SECTION: CORONAL // MODE: 3D"
 
     css = (
         "    @keyframes flowDash { to { stroke-dashoffset: -40; } }\n"
@@ -906,11 +1077,11 @@ def _render_anatomy_svg(sentence: str) -> str:
         skill="anatomy",
         sentence=sentence,
         badge="3D ANATOMY",
-        subtitle=f"{organ} // PULSING VASCULAR FLOW // WATERTIGHT ENVELOPE",
+        subtitle=f"{organ} // LAYERED CUTAWAY // WATERTIGHT ENVELOPE",
         css_extra=css,
         defs_extra="",
         body=body,
-        footer_right="BPM: 72 // SECTION: CORONAL // MODE: 3D",
+        footer_right=footer,
     )
 
 
@@ -1286,42 +1457,64 @@ def _extract_code_nodes(sentence: str) -> list[str]:
     return nodes[:6]
 
 
-def _render_seecode_svg(sentence: str) -> str:
-    nodes = _extract_code_nodes(sentence)
+def _render_seecode_graph_svg(
+    sentence: str,
+    nodes: list[str],
+    edges: list[tuple[int, int]],
+    *,
+    subtitle: str = "3D-LAYERED CODE ARCHITECTURE & CALL GRAPH // LIVE DATA PACKETS",
+) -> str:
+    # Partition nodes across 3 isometric layers (up to 4 nodes per layer)
+    n_total = len(nodes)
+    if n_total == 0:
+        nodes = ["module"]
+        n_total = 1
+    if n_total <= 3:
+        layer_buckets = [nodes[0:1], nodes[1:2], nodes[2:3]]
+    else:
+        c1 = max(1, (n_total + 2) // 3)
+        c2 = max(1, (n_total - c1 + 1) // 2)
+        layer_buckets = [nodes[:c1], nodes[c1 : c1 + c2], nodes[c1 + c2 :]]
+
     planes = [
-        ("LAYER 01 // ENTRY & ROUTING", 128.0, "#E0F2FE", "#0284C7", nodes[0:2]),
-        ("LAYER 02 // CORE EXECUTION", 242.0, "#ECFDF5", "#059669", nodes[2:4]),
-        ("LAYER 03 // STATE & VERIFY", 356.0, "#FEF3C7", "#D97706", nodes[4:6]),
+        ("LAYER 01 // ENTRY & ROUTING", 128.0, "#E0F2FE", "#0284C7", layer_buckets[0]),
+        ("LAYER 02 // CORE EXECUTION", 242.0, "#ECFDF5", "#059669", layer_buckets[1]),
+        ("LAYER 03 // STATE & VERIFY", 356.0, "#FEF3C7", "#D97706", layer_buckets[2]),
     ]
 
     node_centers: list[tuple[float, float]] = []
     parts: list[str] = []
 
     for p_idx, (plane_title, py, fill, stroke, plane_nodes) in enumerate(planes):
-        # Skewed isometric plane slab
         slab = f"96,{py - 28:.1f} 676,{py - 28:.1f} 718,{py + 32:.1f} 138,{py + 32:.1f}"
         layer_items = [
             f'    <g class="scene-layer" data-depth="{p_idx}">',
             f'      <polygon points="{slab}" fill="{fill}" stroke="{stroke}" stroke-width="1.4" opacity="0.92"/>',
             f'      <text x="120" y="{py - 12:.1f}" class="sf-mono">{_esc(plane_title)}</text>',
         ]
+        k = max(1, len(plane_nodes))
+        span = 460.0
+        box_w = min(140.0, max(92.0, (span - 20.0 * (k - 1)) / k))
         for n_idx, mod_name in enumerate(plane_nodes):
-            nx = 278.0 + n_idx * 224.0 + p_idx * 14.0
+            if k == 1:
+                nx = 400.0 + p_idx * 10.0
+            else:
+                step_x = (span - box_w) / (k - 1)
+                nx = 190.0 + box_w / 2.0 + n_idx * step_x + p_idx * 10.0
             ny = py + 4.0
             node_centers.append((nx, ny))
             layer_items.append(
-                f'      <rect x="{nx - 70:.1f}" y="{ny - 18:.1f}" width="140" height="36" rx="6" '
+                f'      <rect x="{nx - box_w / 2.0:.1f}" y="{ny - 18:.1f}" width="{box_w:.1f}" height="36" rx="6" '
                 f'fill="#FFFFFF" stroke="{stroke}" stroke-width="1.8"/>'
-                f'      <circle cx="{nx - 54:.1f}" cy="{ny:.1f}" r="5" fill="{stroke}"/>'
-                f'      <text x="{nx + 6:.1f}" y="{ny + 4:.1f}" text-anchor="middle" class="sf-label">{_esc(mod_name)}</text>'
+                f'      <circle cx="{nx - box_w / 2.0 + 14.0:.1f}" cy="{ny:.1f}" r="4.5" fill="{stroke}"/>'
+                f'      <text x="{nx + 6:.1f}" y="{ny + 4:.1f}" text-anchor="middle" class="sf-label">{_esc(mod_name[:16])}</text>'
             )
         layer_items.append("    </g>")
         parts.append("\n".join(layer_items))
 
-    # Layer 3: Directed call-graph edges + animated data packets
-    edges = [(0, 1), (0, 2), (1, 3), (2, 3), (2, 4), (3, 5), (4, 5)]
+    valid_edges = [(u, v) for u, v in edges if 0 <= u < len(node_centers) and 0 <= v < len(node_centers) and u != v]
     edge_items: list[str] = ['    <g class="scene-layer" data-depth="3">']
-    for e_idx, (u, v) in enumerate(edges):
+    for e_idx, (u, v) in enumerate(valid_edges):
         x1, y1 = node_centers[u]
         x2, y2 = node_centers[v]
         mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0 - 10.0
@@ -1348,95 +1541,513 @@ def _render_seecode_svg(sentence: str) -> str:
         skill="seecode",
         sentence=sentence,
         badge="SEECODE",
-        subtitle="3D-LAYERED CODE ARCHITECTURE & CALL GRAPH // LIVE DATA PACKETS",
+        subtitle=subtitle,
         css_extra=css,
         defs_extra="",
         body="\n".join(parts),
-        footer_right=f"MODULES: {len(nodes)} // EDGES: {len(edges)} // MODE: 2D-ISO",
+        footer_right=f"MODULES: {len(nodes)} // EDGES: {len(valid_edges)} // MODE: 2D-ISO",
     )
+
+
+def _render_seecode_svg(sentence: str) -> str:
+    nodes = _extract_code_nodes(sentence)
+    edges = [(0, 1), (0, 2), (1, 3), (2, 3), (2, 4), (3, 5), (4, 5)]
+    return _render_seecode_graph_svg(sentence, nodes, edges)
+
+
+def _extract_python_ast_graph(source_text: str) -> dict[str, Any]:
+    """Parse Python source with ``ast`` to extract classes, functions, imports, and call edges."""
+    tree = ast.parse(source_text)
+    classes: list[str] = []
+    functions: list[str] = []
+    imports: list[str] = []
+    defined_nodes: list[str] = []
+    node_set: set[str] = set()
+    func_bodies: dict[str, ast.AST] = {}
+
+    def _add_node(name: str) -> None:
+        if name and name not in node_set:
+            node_set.add(name)
+            defined_nodes.append(name)
+
+    for item in tree.body:
+        if isinstance(item, ast.Import):
+            for alias in item.names:
+                imports.append(alias.asname or alias.name.split(".")[0])
+        elif isinstance(item, ast.ImportFrom):
+            if item.module:
+                imports.append(item.module.split(".")[-1])
+        elif isinstance(item, ast.ClassDef):
+            classes.append(item.name)
+            _add_node(item.name)
+            func_bodies[item.name] = item
+            for sub in item.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qname = f"{item.name}.{sub.name}"
+                    functions.append(qname)
+                    func_bodies[qname] = sub
+        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.append(item.name)
+            _add_node(item.name)
+            func_bodies[item.name] = item
+
+    # If module has only classes with methods, include top methods when <= 12 nodes
+    if len(defined_nodes) < 3:
+        for fn in functions:
+            if len(defined_nodes) >= 9:
+                break
+            _add_node(fn)
+    if len(defined_nodes) < 2:
+        for imp in imports:
+            if len(defined_nodes) >= 6:
+                break
+            _add_node(imp)
+
+    capped_nodes = defined_nodes[:12]
+    idx_by_name = {n: i for i, n in enumerate(capped_nodes)}
+    short_to_full: dict[str, str] = {}
+    for n in capped_nodes:
+        short_to_full[n] = n
+        if "." in n:
+            short_to_full.setdefault(n.split(".")[-1], n)
+
+    edge_pairs: list[tuple[str, str]] = []
+    edge_indices: list[tuple[int, int]] = []
+    seen_edges: set[tuple[int, int]] = set()
+
+    for src_name in capped_nodes:
+        body = func_bodies.get(src_name)
+        if body is None:
+            continue
+        u = idx_by_name[src_name]
+        for sub in ast.walk(body):
+            if not isinstance(sub, ast.Call):
+                continue
+            callee = ""
+            if isinstance(sub.func, ast.Name):
+                callee = sub.func.id
+            elif isinstance(sub.func, ast.Attribute):
+                callee = sub.func.attr
+            target_name = short_to_full.get(callee)
+            if target_name is not None:
+                v = idx_by_name[target_name]
+                if u != v and (u, v) not in seen_edges:
+                    seen_edges.add((u, v))
+                    edge_indices.append((u, v))
+                    edge_pairs.append((src_name, target_name))
+
+    return {
+        "nodes": capped_nodes,
+        "edges": edge_pairs,
+        "edge_indices": edge_indices,
+        "classes": classes,
+        "functions": functions,
+        "imports": list(dict.fromkeys(imports)),
+    }
+
+
+def render_seecode_from_source(
+    source_text: str,
+    title: str = "Code Architecture",
+    *,
+    out_dir: Path | None = None,
+    signing_key: str = "",
+) -> dict[str, Any]:
+    """Parse Python source with ``ast`` and render a live SeeCode call-graph scene."""
+    if not isinstance(source_text, str) or not source_text.strip():
+        raise ValueError("source_text must be a non-empty Python source string")
+    graph = _extract_python_ast_graph(source_text)
+    nodes = graph["nodes"] or ["module"]
+    edge_indices = graph["edge_indices"]
+    svg = _render_seecode_graph_svg(
+        title,
+        nodes,
+        edge_indices,
+        subtitle=f"PYTHON AST CALL GRAPH // {len(nodes)} NODES // {len(edge_indices)} EDGES",
+    )
+
+    svg_valid_xml = True
+    try:
+        ET.fromstring(svg)
+    except ET.ParseError:
+        svg_valid_xml = False
+    animated = bool(_ANIM_TAG_RE.search(svg))
+    svg_sha256 = sha256_bytes(svg.encode("utf-8"))
+    html_doc = _build_html_viewer(
+        skill="seecode",
+        sentence=title,
+        svg=svg,
+        svg_sha256=svg_sha256,
+        is_3d=False,
+        mesh_contract=None,
+        verdict="win" if (svg_valid_xml and animated) else "rejected",
+    )
+    offline_safe, _ = check_offline_safe(svg, html_doc)
+    win = _scene_is_win(
+        is_3d=False,
+        animated=animated,
+        offline_safe=offline_safe,
+        svg_valid_xml=svg_valid_xml,
+        mesh_watertight=None,
+        mesh_volume_positive=False,
+        mesh_triangles=None,
+    )
+    verdict = "win" if win else "rejected"
+    html_sha256 = sha256_bytes(html_doc.encode("utf-8"))
+    payload: dict[str, Any] = {
+        "skill": "seecode",
+        "sentence": title,
+        "is_3d": False,
+        "animated": animated,
+        "offline_safe": offline_safe,
+        "svg_sha256": svg_sha256,
+        "html_sha256": html_sha256,
+        "mesh_watertight": None,
+        "mesh_triangles": None,
+        "verdict": verdict,
+    }
+    receipt = build_signed_receipt(
+        "rattle-scene",
+        payload,
+        signing_key=signing_key,
+        schema_version=SCENE_SCHEMA_VERSION,
+    )
+    exported_files: dict[str, str] | None = None
+    if out_dir is not None:
+        target = Path(out_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        svg_path = target / "seecode.svg"
+        html_path = target / "seecode.html"
+        receipt_path = target / "seecode.receipt.json"
+        svg_path.write_text(svg, encoding="utf-8")
+        html_path.write_text(html_doc, encoding="utf-8")
+        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        exported_files = {"svg": str(svg_path), "html": str(html_path), "receipt": str(receipt_path)}
+
+    return {
+        "skill": "seecode",
+        "sentence": title,
+        "is_3d": False,
+        "animated": animated,
+        "offline_safe": offline_safe,
+        "verdict": verdict,
+        "svg": svg,
+        "html": html_doc,
+        "mesh_contract": None,
+        "nodes": nodes,
+        "edges": graph["edges"],
+        "classes": graph["classes"],
+        "functions": graph["functions"],
+        "imports": graph["imports"],
+        "receipt": receipt,
+        "files": exported_files,
+    }
 
 
 # ---------------------------------------------------------------------------
 # Skill 7: anima (3D)
 # ---------------------------------------------------------------------------
 
-def _render_anima_svg(sentence: str) -> str:
+_ANIMA_CITATIONS: dict[str, list[dict[str, Any]]] = {
+    "dna": [
+        {
+            "authors": "Watson JD, Crick FHC",
+            "year": 1953,
+            "title": "Molecular Structure of Nucleic Acids: A Structure for Deoxyribose Nucleic Acid",
+            "journal": "Nature",
+            "doi": "10.1038/171737a0",
+            "pmid": "13054692",
+        },
+        {
+            "authors": "Meselson M, Stahl FW",
+            "year": 1958,
+            "title": "The Replication of DNA in Escherichia coli",
+            "journal": "PNAS",
+            "doi": "10.1073/pnas.44.7.671",
+            "pmid": "16590258",
+        },
+    ],
+    "mitosis": [
+        {
+            "authors": "Nurse P",
+            "year": 1990,
+            "title": "Universal control mechanism regulating onset of M-phase",
+            "journal": "Nature",
+            "doi": "10.1038/344503a0",
+            "pmid": "2138713",
+        },
+        {
+            "authors": "Mitchison TJ, Salmon ED",
+            "year": 2001,
+            "title": "Mitosis: a history of division",
+            "journal": "Nature Cell Biology",
+            "doi": "10.1038/35050656",
+            "pmid": "11146645",
+        },
+    ],
+    "neuron": [
+        {
+            "authors": "Hodgkin AL, Huxley AF",
+            "year": 1952,
+            "title": "A quantitative description of membrane current and its application to conduction and excitation in nerve",
+            "journal": "Journal of Physiology",
+            "doi": "10.1113/jphysiol.1952.sp004764",
+            "pmid": "12991237",
+        },
+        {
+            "authors": "Bean BP",
+            "year": 2007,
+            "title": "The action potential in mammalian central neurons",
+            "journal": "Nature Reviews Neuroscience",
+            "doi": "10.1038/nrn2148",
+            "pmid": "17514198",
+        },
+    ],
+    "dopamine": [
+        {
+            "authors": "Beaulieu JM, Gainetdinov RR",
+            "year": 2011,
+            "title": "The Physiology, Signaling, and Pharmacology of Dopamine Receptors",
+            "journal": "Pharmacological Reviews",
+            "doi": "10.1124/pr.110.002642",
+            "pmid": "21303898",
+        },
+        {
+            "authors": "Missale C, Nash SR, Robinson SW, Jaber M, Caron MG",
+            "year": 1998,
+            "title": "Dopamine receptors: from structure to function",
+            "journal": "Physiological Reviews",
+            "doi": "10.1152/physrev.1998.78.1.189",
+            "pmid": "9457173",
+        },
+    ],
+}
+
+
+def _anima_topic(sentence: str) -> str:
     low = sentence.lower()
-    if any(k in low for k in ("mitosis", "meiosis", "division")):
+    if any(k in low for k in ("dopamine", "gpcr", "d2 receptor", "d1 receptor", "receptor")):
+        return "dopamine"
+    if any(k in low for k in ("mitosis", "meiosis", "division", "chromatid", "spindle")):
+        return "mitosis"
+    if any(k in low for k in ("neuron", "neural", "spike", "synapse", "action potential", "axon")):
+        return "neuron"
+    return "dna"
+
+
+def _anima_citations(sentence: str) -> list[dict[str, Any]]:
+    topic = _anima_topic(sentence)
+    return [dict(c) for c in _ANIMA_CITATIONS[topic]]
+
+
+def _anima_phase_and_citation_panel(
+    phases: tuple[str, ...],
+    citations: list[dict[str, Any]],
+) -> str:
+    pair_colors = ("#0EA5E9", "#10B981", "#F59E0B", "#EC4899")
+    cards: list[str] = []
+    for p_i, phase in enumerate(phases):
+        py = 96 + p_i * 70
+        col = pair_colors[p_i % len(pair_colors)]
+        cards.append(
+            f'      <rect x="576" y="{py}" width="186" height="52" rx="5" fill="#FFFFFF" stroke="#CBD5E1"/>'
+            f'      <rect x="576" y="{py}" width="5" height="52" rx="2" fill="{col}"/>'
+            f'      <circle cx="596" cy="{py + 26}" r="5" fill="{col}" class="phase-dot">'
+            f'<animate attributeName="opacity" values="0.3;1;0.3" dur="3.2s" begin="{p_i * 0.8:.1f}s" repeatCount="indefinite"/>'
+            "</circle>"
+            f'      <text x="610" y="{py + 22}" class="sf-label">{_esc(phase)}</text>'
+            f'      <text x="610" y="{py + 38}" class="sf-mono">KEYFRAME STAGE {p_i + 1}/4</text>'
+        )
+    cite_lines: list[str] = [
+        '      <rect x="30" y="388" width="732" height="44" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>',
+        '      <text x="40" y="403" class="sf-label">PEER-REVIEWED CITATIONS</text>',
+    ]
+    for ci, cite in enumerate(citations[:2]):
+        txt = f"[{ci + 1}] {cite['authors']} ({cite['year']}), {cite['journal']} — DOI:{cite['doi']} | PMID:{cite['pmid']}"
+        cite_lines.append(
+            f'      <text x="40" y="{416 + ci * 12}" class="sf-mono">{_esc(txt[:112])}</text>'
+        )
+    return "\n".join(cards + cite_lines)
+
+
+def _render_anima_svg(sentence: str) -> str:
+    topic = _anima_topic(sentence)
+    citations = _anima_citations(sentence)
+    pair_colors = ("#0EA5E9", "#10B981", "#F59E0B", "#EC4899")
+
+    if topic == "mitosis":
         mode_sub = "CELLULAR MITOSIS // SPINDLE & CHROMATID SEPARATION"
         phases = ("01 PROPHASE", "02 METAPHASE", "03 ANAPHASE", "04 TELOPHASE")
-    elif any(k in low for k in ("neuron", "neural", "spike", "synapse")):
+        spindle_lines = []
+        for dy in (-74, -44, -18, 18, 44, 74):
+            spindle_lines.append(
+                f'      <path d="M 104 236 Q 294 {236 + dy} 484 236" fill="none" stroke="#94A3B8" stroke-width="1.3" stroke-dasharray="5 4"/>'
+            )
+        chromatids = []
+        for idx_c, cy in enumerate((176, 214, 256, 294)):
+            col = pair_colors[idx_c % len(pair_colors)]
+            chromatids.append(
+                f'      <g><path d="M 284 {cy - 12} L 294 {cy} L 284 {cy + 12}" fill="none" stroke="{col}" stroke-width="5" stroke-linecap="round"/>'
+                f'<animateTransform attributeName="transform" type="translate" values="0 0; -96 0; 0 0" dur="4.2s" begin="{idx_c * 0.15:.2f}s" repeatCount="indefinite"/></g>'
+                f'      <g><path d="M 304 {cy - 12} L 294 {cy} L 304 {cy + 12}" fill="none" stroke="{col}" stroke-width="5" stroke-linecap="round"/>'
+                f'<animateTransform attributeName="transform" type="translate" values="0 0; 96 0; 0 0" dur="4.2s" begin="{idx_c * 0.15:.2f}s" repeatCount="indefinite"/></g>'
+            )
+        body = (
+            '    <g class="scene-layer" data-depth="0" data-anima-mode="mitosis">\n'
+            '      <!-- Dividing cell envelope with pinching cleavage furrow -->\n'
+            '      <path d="M 72 236 C 72 134, 194 114, 294 146 C 394 114, 516 134, 516 236 '
+            'C 516 338, 394 358, 294 326 C 194 358, 72 338, 72 236 Z" fill="#F0F9FF" stroke="#0284C7" stroke-width="2.5"/>\n'
+            '      <line x1="294" y1="138" x2="294" y2="334" stroke="#CBD5E1" stroke-width="1.5" stroke-dasharray="4 4"/>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="1">\n'
+            + "\n".join(spindle_lines) + "\n"
+            '      <circle cx="104" cy="236" r="10" fill="#F59E0B" stroke="#92400E" stroke-width="2"/>\n'
+            '      <circle cx="484" cy="236" r="10" fill="#F59E0B" stroke="#92400E" stroke-width="2"/>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="2">\n'
+            + "\n".join(chromatids) + "\n"
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="3">\n'
+            + _anima_phase_and_citation_panel(phases, citations) + "\n"
+            "    </g>"
+        )
+        footer = "PHASES: 4 // MITOSIS: SPINDLE // MODE: 3D"
+    elif topic == "neuron":
         mode_sub = "NEURAL ACTION POTENTIAL // AXON DEPOLARIZATION WAVE"
         phases = ("01 RESTING -70mV", "02 DEPOLARIZE +40mV", "03 REPOLARIZE", "04 SYNAPTIC RELEASE")
+        myelin_blocks = []
+        for mx in (212, 286, 360, 434):
+            myelin_blocks.append(
+                f'      <rect x="{mx}" y="176" width="54" height="24" rx="10" fill="#BAE6FD" stroke="#0284C7" stroke-width="1.8"/>'
+            )
+        body = (
+            '    <g class="scene-layer" data-depth="0" data-anima-mode="neuron">\n'
+            '      <!-- Dendrites, soma, axon core, synaptic terminal -->\n'
+            '      <path d="M 88 136 L 136 176 M 74 188 L 128 188 M 92 238 L 136 200 M 112 124 L 146 168" '
+            'stroke="#6366F1" stroke-width="3.5" stroke-linecap="round"/>\n'
+            '      <circle cx="156" cy="188" r="32" fill="#EDE9FE" stroke="#4F46E5" stroke-width="2.4"/>\n'
+            '      <circle cx="156" cy="188" r="12" fill="#818CF8"/>\n'
+            '      <line x1="188" y1="188" x2="516" y2="188" stroke="#4F46E5" stroke-width="7" stroke-linecap="round"/>\n'
+            '      <path d="M 516 188 L 544 166 M 516 188 L 546 188 M 516 188 L 544 210" stroke="#4F46E5" stroke-width="4" stroke-linecap="round"/>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="1">\n'
+            + "\n".join(myelin_blocks) + "\n"
+            '      <!-- Saltatory depolarization pulse hopping nodes of Ranvier -->\n'
+            '      <circle cx="198" cy="188" r="8" fill="#F59E0B" stroke="#92400E" stroke-width="1.5">\n'
+            '        <animate attributeName="cx" values="198;276;350;424;502" dur="2.2s" repeatCount="indefinite"/>\n'
+            "      </circle>\n"
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="2">\n'
+            '      <!-- Action potential voltage trace (-70mV to +40mV) -->\n'
+            '      <rect x="64" y="256" width="484" height="118" rx="6" fill="#FFFFFF" stroke="#CBD5E1"/>\n'
+            '      <line x1="94" y1="340" x2="530" y2="340" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="4 4"/>\n'
+            '      <text x="70" y="276" class="sf-mono">+40mV</text>\n'
+            '      <text x="70" y="344" class="sf-mono">-70mV</text>\n'
+            '      <polyline points="110,340 190,340 220,324 252,268 286,356 330,340 520,340" '
+            'fill="none" stroke="#E11D48" stroke-width="2.8" stroke-linejoin="round" stroke-dasharray="500" class="phase-dot">\n'
+            '        <animate attributeName="stroke-dashoffset" from="500" to="0" dur="2.2s" repeatCount="indefinite"/>\n'
+            "      </polyline>\n"
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="3">\n'
+            + _anima_phase_and_citation_panel(phases, citations) + "\n"
+            "    </g>"
+        )
+        footer = "SPIKE: +40mV // AXON: MYELINATED // MODE: 3D"
+    elif topic == "dopamine":
+        mode_sub = "DOPAMINE RECEPTOR (7TM GPCR) // LIGAND DOCKING & G-PROTEIN CASCADE"
+        phases = ("01 DOPAMINE DOCK", "02 TM6 CONFORMATION", "03 G-ALPHA ACTIVATE", "04 cAMP CASCADE")
+        helices = []
+        for h_i in range(7):
+            hx = 128 + h_i * 54
+            col = "#0284C7" if h_i % 2 == 0 else "#0EA5E9"
+            helices.append(
+                f'      <rect x="{hx}" y="154" width="26" height="118" rx="13" fill="{col}" stroke="#0F172A" stroke-width="1.5"/>'
+                f'      <text x="{hx + 13}" y="217" text-anchor="middle" class="sf-badge">TM{h_i + 1}</text>'
+            )
+        loops = [
+            '      <path d="M 141 154 C 141 132, 195 132, 195 154 M 249 154 C 249 132, 303 132, 303 154 M 357 154 C 357 132, 411 132, 411 154" fill="none" stroke="#0369A1" stroke-width="3.5"/>',
+            '      <path d="M 195 272 C 195 296, 249 296, 249 272 M 303 272 C 303 296, 357 296, 357 272 M 411 272 C 411 296, 465 296, 465 272" fill="none" stroke="#0369A1" stroke-width="3.5"/>',
+        ]
+        body = (
+            '    <g class="scene-layer" data-depth="0" data-anima-mode="dopamine">\n'
+            '      <!-- Phospholipid bilayer membrane -->\n'
+            '      <rect x="64" y="172" width="484" height="82" rx="8" fill="#FEF3C7" stroke="#D97706" stroke-width="1.8" opacity="0.85"/>\n'
+            '      <text x="76" y="164" class="sf-mono">EXTRACELLULAR SYNAPTIC CLEFT</text>\n'
+            '      <text x="76" y="272" class="sf-mono">INTRACELLULAR CYTOPLASM</text>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="1">\n'
+            + "\n".join(loops + helices) + "\n"
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="2">\n'
+            '      <!-- Animated dopamine ligand docking into orthosteric TM3-TM5 pocket -->\n'
+            '      <g>\n'
+            '        <polygon points="276,96 290,104 290,120 276,128 262,120 262,104" fill="#EC4899" stroke="#831843" stroke-width="1.6"/>\n'
+            '        <text x="276" y="116" text-anchor="middle" class="sf-badge">DA</text>\n'
+            '        <animateTransform attributeName="transform" type="translate" values="0 -14; 0 44; 0 -14" dur="3.4s" repeatCount="indefinite"/>\n'
+            "      </g>\n"
+            '      <!-- Intracellular heterotrimeric G-protein complex (Galpha + Gbetagamma) -->\n'
+            '      <ellipse cx="322" cy="330" rx="44" ry="24" fill="#34D399" stroke="#065F46" stroke-width="1.8">\n'
+            '        <animate attributeName="cx" values="322;366;322" dur="3.4s" repeatCount="indefinite"/>\n'
+            "      </ellipse>\n"
+            '      <text x="322" y="334" text-anchor="middle" class="sf-label">Gα / GTP</text>\n'
+            '      <ellipse cx="436" cy="336" rx="34" ry="20" fill="#A78BFA" stroke="#4C1D95" stroke-width="1.8"/>\n'
+            '      <text x="436" y="340" text-anchor="middle" class="sf-label">Gβγ</text>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="3">\n'
+            + _anima_phase_and_citation_panel(phases, citations) + "\n"
+            "    </g>"
+        )
+        footer = "RECEPTOR: 7TM GPCR // LIGAND: DOPAMINE // MODE: 3D"
     else:
         mode_sub = "DNA DOUBLE HELIX // BASE-PAIR UNWINDING & REPLICATION"
         phases = ("01 HELICASE UNWIND", "02 BASE PAIRING A-T/G-C", "03 LEADING STRAND", "04 PROOFREAD")
-
-    # Render an animated 3D-projected double helix with depth-sorted beads & rungs
-    steps = 12
-    strand_a_pts: list[tuple[float, float]] = []
-    strand_b_pts: list[tuple[float, float]] = []
-    rungs: list[str] = []
-    beads: list[str] = []
-
-    pair_colors = ("#0EA5E9", "#10B981", "#F59E0B", "#EC4899")
-    for i in range(steps):
-        x = 112.0 + i * 38.0
-        angle = i * 0.58
-        amp = 62.0
-        ya = 252.0 + math.sin(angle) * amp
-        yb = 252.0 - math.sin(angle) * amp
-        strand_a_pts.append((x, ya))
-        strand_b_pts.append((x, yb))
-        depth_scale = 0.78 + 0.28 * ((math.cos(angle) + 1.0) / 2.0)
-        r_a = round(8.5 * depth_scale, 1)
-        r_b = round(8.5 * (1.84 - depth_scale), 1)
-        col = pair_colors[i % len(pair_colors)]
-
-        rungs.append(
-            f'      <line x1="{x:.1f}" y1="{ya:.1f}" x2="{x:.1f}" y2="{yb:.1f}" '
-            f'stroke="{col}" stroke-width="3.2" stroke-linecap="round" opacity="0.85">'
-            f'<animate attributeName="opacity" values="0.45;1;0.45" dur="2.6s" begin="{i * 0.16:.2f}s" repeatCount="indefinite"/>'
-            "</line>"
+        steps = 12
+        strand_a_pts: list[tuple[float, float]] = []
+        strand_b_pts: list[tuple[float, float]] = []
+        rungs: list[str] = []
+        beads: list[str] = []
+        for i in range(steps):
+            x = 112.0 + i * 38.0
+            angle = i * 0.58
+            amp = 56.0
+            ya = 232.0 + math.sin(angle) * amp
+            yb = 232.0 - math.sin(angle) * amp
+            strand_a_pts.append((x, ya))
+            strand_b_pts.append((x, yb))
+            depth_scale = 0.78 + 0.28 * ((math.cos(angle) + 1.0) / 2.0)
+            r_a = round(8.5 * depth_scale, 1)
+            r_b = round(8.5 * (1.84 - depth_scale), 1)
+            col = pair_colors[i % len(pair_colors)]
+            rungs.append(
+                f'      <line x1="{x:.1f}" y1="{ya:.1f}" x2="{x:.1f}" y2="{yb:.1f}" '
+                f'stroke="{col}" stroke-width="3.2" stroke-linecap="round" opacity="0.85">'
+                f'<animate attributeName="opacity" values="0.45;1;0.45" dur="2.6s" begin="{i * 0.16:.2f}s" repeatCount="indefinite"/>'
+                "</line>"
+            )
+            beads.append(
+                f'      <circle cx="{x:.1f}" cy="{ya:.1f}" r="{r_a}" fill="#0284C7" stroke="#0F172A" stroke-width="1.2">'
+                f'<animate attributeName="cy" values="{ya:.1f};{yb:.1f};{ya:.1f}" dur="4.8s" begin="{i * 0.12:.2f}s" repeatCount="indefinite"/>'
+                "</circle>"
+                f'      <circle cx="{x:.1f}" cy="{yb:.1f}" r="{r_b}" fill="#E11D48" stroke="#0F172A" stroke-width="1.2">'
+                f'<animate attributeName="cy" values="{yb:.1f};{ya:.1f};{yb:.1f}" dur="4.8s" begin="{i * 0.12:.2f}s" repeatCount="indefinite"/>'
+                "</circle>"
+            )
+        body = (
+            '    <g class="scene-layer" data-depth="0" data-anima-mode="dna">\n'
+            f'      <polyline points="{_pts(strand_a_pts)}" fill="none" stroke="#94A3B8" stroke-width="2" stroke-dasharray="6 4"/>\n'
+            f'      <polyline points="{_pts(strand_b_pts)}" fill="none" stroke="#94A3B8" stroke-width="2" stroke-dasharray="6 4"/>\n'
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="1">\n'
+            + "\n".join(rungs) + "\n"
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="2">\n'
+            + "\n".join(beads) + "\n"
+            "    </g>\n"
+            '    <g class="scene-layer" data-depth="3">\n'
+            + _anima_phase_and_citation_panel(phases, citations) + "\n"
+            "    </g>"
         )
-        beads.append(
-            f'      <circle cx="{x:.1f}" cy="{ya:.1f}" r="{r_a}" fill="#0284C7" stroke="#0F172A" stroke-width="1.2">'
-            f'<animate attributeName="cy" values="{ya:.1f};{yb:.1f};{ya:.1f}" dur="4.8s" begin="{i * 0.12:.2f}s" repeatCount="indefinite"/>'
-            "</circle>"
-            f'      <circle cx="{x:.1f}" cy="{yb:.1f}" r="{r_b}" fill="#E11D48" stroke="#0F172A" stroke-width="1.2">'
-            f'<animate attributeName="cy" values="{yb:.1f};{ya:.1f};{yb:.1f}" dur="4.8s" begin="{i * 0.12:.2f}s" repeatCount="indefinite"/>'
-            "</circle>"
-        )
-
-    phase_cards: list[str] = []
-    for p_i, phase in enumerate(phases):
-        py = 114 + p_i * 78
-        col = pair_colors[p_i % len(pair_colors)]
-        phase_cards.append(
-            f'      <rect x="576" y="{py}" width="186" height="54" rx="5" fill="#FFFFFF" stroke="#CBD5E1"/>'
-            f'      <rect x="576" y="{py}" width="5" height="54" rx="2" fill="{col}"/>'
-            f'      <circle cx="596" cy="{py + 27}" r="5" fill="{col}" class="phase-dot">'
-            f'<animate attributeName="opacity" values="0.3;1;0.3" dur="3.2s" begin="{p_i * 0.8:.1f}s" repeatCount="indefinite"/>'
-            "</circle>"
-            f'      <text x="610" y="{py + 24}" class="sf-label">{_esc(phase)}</text>'
-            f'      <text x="610" y="{py + 40}" class="sf-mono">KEYFRAME STAGE {p_i + 1}/4</text>'
-        )
-
-    body = (
-        '    <g class="scene-layer" data-depth="0">\n'
-        f'      <polyline points="{_pts(strand_a_pts)}" fill="none" stroke="#94A3B8" stroke-width="2" stroke-dasharray="6 4"/>\n'
-        f'      <polyline points="{_pts(strand_b_pts)}" fill="none" stroke="#94A3B8" stroke-width="2" stroke-dasharray="6 4"/>\n'
-        "    </g>\n"
-        '    <g class="scene-layer" data-depth="1">\n'
-        + "\n".join(rungs) + "\n"
-        "    </g>\n"
-        '    <g class="scene-layer" data-depth="2">\n'
-        + "\n".join(beads) + "\n"
-        "    </g>\n"
-        '    <g class="scene-layer" data-depth="3">\n'
-        + "\n".join(phase_cards) + "\n"
-        "    </g>"
-    )
+        footer = "PHASES: 4 // HELIX: WATERTIGHT // MODE: 3D"
 
     css = (
         "    @keyframes phasePulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.12); } }\n"
@@ -1450,7 +2061,7 @@ def _render_anima_svg(sentence: str) -> str:
         css_extra=css,
         defs_extra="",
         body=body,
-        footer_right="PHASES: 4 // HELIX: WATERTIGHT // MODE: 3D",
+        footer_right=footer,
     )
 
 
@@ -1715,6 +2326,7 @@ def _build_html_viewer(
     is_3d: bool,
     mesh_contract: dict[str, Any] | None,
     verdict: str,
+    citations: list[dict[str, Any]] | None = None,
 ) -> str:
     safe_title = _esc(_short_title(sentence, 72))
     safe_sentence = _esc(sentence)
@@ -1733,8 +2345,18 @@ def _build_html_viewer(
     else:
         mesh_rows = "<tr><th>3D Mesh</th><td>N/A (2D isometric skill)</td></tr>"
 
+    citation_html = ""
+    if citations:
+        items = "".join(
+            f"<li><strong>{_esc(str(c['authors']))}</strong> ({_esc(str(c['year']))}). "
+            f"{_esc(str(c['title']))}. <em>{_esc(str(c['journal']))}</em>. "
+            f"DOI: {_esc(str(c['doi']))} | PMID: {_esc(str(c['pmid']))}</li>"
+            for c in citations
+        )
+        citation_html = f'<div class="citations"><h2>Peer-Reviewed Citations</h2><ol>{items}</ol></div>'
+
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
@@ -1747,6 +2369,16 @@ def _build_html_viewer(
       --muted: #475569;
       --border: #cbd5e1;
       --accent: #0284c7;
+      --btn-sec-bg: #e2e8f0;
+    }}
+    :root[data-theme="dark"] {{
+      --bg: #0b1120;
+      --card: #111827;
+      --ink: #f1f5f9;
+      --muted: #94a3b8;
+      --border: #334155;
+      --accent: #38bdf8;
+      --btn-sec-bg: #1e293b;
     }}
     * {{ box-sizing: border-box; }}
     body {{
@@ -1797,7 +2429,7 @@ def _build_html_viewer(
     }}
     button {{
       background: var(--ink);
-      color: #ffffff;
+      color: var(--card);
       border: none;
       border-radius: 5px;
       padding: 7px 12px;
@@ -1805,7 +2437,7 @@ def _build_html_viewer(
       cursor: pointer;
     }}
     button.secondary {{
-      background: #e2e8f0;
+      background: var(--btn-sec-bg);
       color: var(--ink);
     }}
     h2 {{
@@ -1820,6 +2452,19 @@ def _build_html_viewer(
       margin: 0 0 12px 0;
       word-break: break-word;
     }}
+    .citations {{
+      margin-top: 14px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+    }}
+    .citations ol {{
+      margin: 6px 0 0 18px;
+      padding: 0;
+    }}
+    .citations li {{
+      margin-bottom: 6px;
+    }}
     table {{
       width: 100%;
       border-collapse: collapse;
@@ -1828,7 +2473,7 @@ def _build_html_viewer(
     th, td {{
       text-align: left;
       padding: 6px 4px;
-      border-bottom: 1px solid #e2e8f0;
+      border-bottom: 1px solid var(--border);
       vertical-align: top;
       word-break: break-all;
     }}
@@ -1840,6 +2485,39 @@ def _build_html_viewer(
       background: #0f172a;
       color: #ffffff;
       font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+      *, *::before, *::after {{
+        animation-duration: 0.001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.001ms !important;
+      }}
+      #stage svg, #stage svg * {{
+        animation-play-state: paused !important;
+      }}
+    }}
+    @media print {{
+      @page {{
+        size: A4 landscape;
+        margin: 12mm;
+      }}
+      body {{
+        background: #ffffff !important;
+        color: #000000 !important;
+        padding: 0;
+      }}
+      .controls {{
+        display: none !important;
+      }}
+      .shell {{
+        display: block;
+        max-width: none;
+      }}
+      .panel {{
+        border: 1px solid #cbd5e1;
+        break-inside: avoid;
+        margin-bottom: 10px;
+      }}
     }}
   </style>
 </head>
@@ -1854,6 +2532,7 @@ def _build_html_viewer(
           <span id="explode-val">0%</span>
         </label>
         <button id="toggle-anim" type="button">Pause Animation</button>
+        <button id="toggle-theme" class="secondary" type="button">Dark Theme</button>
         <button id="reset-view" class="secondary" type="button">Reset</button>
       </div>
     </section>
@@ -1867,16 +2546,28 @@ def _build_html_viewer(
         {mesh_rows}
         <tr><th>SVG SHA-256</th><td>{_esc(svg_sha256)}</td></tr>
       </table>
+      {citation_html}
     </aside>
   </main>
   <script>
     (function () {{
+      var root = document.documentElement;
       var svg = document.querySelector("#stage svg");
       var slider = document.getElementById("explode-slider");
       var valLabel = document.getElementById("explode-val");
       var toggleBtn = document.getElementById("toggle-anim");
+      var themeBtn = document.getElementById("toggle-theme");
       var resetBtn = document.getElementById("reset-view");
       var paused = false;
+
+      if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {{
+        paused = true;
+        if (svg) {{
+          svg.classList.add("paused");
+          if (typeof svg.pauseAnimations === "function") svg.pauseAnimations();
+        }}
+        toggleBtn.textContent = "Resume Animation";
+      }}
 
       function applyExplode(pct) {{
         valLabel.textContent = pct + "%";
@@ -1903,10 +2594,18 @@ def _build_html_viewer(
         toggleBtn.textContent = paused ? "Resume Animation" : "Pause Animation";
       }});
 
+      themeBtn.addEventListener("click", function () {{
+        var dark = root.getAttribute("data-theme") === "dark";
+        root.setAttribute("data-theme", dark ? "light" : "dark");
+        themeBtn.textContent = dark ? "Dark Theme" : "Light Theme";
+      }});
+
       resetBtn.addEventListener("click", function () {{
         slider.value = "0";
         applyExplode(0);
         if (paused) toggleBtn.click();
+        root.setAttribute("data-theme", "light");
+        themeBtn.textContent = "Dark Theme";
       }});
     }})();
   </script>
@@ -1970,6 +2669,7 @@ def render_scene(
     animated = bool(_ANIM_TAG_RE.search(svg))
 
     # Construct and contract-check watertight 3D mesh for 3D skills
+    mesh: Mesh | None = None
     mesh_contract: dict[str, Any] | None = None
     mesh_watertight: bool | None = None
     mesh_triangles: int | None = None
@@ -1988,6 +2688,7 @@ def render_scene(
             mesh_triangles = 0
             mesh_volume_positive = False
 
+    citations = _anima_citations(sentence) if resolved_skill == "anima" else []
     svg_sha256 = sha256_bytes(svg.encode("utf-8"))
 
     # Preliminary verdict for display inside HTML viewer, then verify offline safety on final HTML
@@ -2008,6 +2709,7 @@ def render_scene(
         is_3d=is_3d,
         mesh_contract=mesh_contract,
         verdict="win" if prelim_win else "rejected",
+        citations=citations,
     )
     offline_safe, _ = check_offline_safe(svg, html_doc)
 
@@ -2057,6 +2759,18 @@ def render_scene(
             "html": str(html_path),
             "receipt": str(receipt_path),
         }
+        if is_3d and mesh is not None:
+            stl_path = target / f"{resolved_skill}.stl"
+            glb_path = target / f"{resolved_skill}.glb"
+            export_stl(mesh, stl_path)
+            mat = MaterialSpec(name=f"{resolved_skill}_mat", color_hex="#38BDF8", roughness=0.45, metallic=0.15)
+            export_glb(
+                [MeshPart(name=resolved_skill, category="scene", material=mat.name, mesh=mesh)],
+                {mat.name: mat},
+                glb_path,
+            )
+            exported_files["stl"] = str(stl_path)
+            exported_files["glb"] = str(glb_path)
 
     return {
         "skill": resolved_skill,
@@ -2068,6 +2782,7 @@ def render_scene(
         "svg": svg,
         "html": html_doc,
         "mesh_contract": mesh_contract,
+        "citations": citations,
         "receipt": receipt,
         "files": exported_files,
     }

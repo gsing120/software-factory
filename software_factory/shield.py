@@ -25,6 +25,7 @@ import hmac
 import json
 import re
 import tempfile
+import textwrap
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,7 +33,7 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 TOOL_NAME = "rattle-shield"
-CATEGORIES: tuple[str, ...] = ("xss", "upload", "webhook", "secret", "authz")
+CATEGORIES: tuple[str, ...] = ("xss", "upload", "webhook", "secret", "authz", "injection", "deser")
 SEVERITY_PENALTY: dict[str, int] = {
     "critical": 25,
     "high": 15,
@@ -166,10 +167,44 @@ _PROVIDER_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Stripe live secret key", re.compile(r"\b[sr]k_live_[A-Za-z0-9]{16,}\b")),
     ("Stripe webhook secret", re.compile(r"\bwhsec_[A-Za-z0-9]{16,}\b")),
     ("Slack API token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b")),
+    ("OpenAI API key", re.compile(r"\bsk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}\b")),
+    ("Anthropic API key", re.compile(r"\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    (
+        "Database connection URL with credentials",
+        re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@\"']+:[^/\s@\"']+@[^\s\"']+"),
+    ),
     (
         "PEM private key block",
         re.compile(r"-----BEGIN[ ](?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE[ ]KEY-----"),
     ),
+)
+
+_RE_SERVED_WEB_ROOT = re.compile(
+    r"(?:^|[\\/\.])(?:public|static|www|htdocs|dist)(?:[\\/]|$)",
+    re.IGNORECASE,
+)
+_RE_JS_WEBROOT_UPLOAD = re.compile(
+    r"(?:\b(?:dest|destination|uploadDir|uploadPath|path\.join|path\.resolve|writeFile(?:Sync)?|createWriteStream)\b[^;\n]*"
+    r"['\"][^'\"]*(?:^|[\\/\.])(?:public|static|www|htdocs|dist)(?:[\\/]|['\"]))",
+    re.IGNORECASE,
+)
+_RE_SQL_KEYWORDS = re.compile(r"\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|EXEC)\b", re.IGNORECASE)
+_RE_JS_SQLI = re.compile(
+    r"\.(?:query|execute)\s*\(\s*(?:`[^`]*(?:SELECT|INSERT|UPDATE|DELETE)[^`]*\$\{|"
+    r"['\"][^'\"]*(?:SELECT|INSERT|UPDATE|DELETE)[^'\"]*['\"]\s*\+)",
+    re.IGNORECASE,
+)
+_RE_JS_CMDI = re.compile(
+    r"\b(?:child_process\.)?exec(?:Sync)?\s*\(\s*(?:`[^`]*\$\{|[^,)'\"]*\+)",
+)
+_RE_JS_WEAK_JWT = re.compile(
+    r"(?:\balgorithms\s*:\s*\[[^\]]*['\"]none['\"]|\bverify_?signature\s*:\s*false\b)",
+    re.IGNORECASE,
+)
+_RE_TIMESTAMP_WEBHOOK_HEADER = re.compile(
+    r"^(?:stripe-signature|svix-timestamp|webhook-timestamp|x-slack-request-timestamp)$",
+    re.IGNORECASE,
 )
 
 _RE_SECRET_NAME = re.compile(
@@ -249,26 +284,59 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _redact_secret_snippet(snippet: str) -> str:
-    """Mask raw credential tokens so scan receipts never echo live secrets."""
+_RE_GENERIC_SECRET_REDACT = re.compile(
+    r"""(["']?[A-Za-z_][A-Za-z0-9_-]*(?:api_?key|secret|jwt_?secret|private_?key|"""
+    r"""access_?token|auth_?token|bearer_?token|client_?secret|webhook_?secret|signing_?key|"""
+    r"""signing_?secret|db_?pass(?:word)?|password|passwd|encryption_?key|master_?key|token_?secret)["']?"""
+    r"""\s*[:=]\s*)(["']?)([^\s"'#;,}{]+)(\2)""",
+    re.IGNORECASE,
+)
+
+
+def _mask_secret_value(val: str) -> str:
+    if len(val) <= 6:
+        return "****"
+    if len(val) <= 10:
+        return f"{val[:2]}****{val[-2:]}"
+    return f"{val[:4]}****{val[-3:]}"
+
+
+def _redact_secret_snippet(snippet: str, secret_value: str | None = None) -> str:
+    """Mask raw credential tokens and generic secret literals so receipts never echo live secrets."""
     out = snippet
     for _, pat in _PROVIDER_SECRET_PATTERNS:
         def _mask(match: re.Match[str]) -> str:
             val = match.group(0)
+            if "://" in val and "@" in val:
+                scheme_rest = val.split("://", 1)
+                creds_host = scheme_rest[1].split("@", 1)
+                user = creds_host[0].split(":", 1)[0]
+                return f"{scheme_rest[0]}://{user}:****@{creds_host[1]}"
             if len(val) <= 10:
                 return "****"
             return f"{val[:6]}****{val[-4:]}"
         out = pat.sub(_mask, out)
+
+    if secret_value:
+        out = out.replace(secret_value, _mask_secret_value(secret_value))
+
+    def _mask_generic(match: re.Match[str]) -> str:
+        prefix, quote, val, end_quote = match.group(1), match.group(2), match.group(3), match.group(4)
+        if "****" in val:
+            return match.group(0)
+        return f"{prefix}{quote}{_mask_secret_value(val)}{end_quote}"
+
+    out = _RE_GENERIC_SECRET_REDACT.sub(_mask_generic, out)
     return out
 
 
-def _snippet(lines: list[str], line_no: int, *, redact: bool = False) -> str:
+def _snippet(lines: list[str], line_no: int, *, redact: bool = False, secret_value: str | None = None) -> str:
     if 1 <= line_no <= len(lines):
         raw = lines[line_no - 1].strip()
     else:
         raw = ""
     if redact:
-        raw = _redact_secret_snippet(raw)
+        raw = _redact_secret_snippet(raw, secret_value=secret_value)
     if len(raw) > 160:
         return raw[:157] + "..."
     return raw
@@ -286,6 +354,7 @@ def _make_finding(
     message: str,
     root_cause_fix: str,
     redact: bool = False,
+    secret_value: str | None = None,
 ) -> dict[str, Any]:
     return {
         "rule_id": rule_id,
@@ -294,7 +363,7 @@ def _make_finding(
         "cwe": cwe,
         "file": file,
         "line": max(1, int(line)),
-        "snippet": _snippet(lines, line, redact=redact),
+        "snippet": _snippet(lines, line, redact=redact, secret_value=secret_value),
         "message": message,
         "root_cause_fix": root_cause_fix,
     }
@@ -523,9 +592,38 @@ def _scan_python_ast(text: str, filename: str, lines: list[str]) -> list[dict[st
     # Track lines that already emitted SHIELD-SECRET-001 to prevent duplicate SHIELD-SECRET-002
     secret_provider_lines: set[int] = set()
 
-    # 1. Module-wide AST checks: XSS calls, provider secrets, secret assignments, dangerous allowlists
+    # Track dynamic SQL string variables (f-string / concat / % / .format)
+    dynamic_sql_vars: set[str] = set()
     for node in ast.walk(tree):
-        # XSS: bare eval() and dynamic Markup() / render_template_string()
+        if isinstance(node, ast.Assign) and node.value is not None:
+            is_dyn_sql = False
+            if isinstance(node.value, ast.JoinedStr):
+                joined_txt = "".join(
+                    v.value for v in node.value.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                )
+                if _RE_SQL_KEYWORDS.search(joined_txt):
+                    is_dyn_sql = True
+            elif isinstance(node.value, ast.BinOp) and isinstance(node.value.op, (ast.Add, ast.Mod)):
+                if isinstance(node.value.left, ast.Constant) and isinstance(node.value.left.value, str):
+                    if _RE_SQL_KEYWORDS.search(node.value.left.value):
+                        is_dyn_sql = True
+            elif (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and node.value.func.attr == "format"
+                and isinstance(node.value.func.value, ast.Constant)
+                and isinstance(node.value.func.value.value, str)
+                and _RE_SQL_KEYWORDS.search(node.value.func.value.value)
+            ):
+                is_dyn_sql = True
+            if is_dyn_sql:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        dynamic_sql_vars.add(tgt.id)
+
+    # 1. Module-wide AST checks: XSS calls, SAST sinks, provider secrets, secret assignments, dangerous allowlists
+    for node in ast.walk(tree):
+        # XSS & High-Signal SAST sinks (SQLi, CMDi, Unsafe Deser, Weak JWT)
         if isinstance(node, ast.Call):
             fn_name = _dotted_name(node.func)
             tail = fn_name.rsplit(".", 1)[-1]
@@ -582,6 +680,145 @@ def _scan_python_ast(text: str, filename: str, lines: list[str]) -> list[dict[st
                             message="Jinja '| safe' filter disables HTML auto-escaping.",
                             root_cause_fix="Remove '| safe' to keep Jinja auto-escaping enabled, or sanitize HTML via an explicit allowlist sanitizer.",
                         ))
+
+            # SQL Injection (CWE-89): dynamic string interpolation/concat in .execute() / .executemany() / .raw()
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"execute", "executemany", "raw"} and node.args:
+                sql_arg = node.args[0]
+                is_sqli = (
+                    isinstance(sql_arg, ast.JoinedStr)
+                    or (isinstance(sql_arg, ast.BinOp) and isinstance(sql_arg.op, (ast.Add, ast.Mod)))
+                    or (
+                        isinstance(sql_arg, ast.Call)
+                        and isinstance(sql_arg.func, ast.Attribute)
+                        and sql_arg.func.attr == "format"
+                    )
+                    or (isinstance(sql_arg, ast.Name) and sql_arg.id in dynamic_sql_vars)
+                )
+                if is_sqli:
+                    findings.append(_make_finding(
+                        rule_id="SHIELD-SQLI-001",
+                        category="injection",
+                        severity="critical",
+                        cwe="CWE-89",
+                        file=filename,
+                        line=node.lineno,
+                        lines=lines,
+                        message=f"Dynamic SQL string constructed in '.{node.func.attr}()' enables SQL injection.",
+                        root_cause_fix="Use parameterized queries with placeholders (e.g. cursor.execute('SELECT ... WHERE id = ?', (user_id,))) instead of f-strings, concatenation, or .format().",
+                    ))
+
+            # Command Injection (CWE-78): subprocess.*(..., shell=True) with non-literal cmd, or os.system/popen
+            if fn_name in {
+                "subprocess.run", "subprocess.Popen", "subprocess.call",
+                "subprocess.check_call", "subprocess.check_output",
+            }:
+                shell_true = any(
+                    kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                    for kw in node.keywords
+                )
+                cmd_node = node.args[0] if node.args else next(
+                    (kw.value for kw in node.keywords if kw.arg == "args"), None
+                )
+                if shell_true and cmd_node is not None and not (isinstance(cmd_node, ast.Constant) and isinstance(cmd_node.value, str)):
+                    findings.append(_make_finding(
+                        rule_id="SHIELD-CMDI-001",
+                        category="injection",
+                        severity="critical",
+                        cwe="CWE-78",
+                        file=filename,
+                        line=node.lineno,
+                        lines=lines,
+                        message=f"Non-literal command passed to '{fn_name}(..., shell=True)' enables command injection.",
+                        root_cause_fix="Pass an argument list without a shell (shell=False, e.g. subprocess.run(['cmd', arg])) and validate untrusted arguments against an allowlist.",
+                    ))
+            elif fn_name in {"os.system", "os.popen"} and node.args:
+                if not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+                    findings.append(_make_finding(
+                        rule_id="SHIELD-CMDI-001",
+                        category="injection",
+                        severity="critical",
+                        cwe="CWE-78",
+                        file=filename,
+                        line=node.lineno,
+                        lines=lines,
+                        message=f"Non-literal command passed to '{fn_name}()' enables command injection.",
+                        root_cause_fix="Replace os.system()/os.popen() with subprocess.run([...], shell=False) using an explicit argv list.",
+                    ))
+
+            # Unsafe Deserialization (CWE-502): pickle/cPickle/marshal/shelve & yaml.load without SafeLoader
+            if fn_name in {"pickle.loads", "pickle.load", "cPickle.loads", "cPickle.load", "marshal.loads", "shelve.open"}:
+                findings.append(_make_finding(
+                    rule_id="SHIELD-DESER-001",
+                    category="deser",
+                    severity="critical",
+                    cwe="CWE-502",
+                    file=filename,
+                    line=node.lineno,
+                    lines=lines,
+                    message=f"Unsafe deserialization via '{fn_name}()' enables arbitrary code execution.",
+                    root_cause_fix="Use safe data serialization formats such as json.loads() with schema validation instead of pickle/marshal/shelve.",
+                ))
+            elif fn_name == "yaml.unsafe_load":
+                findings.append(_make_finding(
+                    rule_id="SHIELD-DESER-001",
+                    category="deser",
+                    severity="critical",
+                    cwe="CWE-502",
+                    file=filename,
+                    line=node.lineno,
+                    lines=lines,
+                    message="Unsafe YAML deserialization via yaml.unsafe_load() enables arbitrary object instantiation.",
+                    root_cause_fix="Replace yaml.unsafe_load() with yaml.safe_load().",
+                ))
+            elif fn_name == "yaml.load":
+                loader_kw = next((kw.value for kw in node.keywords if kw.arg == "Loader"), None)
+                if loader_kw is None and len(node.args) >= 2:
+                    loader_kw = node.args[1]
+                loader_name = _dotted_name(loader_kw) if loader_kw is not None else ""
+                if loader_name.rsplit(".", 1)[-1] not in {"SafeLoader", "CSafeLoader", "BaseLoader"}:
+                    findings.append(_make_finding(
+                        rule_id="SHIELD-DESER-001",
+                        category="deser",
+                        severity="critical",
+                        cwe="CWE-502",
+                        file=filename,
+                        line=node.lineno,
+                        lines=lines,
+                        message="yaml.load() called without SafeLoader enables arbitrary code execution.",
+                        root_cause_fix="Use yaml.safe_load() or pass Loader=yaml.SafeLoader explicitly.",
+                    ))
+
+            # Weak JWT verification (CWE-347): verify_signature=False or algorithms=["none"]
+            if fn_name in {"jwt.decode", "jose.jwt.decode"} or (tail == "decode" and "jwt" in fn_name.lower()):
+                weak_jwt_reason = ""
+                for kw in node.keywords:
+                    if kw.arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                        weak_jwt_reason = "verify=False disables JWT signature verification"
+                    elif kw.arg == "options" and isinstance(kw.value, ast.Dict):
+                        for dk, dv in zip(kw.value.keys, kw.value.values):
+                            if (
+                                isinstance(dk, ast.Constant)
+                                and dk.value == "verify_signature"
+                                and isinstance(dv, ast.Constant)
+                                and dv.value is False
+                            ):
+                                weak_jwt_reason = "options={'verify_signature': False} disables JWT signature verification"
+                    elif kw.arg == "algorithms" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+                        for elt in kw.value.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.strip().lower() == "none":
+                                weak_jwt_reason = "algorithms=['none'] allows unsigned JWT forgery"
+                if weak_jwt_reason:
+                    findings.append(_make_finding(
+                        rule_id="SHIELD-JWT-001",
+                        category="authz",
+                        severity="critical",
+                        cwe="CWE-347",
+                        file=filename,
+                        line=node.lineno,
+                        lines=lines,
+                        message=f"Weak JWT validation in '{fn_name}()': {weak_jwt_reason}.",
+                        root_cause_fix="Always verify JWT signatures with an explicit allowlisted asymmetric/HMAC algorithm (e.g. algorithms=['HS256'] or ['RS256']) and never disable verify_signature.",
+                    ))
 
         # Provider secret tokens in string literals (excluding docstrings and re.compile args)
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -668,6 +905,7 @@ def _scan_python_ast(text: str, filename: str, lines: list[str]) -> list[dict[st
                             message=f"Hardcoded secret literal assigned to '{name}'.",
                             root_cause_fix=f"Load '{name}' from os.environ or a secret manager at runtime and fail closed if unset.",
                             redact=True,
+                            secret_value=value_node.value,
                         ))
 
         # Dict literal secret entries: {"jwt_secret": "hardcoded..."}
@@ -694,6 +932,7 @@ def _scan_python_ast(text: str, filename: str, lines: list[str]) -> list[dict[st
                         message=f"Hardcoded secret literal in dictionary key '{k_node.value}'.",
                         root_cause_fix=f"Read '{k_node.value}' from environment variables or a secret manager rather than embedding a literal.",
                         redact=True,
+                        secret_value=v_node.value,
                     ))
 
         # Non-constant-time signature comparison in AST (== or !=)
@@ -915,7 +1154,7 @@ def _scan_python_ast(text: str, filename: str, lines: list[str]) -> list[dict[st
                 missing.append("extension/MIME allowlist")
             if not has_size_check:
                 missing.append("file size limit")
-            if missing and not upload_sink_flagged:
+            if missing:
                 findings.append(_make_finding(
                     rule_id="SHIELD-UPLOAD-004",
                     category="upload",
@@ -928,7 +1167,143 @@ def _scan_python_ast(text: str, filename: str, lines: list[str]) -> list[dict[st
                     root_cause_fix="Enforce both a strict non-executable extension/MIME allowlist and a maximum byte size limit before persisting uploaded files.",
                 ))
 
-        # --- 3c. Webhook signature verification ---
+            # Uploads written into served web roots (public/, static/, www/, htdocs/, dist/)
+            webroot_flagged = False
+            for sub in ast.walk(fn):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and id(sub) not in docstring_ids:
+                    if _RE_SERVED_WEB_ROOT.search(sub.value):
+                        findings.append(_make_finding(
+                            rule_id="SHIELD-UPLOAD-005",
+                            category="upload",
+                            severity="high",
+                            cwe="CWE-434",
+                            file=filename,
+                            line=sub.lineno,
+                            lines=lines,
+                            message=f"Upload handler '{fn.name}' writes user files into a served web root ('{sub.value}').",
+                            root_cause_fix="Store uploaded files outside served web roots (e.g. /var/uploads or private object storage) and serve them with Content-Disposition: attachment from a separate non-scriptable domain.",
+                        ))
+                        webroot_flagged = True
+                        break
+            if not webroot_flagged:
+                # Check module-level UPLOAD_ROOT/UPLOAD_DIR constants referenced in this function
+                for mod_node in tree.body:
+                    if isinstance(mod_node, ast.Assign) and isinstance(mod_node.value, (ast.Constant, ast.Call)):
+                        tgt_names = [t.id.lower() for t in mod_node.targets if isinstance(t, ast.Name)]
+                        if any(tn in fn_ids for tn in tgt_names):
+                            for sub in ast.walk(mod_node.value):
+                                if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and _RE_SERVED_WEB_ROOT.search(sub.value):
+                                    findings.append(_make_finding(
+                                        rule_id="SHIELD-UPLOAD-005",
+                                        category="upload",
+                                        severity="high",
+                                        cwe="CWE-434",
+                                        file=filename,
+                                        line=mod_node.lineno,
+                                        lines=lines,
+                                        message=f"Upload destination constant points inside a served web root ('{sub.value}').",
+                                        root_cause_fix="Move upload storage outside public/, static/, www/, htdocs/, and dist/ directories.",
+                                    ))
+                                    webroot_flagged = True
+                                    break
+                    if webroot_flagged:
+                        break
+
+            # Double-extension upload bypass patterns & Content-Type-only check without magic bytes
+            double_ext_flagged = False
+            for sub in ast.walk(fn):
+                # Pattern 1: substring check like `'.png' in f.filename`
+                if isinstance(sub, ast.Compare) and len(sub.ops) == 1 and isinstance(sub.ops[0], (ast.In, ast.NotIn)):
+                    left, right = sub.left, sub.comparators[0]
+                    if (
+                        isinstance(left, ast.Constant)
+                        and isinstance(left.value, str)
+                        and left.value.startswith(".")
+                        and _expr_references_filename(right, tainted_vars)
+                    ):
+                        findings.append(_make_finding(
+                            rule_id="SHIELD-UPLOAD-006",
+                            category="upload",
+                            severity="high",
+                            cwe="CWE-434",
+                            file=filename,
+                            line=sub.lineno,
+                            lines=lines,
+                            message=f"Substring extension check '{left.value} in filename' in '{fn.name}' is bypassable via double extensions (e.g. shell{left.value}.php).",
+                            root_cause_fix="Validate only the final normalized extension via Path(clean_name).suffix.lower() in ALLOWED_EXTENSIONS and verify file magic bytes.",
+                        ))
+                        double_ext_flagged = True
+                        break
+                # Pattern 2: `filename.split('.')[1]` (checks first extension instead of last [-1])
+                if (
+                    isinstance(sub, ast.Subscript)
+                    and isinstance(sub.value, ast.Call)
+                    and isinstance(sub.value.func, ast.Attribute)
+                    and sub.value.func.attr == "split"
+                    and _expr_references_filename(sub.value.func.value, tainted_vars)
+                    and isinstance(sub.slice, ast.Constant)
+                    and sub.slice.value == 1
+                ):
+                    findings.append(_make_finding(
+                        rule_id="SHIELD-UPLOAD-006",
+                        category="upload",
+                        severity="high",
+                        cwe="CWE-434",
+                        file=filename,
+                        line=sub.lineno,
+                        lines=lines,
+                        message=f"Extension check using split('.')[1] in '{fn.name}' is bypassable via double extensions (e.g. image.png.php).",
+                        root_cause_fix="Check the final suffix with Path(clean_name).suffix.lower() or os.path.splitext(clean_name)[1].lower(), reject multiple dots if unneeded, and inspect magic bytes.",
+                    ))
+                    double_ext_flagged = True
+                    break
+                # Pattern 3: unanchored regex on filename without `$`
+                if isinstance(sub, ast.Call) and _dotted_name(sub.func) in {"re.search", "re.match"} and len(sub.args) >= 2:
+                    pat_arg, str_arg = sub.args[0], sub.args[1]
+                    if (
+                        isinstance(pat_arg, ast.Constant)
+                        and isinstance(pat_arg.value, str)
+                        and "." in pat_arg.value
+                        and not pat_arg.value.endswith("$")
+                        and _expr_references_filename(str_arg, tainted_vars)
+                    ):
+                        findings.append(_make_finding(
+                            rule_id="SHIELD-UPLOAD-006",
+                            category="upload",
+                            severity="high",
+                            cwe="CWE-434",
+                            file=filename,
+                            line=sub.lineno,
+                            lines=lines,
+                            message=f"Unanchored filename regex in '{fn.name}' is bypassable via double extensions.",
+                            root_cause_fix="Anchor extension checks to end-of-string (or use Path(name).suffix.lower() in ALLOWED_EXTENSIONS) and verify file magic bytes.",
+                        ))
+                        double_ext_flagged = True
+                        break
+
+            # Content-Type/MIME check without magic-byte sniffing
+            if not double_ext_flagged and ("content_type" in fn_ids or "mimetype" in fn_ids):
+                has_magic_check = any(
+                    tok in fn_ids
+                    for tok in (
+                        "imghdr", "filetype", "magic", "from_buffer", "magic_bytes",
+                        "pil", "image", "startswith", "read", "peek",
+                    )
+                )
+                if not has_magic_check:
+                    findings.append(_make_finding(
+                        rule_id="SHIELD-UPLOAD-006",
+                        category="upload",
+                        severity="medium",
+                        cwe="CWE-434",
+                        file=filename,
+                        line=fn.lineno,
+                        lines=lines,
+                        message=f"Upload handler '{fn.name}' trusts client-supplied Content-Type/mimetype without magic-byte verification.",
+                        root_cause_fix="Inspect leading file magic bytes (e.g. PNG/JPEG/PDF header signatures) in addition to a strict final-extension allowlist.",
+                    ))
+
+        # --- 3c. Webhook signature verification, raw-body-before-JSON & replay window ---
         is_webhook_fn = (
             any("webhook" in p.lower() for p in route_paths)
             or (
@@ -942,13 +1317,13 @@ def _scan_python_ast(text: str, filename: str, lines: list[str]) -> list[dict[st
                 )
             )
         )
-        if is_webhook_fn and not fn_has_non_ct:
+        if is_webhook_fn:
             calls_ct = (
                 "compare_digest" in fn_ids
                 or "construct_event" in fn_ids
                 or any(h.lower() in fn_ids for h in ct_verify_helpers)
             )
-            if not calls_ct:
+            if not fn_has_non_ct and not calls_ct:
                 findings.append(_make_finding(
                     rule_id="SHIELD-WEBHOOK-001",
                     category="webhook",
@@ -960,6 +1335,88 @@ def _scan_python_ast(text: str, filename: str, lines: list[str]) -> list[dict[st
                     message=f"Webhook handler '{fn.name}' processes payloads without constant-time signature verification.",
                     root_cause_fix="Compute the expected HMAC-SHA256 over the raw request body using the shared webhook secret and verify it via hmac.compare_digest() before parsing or acting on the event; reject missing/invalid signatures with HTTP 401.",
                 ))
+            if calls_ct:
+                # Check raw-body-before-JSON order (SHIELD-WEBHOOK-003)
+                first_json_line: int | None = None
+                first_verify_line: int | None = None
+                hmac_over_json_line: int | None = None
+                uses_ts_header = False
+                bad_tolerance_line: int | None = None
+                for sub in ast.walk(fn):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        if _RE_TIMESTAMP_WEBHOOK_HEADER.search(sub.value):
+                            uses_ts_header = True
+                    if isinstance(sub, ast.Attribute) and sub.attr == "json":
+                        if _dotted_name(sub.value).lower() in {"request", "req"}:
+                            if first_json_line is None or sub.lineno < first_json_line:
+                                first_json_line = sub.lineno
+                    elif isinstance(sub, ast.Call):
+                        cname = _dotted_name(sub.func)
+                        ctail = cname.rsplit(".", 1)[-1]
+                        if cname in {"json.loads", "request.get_json", "req.get_json"} or ctail == "get_json":
+                            if first_json_line is None or sub.lineno < first_json_line:
+                                first_json_line = sub.lineno
+                        if ctail in {"compare_digest", "construct_event", "verify_header"} or ctail.lower() in {h.lower() for h in ct_verify_helpers}:
+                            if first_verify_line is None or sub.lineno < first_verify_line:
+                                first_verify_line = sub.lineno
+                        if cname == "hmac.new":
+                            if first_verify_line is None or sub.lineno < first_verify_line:
+                                first_verify_line = sub.lineno
+                            if any("dumps" in _collect_identifiers(a) or "json" in _collect_identifiers(a) for a in sub.args):
+                                hmac_over_json_line = sub.lineno
+                        if ctail in {"construct_event", "verify_header"}:
+                            for kw in sub.keywords:
+                                if kw.arg == "tolerance" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (int, float)):
+                                    if kw.value.value <= 0 or kw.value.value > 600:
+                                        bad_tolerance_line = sub.lineno
+
+                if hmac_over_json_line is not None or (
+                    first_json_line is not None
+                    and first_verify_line is not None
+                    and first_json_line < first_verify_line
+                ):
+                    findings.append(_make_finding(
+                        rule_id="SHIELD-WEBHOOK-003",
+                        category="webhook",
+                        severity="high",
+                        cwe="CWE-345",
+                        file=filename,
+                        line=hmac_over_json_line or first_json_line or fn.lineno,
+                        lines=lines,
+                        message=f"Webhook handler '{fn.name}' parses or re-serializes JSON before verifying the raw request body signature.",
+                        root_cause_fix="Verify the HMAC signature over the raw request bytes (e.g. request.get_data() / request.data) BEFORE calling json.loads() or request.get_json().",
+                    ))
+
+                # Check timestamp / replay-window validation (SHIELD-WEBHOOK-004)
+                if bad_tolerance_line is not None:
+                    findings.append(_make_finding(
+                        rule_id="SHIELD-WEBHOOK-004",
+                        category="webhook",
+                        severity="medium",
+                        cwe="CWE-345",
+                        file=filename,
+                        line=bad_tolerance_line,
+                        lines=lines,
+                        message=f"Webhook handler '{fn.name}' sets an unsafe replay tolerance window.",
+                        root_cause_fix="Enforce a bounded timestamp tolerance (e.g. <= 300 seconds) to prevent webhook replay attacks.",
+                    ))
+                elif uses_ts_header and "construct_event" not in fn_ids:
+                    has_replay_check = any(
+                        tok in fn_ids
+                        for tok in ("time", "abs", "tolerance", "max_age", "replay", "timedelta", "datetime", "now")
+                    )
+                    if not has_replay_check:
+                        findings.append(_make_finding(
+                            rule_id="SHIELD-WEBHOOK-004",
+                            category="webhook",
+                            severity="medium",
+                            cwe="CWE-345",
+                            file=filename,
+                            line=fn.lineno,
+                            lines=lines,
+                            message=f"Payment/timestamped webhook handler '{fn.name}' verifies signature without checking timestamp replay window.",
+                            root_cause_fix="Parse the webhook timestamp header and reject events older than a strict tolerance (e.g. abs(time.time() - int(ts)) > 300) to prevent replay attacks.",
+                        ))
 
         # --- 3d. Missing authorization on state-mutating or admin routes ---
         is_public_route = any(
@@ -1213,6 +1670,54 @@ def _scan_regex_rules(
                         message="Upload middleware multer() is missing file size limits or fileFilter extension allowlist.",
                         root_cause_fix="Configure multer({ limits: { fileSize: ... }, fileFilter: ... }) with strict size caps and an explicit non-executable MIME/extension allowlist.",
                     ))
+            if _RE_JS_WEBROOT_UPLOAD.search(raw_line):
+                findings.append(_make_finding(
+                    rule_id="SHIELD-UPLOAD-005",
+                    category="upload",
+                    severity="high",
+                    cwe="CWE-434",
+                    file=filename,
+                    line=idx,
+                    lines=lines,
+                    message="Upload destination writes into a served web root directory (public/static/www/htdocs/dist).",
+                    root_cause_fix="Store uploaded files outside served web roots and serve them from an isolated non-scriptable origin.",
+                ))
+            if _RE_JS_SQLI.search(raw_line):
+                findings.append(_make_finding(
+                    rule_id="SHIELD-SQLI-001",
+                    category="injection",
+                    severity="critical",
+                    cwe="CWE-89",
+                    file=filename,
+                    line=idx,
+                    lines=lines,
+                    message="Dynamic SQL string interpolation/concatenation in query/execute call enables SQL injection.",
+                    root_cause_fix="Use parameterized queries with bound placeholders instead of template interpolation or string concatenation.",
+                ))
+            if _RE_JS_CMDI.search(raw_line):
+                findings.append(_make_finding(
+                    rule_id="SHIELD-CMDI-001",
+                    category="injection",
+                    severity="critical",
+                    cwe="CWE-78",
+                    file=filename,
+                    line=idx,
+                    lines=lines,
+                    message="Dynamic shell command passed to exec/execSync enables command injection.",
+                    root_cause_fix="Use execFile/spawn with shell: false and pass arguments as an explicit array.",
+                ))
+            if _RE_JS_WEAK_JWT.search(raw_line):
+                findings.append(_make_finding(
+                    rule_id="SHIELD-JWT-001",
+                    category="authz",
+                    severity="critical",
+                    cwe="CWE-347",
+                    file=filename,
+                    line=idx,
+                    lines=lines,
+                    message="Weak JWT verification allows 'none' algorithm or disabled signature verification.",
+                    root_cause_fix="Enforce explicit strong JWT signing algorithms and always verify signatures.",
+                ))
 
         # 4. Webhook rules for JS/TS/generic
         if kind in ("js", "generic"):
@@ -1267,6 +1772,7 @@ def _scan_regex_rules(
                             message=f"Hardcoded secret literal assigned to '{key_name}'.",
                             root_cause_fix=f"Inject '{key_name}' via environment variables or a secret manager at runtime; never commit literal secrets.",
                             redact=True,
+                            secret_value=val_str,
                         ))
 
         # 6. Authz & IDOR rules for JS/TS/generic
@@ -1575,6 +2081,274 @@ def verify_shield_receipt(
 
 
 # ---------------------------------------------------------------------------
+# SARIF 2.1.0 Formatting & Diff-Scoped Scanning
+# ---------------------------------------------------------------------------
+
+_SARIF_LEVEL_MAP: dict[str, str] = {
+    "critical": "error",
+    "high": "error",
+    "medium": "warning",
+    "low": "note",
+}
+_SARIF_SEC_SCORE_MAP: dict[str, str] = {
+    "critical": "9.0",
+    "high": "7.5",
+    "medium": "5.0",
+    "low": "2.5",
+}
+
+
+def format_shield_sarif(scan_result: dict[str, Any]) -> dict[str, Any]:
+    """Convert a ``scan_path`` / ``scan_diff_text`` result dict into SARIF 2.1.0."""
+    findings = list(scan_result.get("findings") or [])
+    rules_by_id: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+
+    for f in findings:
+        rule_id = str(f.get("rule_id", "SHIELD-UNKNOWN"))
+        sev = str(f.get("severity", "medium")).lower()
+        level = _SARIF_LEVEL_MAP.get(sev, "warning")
+        cwe = str(f.get("cwe", ""))
+        category = str(f.get("category", ""))
+        fix_text = str(f.get("root_cause_fix", ""))
+        msg_text = str(f.get("message", ""))
+
+        if rule_id not in rules_by_id:
+            rules_by_id[rule_id] = {
+                "id": rule_id,
+                "name": rule_id,
+                "shortDescription": {"text": msg_text or rule_id},
+                "help": {"text": fix_text or msg_text},
+                "defaultConfiguration": {"level": level},
+                "properties": {
+                    "category": category,
+                    "cwe": cwe,
+                    "tags": ["security", category, cwe] if cwe else ["security", category],
+                    "security-severity": _SARIF_SEC_SCORE_MAP.get(sev, "5.0"),
+                },
+            }
+
+        results.append({
+            "ruleId": rule_id,
+            "level": level,
+            "message": {"text": msg_text},
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": str(f.get("file", "<input>"))},
+                        "region": {
+                            "startLine": max(1, int(f.get("line", 1))),
+                            "snippet": {"text": str(f.get("snippet", ""))},
+                        },
+                    }
+                }
+            ],
+            "properties": {
+                "category": category,
+                "severity": sev,
+                "cwe": cwe,
+                "root_cause_fix": fix_text,
+            },
+        })
+
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": TOOL_NAME,
+                        "version": SCHEMA_VERSION,
+                        "rules": [rules_by_id[rid] for rid in sorted(rules_by_id)],
+                    }
+                },
+                "results": results,
+                "properties": {
+                    "verdict": scan_result.get("verdict", "blocked"),
+                    "score": scan_result.get("score", 0),
+                    "files_scanned": scan_result.get("files_scanned", 0),
+                },
+            }
+        ],
+    }
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+
+
+def _parse_unified_diff(diff_text: str) -> dict[str, dict[int, str]]:
+    """Parse unified diff into ``{rel_path: {new_line_no: added_line_text}}``."""
+    per_file: dict[str, dict[int, str]] = {}
+    current_file: str | None = None
+    cur_new_line = 0
+    in_hunk = False
+
+    for line in diff_text.splitlines():
+        if line.startswith("+++ "):
+            raw_path = line[4:].split("\t", 1)[0].strip()
+            if raw_path == "/dev/null":
+                current_file = None
+                in_hunk = False
+                continue
+            if raw_path.startswith("b/"):
+                raw_path = raw_path[2:]
+            current_file = raw_path
+            per_file.setdefault(current_file, {})
+            in_hunk = False
+            continue
+        if line.startswith("--- ") or line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        m_hunk = _HUNK_HEADER_RE.match(line)
+        if m_hunk and current_file is not None:
+            cur_new_line = int(m_hunk.group(1))
+            in_hunk = True
+            continue
+        if not in_hunk or current_file is None:
+            continue
+        if line.startswith("+"):
+            per_file[current_file][cur_new_line] = line[1:]
+            cur_new_line += 1
+        elif line.startswith("-"):
+            continue
+        elif line.startswith("\\"):
+            continue
+        else:
+            # Context line (leading space or empty)
+            cur_new_line += 1
+    return per_file
+
+
+def _scan_added_python_hunks(rel_path: str, added_lines: dict[int, str]) -> list[dict[str, Any]]:
+    """Scan added Python lines in contiguous dedented blocks, mapping line numbers back."""
+    if not added_lines:
+        return []
+    sorted_nos = sorted(added_lines.keys())
+    blocks: list[list[int]] = []
+    for ln in sorted_nos:
+        if not blocks or ln > blocks[-1][-1] + 1:
+            blocks.append([ln])
+        else:
+            blocks[-1].append(ln)
+
+    findings: list[dict[str, Any]] = []
+    for blk in blocks:
+        raw_block = "\n".join(added_lines[ln] for ln in blk)
+        dedented = textwrap.dedent(raw_block)
+        blk_findings = scan_text(dedented, filename=rel_path)
+        if not blk_findings:
+            # Fallback to regex rules if AST couldn't parse partial block
+            try:
+                ast.parse(dedented)
+            except SyntaxError:
+                blk_findings = _scan_regex_rules(dedented, rel_path, dedented.splitlines(), "generic")
+        for f in blk_findings:
+            rel_idx = max(0, min(len(blk) - 1, f["line"] - 1))
+            mapped = dict(f)
+            mapped["line"] = blk[rel_idx]
+            findings.append(mapped)
+    return findings
+
+
+def scan_diff_text(
+    diff_text: str,
+    repo_root: Path | str | None = None,
+    *,
+    fail_under: int = 80,
+    signing_key: str = "",
+) -> dict[str, Any]:
+    """Scan only lines added in a unified diff, optionally resolving full files in ``repo_root``."""
+    start = time.perf_counter()
+    parsed = _parse_unified_diff(diff_text or "")
+    root = Path(repo_root).resolve() if repo_root is not None else None
+
+    all_findings: list[dict[str, Any]] = []
+    files_scanned = 0
+    changed_files: list[str] = []
+
+    for rel_path in sorted(parsed.keys()):
+        added_lines = parsed[rel_path]
+        if not added_lines:
+            continue
+        p = Path(rel_path)
+        if not _is_scannable_file(p):
+            continue
+        changed_files.append(rel_path)
+        files_scanned += 1
+        added_set = set(added_lines.keys())
+
+        if root is not None and (root / rel_path).is_file():
+            try:
+                full_text = (root / rel_path).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            file_findings = scan_text(full_text, filename=rel_path)
+            all_findings.extend(f for f in file_findings if f["line"] in added_set)
+        else:
+            kind = _classify_file(rel_path)
+            max_line = max(added_lines.keys())
+            padded = [""] * max_line
+            for ln, content in added_lines.items():
+                padded[ln - 1] = content
+            padded_text = "\n".join(padded)
+            if kind == "python":
+                try:
+                    ast.parse(padded_text)
+                    file_findings = scan_text(padded_text, filename=rel_path)
+                except SyntaxError:
+                    file_findings = _scan_added_python_hunks(rel_path, added_lines)
+            else:
+                file_findings = scan_text(padded_text, filename=rel_path)
+            all_findings.extend(f for f in file_findings if f["line"] in added_set)
+
+    # Deduplicate & sort deterministically
+    seen: set[tuple[str, int, str]] = set()
+    unique: list[dict[str, Any]] = []
+    for item in all_findings:
+        key = (item["file"], item["line"], item["rule_id"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    unique.sort(key=lambda f: (f["file"], f["line"], f["rule_id"]))
+
+    score, verdict, critical_count = _compute_score_and_verdict(
+        unique, fail_under=fail_under, files_scanned=files_scanned
+    )
+    by_category = {cat: 0 for cat in CATEGORIES}
+    by_severity = {"critical": 0, "high": 0, "medium": 0}
+    for f in unique:
+        if f["category"] in by_category:
+            by_category[f["category"]] += 1
+        if f["severity"] in by_severity:
+            by_severity[f["severity"]] += 1
+
+    receipt = _build_shield_receipt(
+        target=str(root) if root is not None else "<diff>",
+        files_scanned=files_scanned,
+        score=score,
+        verdict=verdict,
+        findings=unique,
+        signing_key=signing_key,
+    )
+    return {
+        "target": str(root) if root is not None else "<diff>",
+        "changed_files": changed_files,
+        "files_scanned": files_scanned,
+        "score": score,
+        "fail_under": fail_under,
+        "verdict": verdict,
+        "critical_count": critical_count,
+        "findings_count": len(unique),
+        "findings_by_category": by_category,
+        "findings_by_severity": by_severity,
+        "findings": unique,
+        "duration_ms": round((time.perf_counter() - start) * 1000, 3),
+        "receipt": receipt,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Rattle Contract, Verdict Core, Scaffold, and Deterministic Demo
 # ---------------------------------------------------------------------------
 
@@ -1803,6 +2577,26 @@ def demo_shield() -> dict[str, Any]:
             "    if order is None or order.owner_id != current_user.id:\n"
             "        abort(403)\n"
             "    return order\n",
+            encoding="utf-8",
+        )
+
+        # 6. Injection (SQLi + CMDi) & Deserialization: vulnerable vs hardened
+        (vuln / "jobs.py").write_text(
+            "import pickle\n"
+            "import subprocess\n\n"
+            "def run_job(cursor, uid, cmd, blob):\n"
+            "    cursor.execute(f'SELECT * FROM jobs WHERE id = {uid}')\n"
+            "    subprocess.run(cmd, shell=True)\n"
+            "    return pickle.loads(blob)\n",
+            encoding="utf-8",
+        )
+        (hard / "jobs.py").write_text(
+            "import json\n"
+            "import subprocess\n\n"
+            "def run_job(cursor, uid, args, blob):\n"
+            "    cursor.execute('SELECT * FROM jobs WHERE id = ? AND owner_id = ?', (uid, current_user.id))\n"
+            "    subprocess.run(['/usr/bin/env', 'true'], shell=False)\n"
+            "    return json.loads(blob)\n",
             encoding="utf-8",
         )
 

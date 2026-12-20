@@ -19,6 +19,7 @@ HMAC-SHA256) receipt verified via constant-time ``hmac.compare_digest``.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import hmac
@@ -27,6 +28,7 @@ import math
 import os
 import statistics
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -38,9 +40,12 @@ from .recall import RecallIndex
 DECAY_SCHEMA_VERSION = "1.0"
 DECAY_RECEIPT_SCHEMA = "rattle-decay-1.0"
 DEFAULT_HALF_LIFE = 6.0
+DEFAULT_HALF_LIFE_SECONDS = 3600.0
 DEFAULT_FREQUENCY_BOOST = 0.65
 DEFAULT_EVICTION_THRESHOLD = 0.20
 DEFAULT_PINNED_FLOOR = 1.0
+MAX_SPREADING_BOOST = 1.0
+VALID_DECAY_MODES = ("turns", "wall_clock")
 ATTENTION_LEDGER_RELPATH = Path(".factory") / "attention.json"
 
 
@@ -111,6 +116,10 @@ class AttentionEntry:
     created_turn: int = 0
     base_weight: float = 1.0
     pinned: bool = False
+    half_life: float | None = None
+    activation_boost: float = 0.0
+    last_ts: float | None = None
+    created_ts: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, str) or not self.key.strip():
@@ -121,9 +130,19 @@ class AttentionEntry:
         self.created_turn = _validate_non_negative_int("created_turn", self.created_turn)
         self.base_weight = _validate_positive_finite("base_weight", self.base_weight)
         self.pinned = bool(self.pinned)
+        if self.half_life is not None:
+            self.half_life = _validate_positive_finite("half_life", self.half_life)
+        self.activation_boost = min(
+            MAX_SPREADING_BOOST,
+            _validate_non_negative_finite("activation_boost", self.activation_boost),
+        )
+        if self.last_ts is not None:
+            self.last_ts = _validate_non_negative_finite("last_ts", self.last_ts)
+        if self.created_ts is not None:
+            self.created_ts = _validate_non_negative_finite("created_ts", self.created_ts)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "key": self.key,
             "access_count": self.access_count,
             "last_turn": self.last_turn,
@@ -131,11 +150,23 @@ class AttentionEntry:
             "base_weight": self.base_weight,
             "pinned": self.pinned,
         }
+        if self.half_life is not None:
+            data["half_life"] = self.half_life
+        if self.activation_boost > 0.0:
+            data["activation_boost"] = round(self.activation_boost, 6)
+        if self.last_ts is not None:
+            data["last_ts"] = self.last_ts
+        if self.created_ts is not None:
+            data["created_ts"] = self.created_ts
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AttentionEntry":
         if not isinstance(data, dict):
             raise ValueError("AttentionEntry payload must be a mapping")
+        raw_hl = data.get("half_life")
+        raw_last_ts = data.get("last_ts")
+        raw_created_ts = data.get("created_ts")
         return cls(
             key=str(data.get("key", "")),
             access_count=int(data.get("access_count", 1)),
@@ -143,6 +174,10 @@ class AttentionEntry:
             created_turn=int(data.get("created_turn", 0)),
             base_weight=float(data.get("base_weight", 1.0)),
             pinned=bool(data.get("pinned", False)),
+            half_life=None if raw_hl is None else float(raw_hl),
+            activation_boost=float(data.get("activation_boost", 0.0)),
+            last_ts=None if raw_last_ts is None else float(raw_last_ts),
+            created_ts=None if raw_created_ts is None else float(raw_created_ts),
         )
 
 
@@ -156,18 +191,51 @@ class AttentionLedger:
         frequency_boost: float = DEFAULT_FREQUENCY_BOOST,
         current_turn: int = 0,
         pinned_floor: float = DEFAULT_PINNED_FLOOR,
+        decay_mode: str = "turns",
+        half_life_seconds: float = DEFAULT_HALF_LIFE_SECONDS,
         entries: dict[str, AttentionEntry] | None = None,
+        namespace_half_lives: dict[str, float] | None = None,
+        links: dict[str, dict[str, float]] | None = None,
+        events: list[dict[str, Any]] | None = None,
     ) -> None:
+        if decay_mode not in VALID_DECAY_MODES:
+            raise ValueError(
+                f"decay_mode must be one of {VALID_DECAY_MODES} (got {decay_mode!r})"
+            )
         self.half_life = _validate_positive_finite("half_life", half_life)
         self.frequency_boost = _validate_non_negative_finite("frequency_boost", frequency_boost)
         self.current_turn = _validate_non_negative_int("current_turn", current_turn)
         self.pinned_floor = _validate_non_negative_finite("pinned_floor", pinned_floor)
+        self.decay_mode = decay_mode
+        self.half_life_seconds = _validate_positive_finite("half_life_seconds", half_life_seconds)
         self.entries: dict[str, AttentionEntry] = {}
+        self.namespace_half_lives: dict[str, float] = {}
+        self.links: dict[str, dict[str, float]] = {}
+        self.events: list[dict[str, Any]] = []
         if entries:
             for key, entry in entries.items():
                 if not isinstance(entry, AttentionEntry):
                     raise TypeError(f"Expected AttentionEntry for {key!r}")
                 self.entries[entry.key] = entry
+        if namespace_half_lives:
+            for prefix, hl in namespace_half_lives.items():
+                self.set_namespace_half_life(prefix, hl)
+        if links:
+            for src, targets in links.items():
+                if not isinstance(targets, dict):
+                    raise ValueError(f"Links for {src!r} must be a mapping")
+                for dst, w in targets.items():
+                    src_norm = str(src).strip()
+                    dst_norm = str(dst).strip()
+                    if not src_norm or not dst_norm or src_norm == dst_norm:
+                        continue
+                    validated_w = _validate_positive_finite("link weight", w)
+                    if validated_w > 1.0:
+                        raise ValueError(f"link weight must be <= 1.0 (got {w!r})")
+                    self.links.setdefault(src_norm, {})[dst_norm] = validated_w
+                    self.links.setdefault(dst_norm, {})[src_norm] = validated_w
+        if events:
+            self.events = [dict(ev) for ev in events if isinstance(ev, dict)]
 
     def __contains__(self, key: object) -> bool:
         return isinstance(key, str) and key in self.entries
@@ -175,21 +243,136 @@ class AttentionLedger:
     def __len__(self) -> int:
         return len(self.entries)
 
+    def _record_event(
+        self,
+        op: str,
+        *,
+        turn: int | None = None,
+        now_ts: float | None = None,
+        **details: Any,
+    ) -> dict[str, Any]:
+        ts = time.time() if now_ts is None else _validate_non_negative_finite("now_ts", now_ts)
+        ev_turn = self.current_turn if turn is None else _validate_non_negative_int("turn", turn)
+        event: dict[str, Any] = {
+            "op": op,
+            "turn": ev_turn,
+            "ts": round(ts, 6),
+            **details,
+        }
+        self.events.append(event)
+        return event
+
+    def set_namespace_half_life(self, prefix: str, half_life: float) -> None:
+        """Configure a custom half-life override for keys starting with ``prefix``."""
+        if not isinstance(prefix, str) or not prefix.strip():
+            raise ValueError("namespace prefix must be a non-empty string")
+        self.namespace_half_lives[prefix.strip()] = _validate_positive_finite("half_life", half_life)
+
+    def effective_half_life(self, key: str) -> float:
+        """Resolve per-key -> longest-namespace -> ledger default half-life."""
+        entry = self.entries.get(key)
+        if entry is not None and entry.half_life is not None:
+            return entry.half_life
+        best_prefix = ""
+        best_hl: float | None = None
+        for prefix, hl in self.namespace_half_lives.items():
+            if key.startswith(prefix) and len(prefix) > len(best_prefix):
+                best_prefix = prefix
+                best_hl = hl
+        if best_hl is not None:
+            return best_hl
+        return self.half_life_seconds if self.decay_mode == "wall_clock" else self.half_life
+
+    def link(
+        self,
+        key_a: str,
+        key_b: str,
+        weight: float = 0.4,
+        *,
+        now_ts: float | None = None,
+    ) -> float:
+        """Create/update an undirected entity co-occurrence link for 1-hop spreading activation."""
+        if not isinstance(key_a, str) or not key_a.strip():
+            raise ValueError("key_a must be a non-empty string")
+        if not isinstance(key_b, str) or not key_b.strip():
+            raise ValueError("key_b must be a non-empty string")
+        a = key_a.strip()
+        b = key_b.strip()
+        if a == b:
+            raise ValueError("Cannot link a key to itself")
+        validated_weight = _validate_positive_finite("weight", weight)
+        if validated_weight > 1.0:
+            raise ValueError(f"link weight must be <= 1.0 (got {weight!r})")
+        self.links.setdefault(a, {})[b] = validated_weight
+        self.links.setdefault(b, {})[a] = validated_weight
+        self._record_event("link", now_ts=now_ts, key_a=a, key_b=b, weight=validated_weight)
+        return validated_weight
+
+    def _propagate_activation(
+        self,
+        source_key: str,
+        effective_turn: int,
+        ts: float,
+    ) -> list[str]:
+        """Bounded 1-hop spreading activation to direct co-occurring neighbors (never mutates pinned)."""
+        neighbors = self.links.get(source_key)
+        if not neighbors:
+            return []
+        boosted: list[str] = []
+        for neighbor_key in sorted(neighbors):
+            neighbor = self.entries.get(neighbor_key)
+            if neighbor is None:
+                continue
+            edge_weight = neighbors[neighbor_key]
+            # Pull recency partially toward the active turn/timestamp
+            if effective_turn > neighbor.last_turn:
+                turn_step = int(round((effective_turn - neighbor.last_turn) * edge_weight))
+                if turn_step > 0:
+                    neighbor.last_turn = min(effective_turn, neighbor.last_turn + turn_step)
+            if neighbor.last_ts is not None and ts > neighbor.last_ts:
+                neighbor.last_ts = min(ts, neighbor.last_ts + (ts - neighbor.last_ts) * edge_weight)
+            # Bounded additive activation boost (capped at MAX_SPREADING_BOOST)
+            neighbor.activation_boost = round(
+                min(MAX_SPREADING_BOOST, neighbor.activation_boost + edge_weight * 0.5),
+                6,
+            )
+            boosted.append(neighbor_key)
+        return boosted
+
     def touch(
         self,
         key: str,
         turn: int | None = None,
-        weight: float = 1.0,
+        weight: float | None = None,
         pinned: bool = False,
+        *,
+        base_weight: float | None = None,
+        half_life: float | None = None,
+        now_ts: float | None = None,
+        propagate: bool = True,
     ) -> AttentionEntry:
         """Record an access to ``key`` at ``turn`` (defaulting to ``current_turn``)."""
         if not isinstance(key, str) or not key.strip():
             raise ValueError("key must be a non-empty string")
         norm_key = key.strip()
-        validated_weight = _validate_positive_finite("weight", weight)
+        if weight is not None and base_weight is not None:
+            w1 = _validate_positive_finite("weight", weight)
+            w2 = _validate_positive_finite("base_weight", base_weight)
+            if not math.isclose(w1, w2):
+                raise ValueError("Conflicting weight and base_weight arguments passed to touch()")
+            explicit_weight: float | None = w2
+        elif base_weight is not None:
+            explicit_weight = _validate_positive_finite("base_weight", base_weight)
+        elif weight is not None:
+            explicit_weight = _validate_positive_finite("weight", weight)
+        else:
+            explicit_weight = None
+
+        validated_hl = None if half_life is None else _validate_positive_finite("half_life", half_life)
         effective_turn = self.current_turn if turn is None else _validate_non_negative_int("turn", turn)
         if effective_turn > self.current_turn:
             self.current_turn = effective_turn
+        ts = time.time() if now_ts is None else _validate_non_negative_finite("now_ts", now_ts)
 
         existing = self.entries.get(norm_key)
         if existing is None:
@@ -198,20 +381,115 @@ class AttentionLedger:
                 access_count=1,
                 last_turn=effective_turn,
                 created_turn=effective_turn,
-                base_weight=validated_weight,
+                base_weight=1.0 if explicit_weight is None else explicit_weight,
                 pinned=bool(pinned),
+                half_life=validated_hl,
+                last_ts=ts,
+                created_ts=ts,
             )
             self.entries[norm_key] = entry
-            return entry
+        else:
+            existing.access_count += 1
+            if effective_turn > existing.last_turn:
+                existing.last_turn = effective_turn
+            if existing.last_ts is None or ts > existing.last_ts:
+                existing.last_ts = ts
+            if existing.created_ts is None:
+                existing.created_ts = ts
+            if explicit_weight is not None:
+                existing.base_weight = explicit_weight
+            if validated_hl is not None:
+                existing.half_life = validated_hl
+            if pinned:
+                existing.pinned = True
+            entry = existing
 
-        existing.access_count += 1
-        if effective_turn > existing.last_turn:
-            existing.last_turn = effective_turn
-        if validated_weight != 1.0:
-            existing.base_weight = validated_weight
-        if pinned:
-            existing.pinned = True
-        return existing
+        self._record_event(
+            "touch",
+            turn=effective_turn,
+            now_ts=ts,
+            key=norm_key,
+            base_weight=entry.base_weight,
+            pinned=entry.pinned,
+        )
+        if propagate:
+            self._propagate_activation(norm_key, effective_turn, ts)
+        return entry
+
+    def amplify(
+        self,
+        key: str,
+        factor: float = 1.5,
+        *,
+        now_ts: float | None = None,
+    ) -> AttentionEntry:
+        """Amplify an existing key's ``base_weight`` by ``factor`` (> 0)."""
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("key must be a non-empty string")
+        norm_key = key.strip()
+        validated_factor = _validate_positive_finite("factor", factor)
+        entry = self.entries.get(norm_key)
+        if entry is None:
+            raise KeyError(f"Attention key not found: {norm_key!r}")
+        entry.base_weight = round(entry.base_weight * validated_factor, 6)
+        self._record_event(
+            "amplify",
+            now_ts=now_ts,
+            key=norm_key,
+            factor=validated_factor,
+            base_weight=entry.base_weight,
+        )
+        return entry
+
+    def suppress(
+        self,
+        key: str,
+        factor: float = 0.25,
+        *,
+        now_ts: float | None = None,
+    ) -> AttentionEntry:
+        """Suppress an existing key's ``base_weight`` by ``factor`` (> 0)."""
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("key must be a non-empty string")
+        norm_key = key.strip()
+        validated_factor = _validate_positive_finite("factor", factor)
+        entry = self.entries.get(norm_key)
+        if entry is None:
+            raise KeyError(f"Attention key not found: {norm_key!r}")
+        entry.base_weight = max(1e-6, round(entry.base_weight * validated_factor, 6))
+        entry.activation_boost = round(entry.activation_boost * min(validated_factor, 1.0), 6)
+        self._record_event(
+            "suppress",
+            now_ts=now_ts,
+            key=norm_key,
+            factor=validated_factor,
+            base_weight=entry.base_weight,
+        )
+        return entry
+
+    def pin(self, key: str, *, now_ts: float | None = None) -> AttentionEntry:
+        """Pin an existing key so it retains a non-evictable score floor."""
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("key must be a non-empty string")
+        norm_key = key.strip()
+        entry = self.entries.get(norm_key)
+        if entry is None:
+            raise KeyError(f"Attention key not found: {norm_key!r}")
+        entry.pinned = True
+        self._record_event("pin", now_ts=now_ts, key=norm_key)
+        return entry
+
+    def unpin(self, key: str, *, now_ts: float | None = None) -> AttentionEntry:
+        """Unpin an existing key so it can decay and be evicted normally."""
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("key must be a non-empty string")
+        norm_key = key.strip()
+        entry = self.entries.get(norm_key)
+        if entry is None:
+            raise KeyError(f"Attention key not found: {norm_key!r}")
+        entry.pinned = False
+        self._record_event("unpin", now_ts=now_ts, key=norm_key)
+        return entry
 
     def advance_turn(self, steps: int = 1) -> int:
         """Advance the ledger turn clock by ``steps`` (>= 0)."""
@@ -219,16 +497,32 @@ class AttentionLedger:
         self.current_turn += validated_steps
         return self.current_turn
 
-    def score(self, key: str, current_turn: int | None = None) -> float:
-        """Compute the decayed attention score for ``key`` at ``current_turn``."""
+    def score(
+        self,
+        key: str,
+        current_turn: int | None = None,
+        *,
+        now_ts: float | None = None,
+    ) -> float:
+        """Compute the decayed attention score for ``key`` at ``current_turn`` or ``now_ts``."""
         entry = self.entries.get(key)
         if entry is None:
             return 0.0
-        turn = self.current_turn if current_turn is None else _validate_non_negative_int("current_turn", current_turn)
-        age = max(0, turn - entry.last_turn)
-        decay_factor = 0.5 ** (age / self.half_life)
+        eff_hl = self.effective_half_life(key)
+        if self.decay_mode == "wall_clock":
+            ts = time.time() if now_ts is None else _validate_non_negative_finite("now_ts", now_ts)
+            age_units = 0.0 if entry.last_ts is None else max(0.0, ts - entry.last_ts)
+        else:
+            turn = (
+                self.current_turn
+                if current_turn is None
+                else _validate_non_negative_int("current_turn", current_turn)
+            )
+            age_units = float(max(0, turn - entry.last_turn))
+        decay_factor = 0.5 ** (age_units / eff_hl)
         frequency_reinforcement = 1.0 + self.frequency_boost * math.log1p(entry.access_count)
-        decayed = entry.base_weight * decay_factor * frequency_reinforcement
+        effective_weight = entry.base_weight + entry.activation_boost
+        decayed = effective_weight * decay_factor * frequency_reinforcement
         if entry.pinned:
             floor = max(self.pinned_floor, entry.base_weight)
             decayed = max(decayed, floor)
@@ -239,6 +533,8 @@ class AttentionLedger:
         key: str,
         current_turn: int | None = None,
         threshold: float = DEFAULT_EVICTION_THRESHOLD,
+        *,
+        now_ts: float | None = None,
     ) -> bool:
         """Return True iff ``key`` is not pinned and its decayed score < ``threshold``."""
         validated_threshold = _validate_non_negative_finite("threshold", threshold)
@@ -247,7 +543,7 @@ class AttentionLedger:
             return validated_threshold > 0.0
         if entry.pinned:
             return False
-        current_score = self.score(key, current_turn=current_turn)
+        current_score = self.score(key, current_turn=current_turn, now_ts=now_ts)
         score_milli = int(round(current_score * 1000))
         threshold_milli = int(round(validated_threshold * 1000))
         if current_score < validated_threshold:
@@ -258,16 +554,20 @@ class AttentionLedger:
         self,
         current_turn: int | None = None,
         threshold: float = DEFAULT_EVICTION_THRESHOLD,
+        *,
+        now_ts: float | None = None,
     ) -> list[str]:
         """Remove and return all non-pinned entries whose decayed score < ``threshold``."""
         validated_threshold = _validate_non_negative_finite("threshold", threshold)
         evicted = [
             key
             for key in sorted(self.entries)
-            if self.is_stale(key, current_turn=current_turn, threshold=validated_threshold)
+            if self.is_stale(key, current_turn=current_turn, threshold=validated_threshold, now_ts=now_ts)
         ]
+        ev_turn = self.current_turn if current_turn is None else _validate_non_negative_int("current_turn", current_turn)
         for key in evicted:
             del self.entries[key]
+            self._record_event("evict", turn=ev_turn, now_ts=now_ts, key=key, threshold=validated_threshold)
         return evicted
 
     def rank_keys(
@@ -277,6 +577,7 @@ class AttentionLedger:
         current_turn: int | None = None,
         include_stale: bool = True,
         threshold: float = DEFAULT_EVICTION_THRESHOLD,
+        now_ts: float | None = None,
     ) -> list[dict[str, Any]]:
         """Return deterministic attention rankings for ``keys`` (or all ledger entries)."""
         validated_threshold = _validate_non_negative_finite("threshold", threshold)
@@ -286,8 +587,12 @@ class AttentionLedger:
         for key in target_keys:
             entry = self.entries.get(key)
             tracked = entry is not None
-            val = self.score(key, current_turn=turn)
-            stale = self.is_stale(key, current_turn=turn, threshold=validated_threshold) if tracked else False
+            val = self.score(key, current_turn=turn, now_ts=now_ts)
+            stale = (
+                self.is_stale(key, current_turn=turn, threshold=validated_threshold, now_ts=now_ts)
+                if tracked
+                else False
+            )
             if not include_stale and stale:
                 continue
             ranked.append(
@@ -302,6 +607,7 @@ class AttentionLedger:
                     "created_turn": entry.created_turn if entry is not None else 0,
                     "age": max(0, turn - entry.last_turn) if entry is not None else 0,
                     "base_weight": entry.base_weight if entry is not None else 1.0,
+                    "half_life": self.effective_half_life(key) if tracked else self.half_life,
                 }
             )
         ranked.sort(key=lambda item: (-item["score"], item["key"]))
@@ -312,18 +618,26 @@ class AttentionLedger:
         current_turn: int | None = None,
         *,
         threshold: float = DEFAULT_EVICTION_THRESHOLD,
+        now_ts: float | None = None,
     ) -> dict[str, Any]:
         """Return a complete deterministic status snapshot at ``current_turn``."""
         validated_threshold = _validate_non_negative_finite("threshold", threshold)
         turn = self.current_turn if current_turn is None else _validate_non_negative_int("current_turn", current_turn)
-        ranked = self.rank_keys(current_turn=turn, include_stale=True, threshold=validated_threshold)
+        ranked = self.rank_keys(
+            current_turn=turn,
+            include_stale=True,
+            threshold=validated_threshold,
+            now_ts=now_ts,
+        )
         stale_keys = [item["key"] for item in ranked if item["stale"]]
         active_keys = [item["key"] for item in ranked if not item["stale"]]
         pinned_keys = [item["key"] for item in ranked if item["pinned"]]
         return {
             "schema_version": DECAY_SCHEMA_VERSION,
             "current_turn": turn,
+            "decay_mode": self.decay_mode,
             "half_life": self.half_life,
+            "half_life_seconds": self.half_life_seconds,
             "frequency_boost": self.frequency_boost,
             "pinned_floor": self.pinned_floor,
             "threshold": validated_threshold,
@@ -335,17 +649,30 @@ class AttentionLedger:
             "stale_keys": stale_keys,
             "pinned_keys": pinned_keys,
             "entries": ranked,
+            "events_count": len(self.events),
         }
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "schema_version": DECAY_SCHEMA_VERSION,
             "half_life": self.half_life,
             "frequency_boost": self.frequency_boost,
             "current_turn": self.current_turn,
             "pinned_floor": self.pinned_floor,
+            "decay_mode": self.decay_mode,
+            "half_life_seconds": self.half_life_seconds,
+            "namespace_half_lives": {
+                prefix: self.namespace_half_lives[prefix]
+                for prefix in sorted(self.namespace_half_lives)
+            },
+            "links": {
+                src: {dst: self.links[src][dst] for dst in sorted(self.links[src])}
+                for src in sorted(self.links)
+            },
+            "events": list(self.events),
             "entries": {key: self.entries[key].to_dict() for key in sorted(self.entries)},
         }
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AttentionLedger":
@@ -362,19 +689,48 @@ class AttentionLedger:
             item.setdefault("key", key)
             entry = AttentionEntry.from_dict(item)
             parsed_entries[entry.key] = entry
+        raw_ns_hl = data.get("namespace_half_lives") or {}
+        if not isinstance(raw_ns_hl, dict):
+            raise ValueError("AttentionLedger.namespace_half_lives must be a mapping")
+        raw_links = data.get("links") or {}
+        if not isinstance(raw_links, dict):
+            raise ValueError("AttentionLedger.links must be a mapping")
+        raw_events = data.get("events") or []
+        if not isinstance(raw_events, list):
+            raise ValueError("AttentionLedger.events must be a list")
         return cls(
             half_life=float(data.get("half_life", DEFAULT_HALF_LIFE)),
             frequency_boost=float(data.get("frequency_boost", DEFAULT_FREQUENCY_BOOST)),
             current_turn=int(data.get("current_turn", 0)),
             pinned_floor=float(data.get("pinned_floor", DEFAULT_PINNED_FLOOR)),
+            decay_mode=str(data.get("decay_mode", "turns")),
+            half_life_seconds=float(data.get("half_life_seconds", DEFAULT_HALF_LIFE_SECONDS)),
             entries=parsed_entries,
+            namespace_half_lives={str(k): float(v) for k, v in raw_ns_hl.items()},
+            links=raw_links,
+            events=raw_events,
         )
 
     def save(self, path: Path) -> Path:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         serialized = json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
-        target.write_text(serialized, encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(serialized)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
         return target
 
     @classmethod
@@ -594,7 +950,12 @@ def inspect_decay(
                 frequency_boost=ledger.frequency_boost,
                 current_turn=ledger.current_turn,
                 pinned_floor=ledger.pinned_floor,
+                decay_mode=ledger.decay_mode,
+                half_life_seconds=ledger.half_life_seconds,
                 entries=dict(ledger.entries),
+                namespace_half_lives=dict(ledger.namespace_half_lives),
+                links=copy.deepcopy(ledger.links),
+                events=list(ledger.events),
             )
     else:
         ledger = AttentionLedger(half_life=validated_hl)

@@ -28,6 +28,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import hmac
+import inspect
 import io
 import json
 import os
@@ -38,7 +39,7 @@ import time
 import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .models import utc_now_iso
 
@@ -278,10 +279,11 @@ class Criterion:
     file_globs: list[str] = field(default_factory=lambda: ["*"])
     required: bool = True
     min_count: int = 1
+    config: dict[str, Any] = field(default_factory=dict)
     verifier: CriterionVerifier | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "id": self.id,
             "description": self.description,
             "kind": self.kind,
@@ -292,9 +294,16 @@ class Criterion:
             "required": bool(self.required),
             "min_count": int(self.min_count),
         }
+        if self.config:
+            data["config"] = dict(self.config)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Criterion":
+        cfg = dict(data.get("config") or {})
+        for extra_key in ("upstream_repo", "target_repo", "min_completeness_bps", "feature", "packs"):
+            if extra_key in data and extra_key not in cfg:
+                cfg[extra_key] = data[extra_key]
         return cls(
             id=str(data.get("id", "")).strip(),
             description=str(data.get("description", "")).strip(),
@@ -305,6 +314,7 @@ class Criterion:
             file_globs=[str(g) for g in (data.get("file_globs") or ["*"])],
             required=bool(data.get("required", True)),
             min_count=int(data.get("min_count", 1)),
+            config=cfg,
         )
 
 
@@ -339,6 +349,7 @@ class CompletionCriteriaContract:
             "ban_hygiene",
             "python_exec",
             "command",
+            "teardown_completeness",
         }
         for c in self.criteria:
             if not c.id.strip():
@@ -693,23 +704,126 @@ def _evaluate_single_criterion(
                 )
 
     elif criterion.kind == "ban_hygiene":
-        py_files = (
-            {criterion.artifact: attempt.artifacts.get(criterion.artifact, "")}
-            if criterion.artifact
-            else {k: v for k, v in sorted(attempt.artifacts.items()) if k.endswith(".py")}
-        )
+        from .bans import BUILTIN_PACKS, DEFAULT_PACKS, scan_file_for_rule
+
+        code_exts = (".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs")
+        if criterion.artifact:
+            target_files = {criterion.artifact: attempt.artifacts.get(criterion.artifact, "")}
+        else:
+            target_files = {
+                k: v
+                for k, v in sorted(attempt.artifacts.items())
+                if k.endswith(code_exts)
+            }
+        packs_cfg = criterion.config.get("packs") if isinstance(criterion.config, dict) else None
+        active_packs = tuple(packs_cfg) if isinstance(packs_cfg, (list, tuple)) and packs_cfg else DEFAULT_PACKS
+        ban_rules = [
+            rule
+            for pack in active_packs
+            for rule in BUILTIN_PACKS.get(str(pack), ())
+        ]
+
         all_issues: list[str] = []
-        if not py_files:
+        if not target_files:
             all_issues.append("no Python artifacts produced to audit")
-        for fname, src in py_files.items():
-            for iss in _check_python_hygiene(src):
-                all_issues.append(f"{fname}: {iss}")
+        for fname, src in target_files.items():
+            ban_hit_lines: set[int] = set()
+            for rule in ban_rules:
+                for violation in scan_file_for_rule(fname, src, rule, added_lines=None):
+                    if violation.severity == "error":
+                        ban_hit_lines.add(violation.line)
+                        all_issues.append(violation.format_lint())
+            if fname.endswith(".py"):
+                for iss in _check_python_hygiene(src):
+                    m_ln = re.match(r"line (\d+):", iss)
+                    if m_ln and int(m_ln.group(1)) in ban_hit_lines:
+                        continue
+                    all_issues.append(f"{fname}: {iss}")
         passed = len(all_issues) == 0
         if passed:
-            evidence = f"hygiene audit passed across {len(py_files)} file(s) (0 silent excepts, 0 placeholder comments)"
+            evidence = (
+                f"hygiene & ban audit passed across {len(target_files)} file(s) "
+                f"({len(ban_rules)} ban rules checked, 0 violations)"
+            )
         else:
             failure_reason = "; ".join(all_issues)
             evidence = f"hygiene violations ({len(all_issues)}): {failure_reason}"
+
+    elif criterion.kind == "teardown_completeness":
+        cfg: dict[str, Any] = dict(criterion.config) if isinstance(criterion.config, dict) else {}
+        if criterion.target.strip().startswith("{"):
+            try:
+                parsed_target = json.loads(criterion.target)
+                if isinstance(parsed_target, dict):
+                    for k, v in parsed_target.items():
+                        cfg.setdefault(k, v)
+            except json.JSONDecodeError as exc:
+                passed = False
+                failure_reason = f"invalid JSON in teardown_completeness target: {exc}"
+                evidence = failure_reason
+        if not failure_reason:
+            upstream_repo = str(cfg.get("upstream_repo", "")).strip()
+            target_repo = str(cfg.get("target_repo", "")).strip()
+            min_bps = int(cfg.get("min_completeness_bps", 9000))
+            if not upstream_repo or not target_repo:
+                passed = False
+                failure_reason = "teardown_completeness requires non-empty upstream_repo and target_repo"
+                evidence = failure_reason
+            else:
+                try:
+                    from .teardown import audit_teardown_completeness
+                except ImportError as exc:
+                    passed = False
+                    failure_reason = f"audit_teardown_completeness unavailable: {exc}"
+                    evidence = failure_reason
+                else:
+                    try:
+                        sig = inspect.signature(audit_teardown_completeness)
+                        call_kwargs: dict[str, Any] = {}
+                        if "min_completeness_bps" in sig.parameters:
+                            call_kwargs["min_completeness_bps"] = min_bps
+                        for opt_key in ("feature", "features", "signing_key"):
+                            if opt_key in cfg and opt_key in sig.parameters:
+                                call_kwargs[opt_key] = cfg[opt_key]
+                        audit_res = audit_teardown_completeness(
+                            Path(upstream_repo),
+                            Path(target_repo),
+                            **call_kwargs,
+                        )
+                        if not isinstance(audit_res, dict):
+                            passed = False
+                            failure_reason = "audit_teardown_completeness returned non-dict result"
+                            evidence = failure_reason
+                        else:
+                            bps_raw = audit_res.get("completeness_bps")
+                            bps_val = int(bps_raw) if bps_raw is not None else None
+                            verdict_str = str(audit_res.get("verdict", "")).lower()
+                            if "verdict" in audit_res:
+                                verdict_ok = verdict_str == "win"
+                            elif "passed" in audit_res:
+                                verdict_ok = bool(audit_res["passed"])
+                            else:
+                                verdict_ok = True
+                            bps_ok = True if bps_val is None else (bps_val >= min_bps)
+                            passed = verdict_ok and bps_ok
+                            bps_label = f"{bps_val}bps" if bps_val is not None else "n/a"
+                            if passed:
+                                evidence = (
+                                    f"teardown completeness passed ({bps_label} >= {min_bps}bps, "
+                                    f"verdict={verdict_str or 'ok'})"
+                                )
+                            else:
+                                missing = audit_res.get("missing_items") or audit_res.get("reasons") or []
+                                detail = f"; details={missing[:5]}" if missing else ""
+                                failure_reason = (
+                                    f"teardown completeness failed ({bps_label} < {min_bps}bps or "
+                                    f"verdict={verdict_str or 'rejected'}){detail}"
+                                )
+                                evidence = failure_reason
+                    except Exception as exc:
+                        passed = False
+                        failure_reason = f"audit_teardown_completeness raised {type(exc).__name__}: {exc}"
+                        evidence = failure_reason
 
     elif criterion.kind == "python_exec":
         ns: dict[str, Any] = {}
@@ -1505,6 +1619,358 @@ def run_loop_from_spec_file(
         )
 
     return run_loop(spec, _scripted_maker, repo=repo, hmac_key=hmac_key)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Stage SOP Workflow DAG (LoopGraph)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StageNode:
+    """Single stage node in a multi-stage maker-checker SOP workflow DAG."""
+
+    id: str
+    role: str  # e.g. "planner" | "implementer" | "reviewer" | "tester"
+    maker: Callable[..., MakerAttempt]
+    checker: CheckerCallable | None = None
+    criteria: CompletionCriteriaContract | list[Criterion] = field(default_factory=list)
+    next_stage: str | None = None
+    rollback_stage: str | None = None
+    max_stage_iterations: int = 3
+    max_tokens: int = 20_000
+    max_seconds: float = 120.0
+    maker_name: str = ""
+    checker_name: str = ""
+    goal: str = ""
+
+    def resolved_contract(self) -> CompletionCriteriaContract:
+        if isinstance(self.criteria, CompletionCriteriaContract):
+            return self.criteria
+        return CompletionCriteriaContract(
+            contract_id=f"{self.id}-contract",
+            summary=self.goal or f"Completion criteria for stage '{self.id}' ({self.role})",
+            criteria=list(self.criteria),
+        )
+
+
+def _invoke_stage_maker(
+    maker_fn: Callable[..., MakerAttempt],
+    spec: LoopSpec,
+    iteration: int,
+    failure_packet: FailurePacket | None,
+    graph_context: dict[str, Any],
+) -> MakerAttempt:
+    try:
+        params = list(inspect.signature(maker_fn).parameters.values())
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        positional_count = sum(
+            1
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+    except (TypeError, ValueError):
+        has_varargs = False
+        positional_count = 3
+    if has_varargs or positional_count >= 4:
+        return maker_fn(spec, iteration, failure_packet, graph_context)
+    return maker_fn(spec, iteration, failure_packet)
+
+
+class LoopGraph:
+    """Multi-stage SOP workflow DAG with checker-gated transitions and rollback edges."""
+
+    def __init__(
+        self,
+        nodes: Sequence[StageNode] | dict[str, StageNode],
+        entry_stage: str,
+    ) -> None:
+        self.entry_stage = str(entry_stage).strip()
+        self.nodes: dict[str, StageNode] = {}
+        self._duplicate_ids: list[str] = []
+        if isinstance(nodes, dict):
+            for key, node in nodes.items():
+                nid = str(node.id or key).strip()
+                if nid in self.nodes:
+                    self._duplicate_ids.append(nid)
+                self.nodes[nid] = node
+        else:
+            for node in nodes:
+                nid = str(node.id).strip()
+                if nid in self.nodes:
+                    self._duplicate_ids.append(nid)
+                self.nodes[nid] = node
+
+    def validate(self, max_total_iterations: int = 12) -> list[str]:
+        errors: list[str] = []
+        if max_total_iterations < 1:
+            errors.append(f"max_total_iterations must be >= 1 (got {max_total_iterations})")
+        if not self.nodes:
+            errors.append("LoopGraph requires at least one StageNode")
+            return errors
+        for dup in self._duplicate_ids:
+            errors.append(f"duplicate stage id: {dup}")
+        if self.entry_stage not in self.nodes:
+            errors.append(f"entry_stage '{self.entry_stage}' not found in graph nodes")
+        for nid, node in self.nodes.items():
+            if not nid:
+                errors.append("StageNode.id must be non-empty")
+            if not str(node.role).strip():
+                errors.append(f"stage '{nid}' role must be non-empty")
+            if not callable(node.maker):
+                errors.append(f"stage '{nid}' maker must be callable")
+            if node.max_stage_iterations < 1:
+                errors.append(f"stage '{nid}' max_stage_iterations must be >= 1")
+            if node.next_stage is not None and node.next_stage not in self.nodes:
+                errors.append(f"stage '{nid}' next_stage '{node.next_stage}' not found in graph")
+            if node.rollback_stage is not None and node.rollback_stage not in self.nodes:
+                errors.append(f"stage '{nid}' rollback_stage '{node.rollback_stage}' not found in graph")
+            contract_errs = node.resolved_contract().validate()
+            for cerr in contract_errs:
+                errors.append(f"stage '{nid}': {cerr}")
+        return errors
+
+    def run(
+        self,
+        max_total_iterations: int = 12,
+        *,
+        repo: Path | None = None,
+        hmac_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute stages from ``entry_stage`` following ``next_stage`` and ``rollback_stage`` edges."""
+        validation_errors = self.validate(max_total_iterations=max_total_iterations)
+        if validation_errors:
+            return {
+                "verdict": "rejected",
+                "status": "rejected_invalid_graph",
+                "done": False,
+                "validation_errors": validation_errors,
+                "entry_stage": self.entry_stage,
+                "final_stage": None,
+                "total_iterations": 0,
+                "max_total_iterations": max_total_iterations,
+                "stages_completed": [],
+                "stage_runs": [],
+                "transitions": [],
+                "rollbacks": [],
+                "rollback_count": 0,
+                "final_artifacts": {},
+                "graph_sha256": _sha256_json(
+                    {"status": "rejected_invalid_graph", "errors": validation_errors}
+                ),
+            }
+
+        current_stage: str | None = self.entry_stage
+        last_stage: str | None = None
+        total_iterations = 0
+        stage_runs: list[dict[str, Any]] = []
+        transitions: list[dict[str, Any]] = []
+        rollbacks: list[dict[str, Any]] = []
+        accumulated_artifacts: dict[str, str] = {}
+        pending_failure_packet: FailurePacket | None = None
+        last_rollback_from: str | None = None
+        stage_visit_counts: dict[str, int] = {}
+        final_status = "incomplete_max_total_iterations"
+        done = False
+
+        while current_stage is not None and total_iterations < max_total_iterations:
+            node = self.nodes[current_stage]
+            last_stage = node.id
+            visit_num = stage_visit_counts.get(node.id, 0) + 1
+            stage_visit_counts[node.id] = visit_num
+
+            remaining_iters = max_total_iterations - total_iterations
+            stage_budget_iters = min(node.max_stage_iterations, remaining_iters)
+            contract = node.resolved_contract()
+
+            spec = LoopSpec(
+                loop_id=f"GRAPH-{node.id}-{visit_num}",
+                goal=node.goal or f"Stage {node.id} ({node.role})",
+                maker=AgentConfig(
+                    name=node.maker_name or f"{node.id}-maker",
+                    role="maker",
+                ),
+                checker=AgentConfig(
+                    name=node.checker_name or f"{node.id}-checker",
+                    role="checker",
+                ),
+                completion_criteria=contract,
+                budget=LoopBudget(
+                    max_iterations=stage_budget_iters,
+                    max_tokens=node.max_tokens,
+                    max_seconds=node.max_seconds,
+                ),
+            )
+
+            stage_initial_fp = pending_failure_packet
+            stage_rollback_from = last_rollback_from
+            pending_failure_packet = None
+            last_rollback_from = None
+
+            def _wrapped_maker(
+                stage_spec: LoopSpec,
+                iteration: int,
+                fp: FailurePacket | None,
+                *,
+                _node: StageNode = node,
+                _initial_fp: FailurePacket | None = stage_initial_fp,
+                _rollback_from: str | None = stage_rollback_from,
+                _visit: int = visit_num,
+            ) -> MakerAttempt:
+                effective_fp = fp if fp is not None else (_initial_fp if iteration == 1 else None)
+                graph_ctx = {
+                    "stage_id": _node.id,
+                    "role": _node.role,
+                    "visit": _visit,
+                    "artifacts": dict(accumulated_artifacts),
+                    "rollback_from": _rollback_from,
+                    "rollback_packet": _initial_fp,
+                }
+                attempt = _invoke_stage_maker(
+                    _node.maker,
+                    stage_spec,
+                    iteration,
+                    effective_fp,
+                    graph_ctx,
+                )
+                merged_artifacts = dict(accumulated_artifacts)
+                merged_artifacts.update(attempt.artifacts)
+                attempt.artifacts = merged_artifacts
+                return attempt
+
+            stage_result = run_loop(
+                spec,
+                _wrapped_maker,
+                node.checker,
+                repo=repo,
+                hmac_key=hmac_key,
+            )
+            total_iterations += int(stage_result["iterations_used"])
+            accumulated_artifacts.update(stage_result.get("final_artifacts") or {})
+
+            stage_runs.append(
+                {
+                    "stage_id": node.id,
+                    "role": node.role,
+                    "visit": visit_num,
+                    "done": bool(stage_result["done"]),
+                    "verdict": stage_result["verdict"],
+                    "status": stage_result["status"],
+                    "iterations_used": int(stage_result["iterations_used"]),
+                    "criteria_passed": int(stage_result["criteria_passed"]),
+                    "criteria_total": int(stage_result["criteria_total"]),
+                    "chain_head": stage_result.get("chain_head", ""),
+                    "receipt_verified": bool(stage_result.get("receipt_verified", False)),
+                    "receipt": stage_result.get("receipt"),
+                }
+            )
+
+            if stage_result["done"]:
+                transitions.append(
+                    {
+                        "from": node.id,
+                        "to": node.next_stage,
+                        "event": "advance" if node.next_stage is not None else "complete",
+                        "total_iterations": total_iterations,
+                    }
+                )
+                if node.next_stage is None:
+                    done = True
+                    final_status = "done"
+                    current_stage = None
+                    break
+                current_stage = node.next_stage
+            else:
+                last_iter = stage_result["iterations"][-1] if stage_result.get("iterations") else None
+                raw_fp = last_iter.get("failure_packet") if isinstance(last_iter, dict) else None
+                if node.rollback_stage is not None and total_iterations < max_total_iterations:
+                    failed_criteria = list(raw_fp.get("failed_criteria") or []) if isinstance(raw_fp, dict) else []
+                    passed_ids = list(raw_fp.get("passed_criteria_ids") or []) if isinstance(raw_fp, dict) else []
+                    pending_failure_packet = FailurePacket(
+                        loop_id=f"ROLLBACK-{node.id}-to-{node.rollback_stage}",
+                        iteration=total_iterations,
+                        failed_criteria=failed_criteria,
+                        passed_criteria_ids=passed_ids,
+                        half_done_detected=bool(raw_fp.get("half_done_detected", False)) if isinstance(raw_fp, dict) else False,
+                        remaining_iterations=max(0, max_total_iterations - total_iterations),
+                        remaining_tokens=node.max_tokens,
+                        remaining_seconds=node.max_seconds,
+                    )
+                    last_rollback_from = node.id
+                    rollback_rec = {
+                        "from": node.id,
+                        "to": node.rollback_stage,
+                        "total_iterations": total_iterations,
+                        "failed_criteria_ids": [f.get("criterion_id", "") for f in failed_criteria],
+                        "packet_sha256": pending_failure_packet.packet_sha256,
+                    }
+                    rollbacks.append(rollback_rec)
+                    transitions.append(
+                        {
+                            "from": node.id,
+                            "to": node.rollback_stage,
+                            "event": "rollback",
+                            "total_iterations": total_iterations,
+                        }
+                    )
+                    current_stage = node.rollback_stage
+                else:
+                    final_status = (
+                        "incomplete_max_total_iterations"
+                        if total_iterations >= max_total_iterations
+                        else "rejected_stage_failed"
+                    )
+                    break
+
+        if not done and total_iterations >= max_total_iterations:
+            final_status = "incomplete_max_total_iterations"
+
+        stages_completed = [r["stage_id"] for r in stage_runs if r["done"]]
+        summary_digest = _sha256_json(
+            {
+                "entry_stage": self.entry_stage,
+                "final_stage": last_stage,
+                "done": done,
+                "status": final_status,
+                "total_iterations": total_iterations,
+                "transitions": transitions,
+                "rollbacks": rollbacks,
+                "stage_heads": [r["chain_head"] for r in stage_runs],
+            }
+        )
+        return {
+            "verdict": "win" if done else "rejected",
+            "status": final_status,
+            "done": done,
+            "entry_stage": self.entry_stage,
+            "final_stage": last_stage,
+            "total_iterations": total_iterations,
+            "max_total_iterations": max_total_iterations,
+            "stages_completed": stages_completed,
+            "stage_runs": stage_runs,
+            "transitions": transitions,
+            "rollbacks": rollbacks,
+            "rollback_count": len(rollbacks),
+            "final_artifacts": accumulated_artifacts,
+            "graph_sha256": summary_digest,
+        }
+
+
+def run_loop_graph(
+    nodes: Sequence[StageNode] | dict[str, StageNode],
+    entry_stage: str,
+    max_total_iterations: int = 12,
+    *,
+    repo: Path | None = None,
+    hmac_key: str | None = None,
+) -> dict[str, Any]:
+    """Run a multi-stage SOP workflow DAG (e.g. Planner -> Implementer -> Reviewer -> Tester)."""
+    graph = LoopGraph(nodes=nodes, entry_stage=entry_stage)
+    return graph.run(
+        max_total_iterations=max_total_iterations,
+        repo=repo,
+        hmac_key=hmac_key,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -17,6 +17,9 @@ an independent implementation of the idea for the factory, not a copy:
 
 from __future__ import annotations
 
+import datetime
+import hashlib
+import hmac
 import json
 import math
 import subprocess
@@ -26,6 +29,9 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
+
+RECALL_SCHEMA_VERSION = "1.0"
+RECALL_TOOL_NAME = "rattle-recall"
 
 _TOKEN = re.compile(r"[a-z0-9_]+")
 _STOP = frozenset(
@@ -49,15 +55,63 @@ _SYNONYMS = {
     "money": ("transfer", "balance", "payment"),
 }
 
+_SUFFIX_RULES: tuple[tuple[str, str, int], ...] = (
+    ("izations", "ize", 3),
+    ("ization", "ize", 3),
+    ("ational", "ate", 3),
+    ("fulness", "ful", 3),
+    ("ousness", "ous", 3),
+    ("iveness", "ive", 3),
+    ("ements", "", 3),
+    ("ement", "", 3),
+    ("ments", "", 3),
+    ("ment", "", 3),
+    ("ness", "", 3),
+    ("ings", "", 3),
+    ("ing", "", 3),
+    ("ied", "y", 3),
+    ("ies", "y", 3),
+    ("ers", "", 3),
+    ("ed", "", 3),
+    ("es", "", 3),
+    ("ly", "", 3),
+    ("er", "", 3),
+    ("s", "", 3),
+)
+
+
+def _stem(token: str) -> str:
+    """Lightweight deterministic English suffix stemmer (pure stdlib)."""
+    if len(token) <= 3 or "_" in token or token.isdigit():
+        return token
+    for suffix, repl, min_base in _SUFFIX_RULES:
+        if token.endswith(suffix):
+            base = token[: -len(suffix)]
+            if len(base) >= min_base:
+                if suffix == "s" and token.endswith(("ss", "us", "is")):
+                    return token
+                # Collapse doubled trailing consonant after stripping -ing/-ed/-er
+                if suffix in ("ing", "ed", "er") and len(base) >= 3 and base[-1] == base[-2] and base[-1] not in "lsz":
+                    base = base[:-1]
+                return base + repl
+    return token
+
 
 def _tokens(text: str) -> list[str]:
     return [t for t in _TOKEN.findall(text.lower()) if t not in _STOP and len(t) > 1]
+
+
+def _stemmed_tokens(tokens: list[str]) -> list[str]:
+    return [_stem(t) for t in tokens]
 
 
 def _features(tokens: list[str]) -> Counter:
     feats: Counter = Counter()
     for token in tokens:
         feats[token] += 2.0
+        st = _stem(token)
+        if st != token:
+            feats[st] += 1.2
         padded = f"#{token}#"
         for i in range(len(padded) - 2):
             feats["~" + padded[i:i + 3]] += 0.5
@@ -65,42 +119,111 @@ def _features(tokens: list[str]) -> Counter:
 
 
 class RecallIndex:
-    """In-process hybrid semantic index over text chunks."""
+    """In-process hybrid BM25 + TF-IDF trigram cosine index over text chunks."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, k1: float = 1.5, b: float = 0.75, alpha: float = 0.5) -> None:
+        self.k1 = float(k1)
+        self.b = float(b)
+        self.alpha = float(alpha)
         self.chunks: list[dict[str, Any]] = []
         self._idf: dict[str, float] = {}
+        self._bm25_idf: dict[str, float] = {}
+        self._bm25_tf: list[Counter] = []
+        self._doc_lens: list[int] = []
+        self._avgdl: float = 1.0
         self._vectors: list[dict[str, float]] = []
         self._postings: dict[str, list[int]] = defaultdict(list)
         self._token_sets: list[frozenset[str]] = []
         self._source_multipliers: list[float] = []
 
-    def add(self, source: str, text: str) -> None:
+    def add(
+        self,
+        source: str,
+        text: str,
+        *,
+        doc_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        added = 0
+        meta = dict(metadata) if metadata else {}
+        effective_doc_id = doc_id if doc_id is not None else source
         for chunk in _chunk_text(text):
             tokens = _tokens(chunk)
             if len(tokens) < 3:
                 continue
-            self.chunks.append({"source": source, "text": chunk, "tokens": tokens})
+            self.chunks.append({
+                "doc_id": effective_doc_id,
+                "source": source,
+                "text": chunk,
+                "tokens": tokens,
+                "metadata": dict(meta),
+            })
+            added += 1
+        return added
+
+    def upsert_doc(
+        self,
+        doc_id: str,
+        source: str,
+        text: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        """Insert or replace all chunks belonging to ``doc_id`` and rebuild index."""
+        self.chunks = [c for c in self.chunks if c.get("doc_id") != doc_id]
+        added = self.add(source, text, doc_id=doc_id, metadata=metadata)
+        self.build()
+        return added
+
+    def delete_doc(self, doc_id: str) -> int:
+        """Delete all chunks belonging to ``doc_id`` and rebuild index."""
+        before = len(self.chunks)
+        self.chunks = [c for c in self.chunks if c.get("doc_id") != doc_id]
+        removed = before - len(self.chunks)
+        if removed:
+            self.build()
+        return removed
 
     def build(self) -> "RecallIndex":
         df: Counter = Counter()
-        raw_vectors = []
+        bm25_df: Counter = Counter()
+        raw_vectors: list[Counter] = []
+        self._bm25_tf = []
+        self._doc_lens = []
+
         for chunk in self.chunks:
-            feats = _features(chunk["tokens"])
+            toks = chunk["tokens"]
+            stems = _stemmed_tokens(toks)
+            tf = Counter(stems)
+            self._bm25_tf.append(tf)
+            self._doc_lens.append(len(stems))
+            for term in tf:
+                bm25_df[term] += 1
+
+            feats = _features(toks)
             raw_vectors.append(feats)
             for feat in feats:
                 df[feat] += 1
+
         total = max(len(self.chunks), 1)
+        self._avgdl = (sum(self._doc_lens) / len(self._doc_lens)) if self._doc_lens else 1.0
+        if self._avgdl <= 0.0:
+            self._avgdl = 1.0
         self._idf = {f: math.log(1 + total / (1 + count)) for f, count in df.items()}
+        self._bm25_idf = {
+            term: math.log((total - count + 0.5) / (count + 0.5) + 1.0)
+            for term, count in bm25_df.items()
+        }
         self._vectors = []
         self._postings = defaultdict(list)
         self._token_sets = []
         self._source_multipliers = []
+
         for idx, feats in enumerate(raw_vectors):
             vector = {f: (1 + math.log(c)) * self._idf.get(f, 0.0) for f, c in feats.items()}
             norm = math.sqrt(sum(v * v for v in vector.values())) or 1.0
             self._vectors.append({f: v / norm for f, v in vector.items()})
-            self._token_sets.append(frozenset(self.chunks[idx]["tokens"]))
+            chunk_toks = self.chunks[idx]["tokens"]
+            self._token_sets.append(frozenset(chunk_toks) | frozenset(_stemmed_tokens(chunk_toks)))
             source = self.chunks[idx]["source"]
             if source.startswith("contracts/") or source.startswith("docs/"):
                 self._source_multipliers.append(1.25)
@@ -112,6 +235,36 @@ class RecallIndex:
                 self._postings[feat].append(idx)
         return self
 
+    def _matches_filters(self, chunk: dict[str, Any], filters: dict[str, Any] | None) -> bool:
+        if not filters:
+            return True
+        meta = chunk.get("metadata") or {}
+        for key, expected in filters.items():
+            actual = meta.get(key) if key in meta else chunk.get(key)
+            if isinstance(expected, (list, tuple, set, frozenset)):
+                if actual not in expected:
+                    return False
+            else:
+                if actual != expected:
+                    return False
+        return True
+
+    def _bm25_score(self, idx: int, query_stems: list[str]) -> float:
+        tf_map = self._bm25_tf[idx]
+        dl = self._doc_lens[idx]
+        k1 = self.k1
+        b = self.b
+        denom_base = k1 * (1.0 - b + b * (dl / self._avgdl))
+        score = 0.0
+        bm25_idf = self._bm25_idf
+        for term in query_stems:
+            tf = tf_map.get(term, 0)
+            if tf <= 0:
+                continue
+            idf = bm25_idf.get(term, 0.0)
+            score += idf * ((tf * (k1 + 1.0)) / (tf + denom_base))
+        return score / (score + 1.0) if score > 0.0 else 0.0
+
     def query(
         self,
         text: str,
@@ -121,9 +274,13 @@ class RecallIndex:
         current_turn: int | None = None,
         decay_threshold: float = 0.0,
         record_hits: bool = False,
+        filters: dict[str, Any] | None = None,
+        min_score: float = 0.0,
+        alpha: float | None = None,
     ) -> dict[str, Any]:
         if decay_threshold < 0:
             raise ValueError("decay_threshold must be >= 0")
+        eff_alpha = self.alpha if alpha is None else max(0.0, min(1.0, float(alpha)))
         start = time.perf_counter()
         if not text or not text.strip() or not self.chunks:
             empty_result: dict[str, Any] = {
@@ -139,6 +296,10 @@ class RecallIndex:
         expanded = list(query_tokens)
         for token in query_tokens:
             expanded.extend(_SYNONYMS.get(token, ()))
+            st = _stem(token)
+            if st != token:
+                expanded.extend(_SYNONYMS.get(st, ()))
+        query_stems = list(dict.fromkeys(_stemmed_tokens(expanded)))
         qfeats = _features(expanded)
         idf = self._idf
         qvector = {f: (1 + math.log(c)) * idf.get(f, 0.5) for f, c in qfeats.items()}
@@ -146,7 +307,7 @@ class RecallIndex:
         q_items = [(f, v / qnorm) for f, v in qvector.items()]
         postings = self._postings
         candidates: set[int] = set()
-        for token in set(expanded):
+        for token in set(expanded) | set(query_stems):
             hits_for_token = postings.get(token)
             if hits_for_token:
                 candidates.update(hits_for_token)
@@ -159,9 +320,15 @@ class RecallIndex:
         token_sets = self._token_sets
         multipliers = self._source_multipliers
         exact_weight = 0.35 / max(len(query_tokens), 1)
+        query_stem_pairs = [(t, _stem(t)) for t in query_tokens]
+        chunks = self.chunks
+
         if attention_ledger is None:
             scored = []
             for idx in candidates:
+                chunk = chunks[idx]
+                if filters and not self._matches_filters(chunk, filters):
+                    continue
                 vector = vectors[idx]
                 v_get = vector.get
                 cosine = 0.0
@@ -169,20 +336,24 @@ class RecallIndex:
                     val = v_get(feat)
                     if val is not None:
                         cosine += weight * val
+                bm25 = self._bm25_score(idx, query_stems)
                 tset = token_sets[idx]
                 exact_hits = 0
-                for t in query_tokens:
-                    if t in tset:
+                for t, st in query_stem_pairs:
+                    if t in tset or st in tset:
                         exact_hits += 1
-                score = (cosine + exact_weight * exact_hits) * multipliers[idx]
-                if score > 0:
+                hybrid = (1.0 - eff_alpha) * bm25 + eff_alpha * cosine
+                score = (hybrid + exact_weight * exact_hits) * multipliers[idx]
+                if score > 0 and score >= min_score:
                     scored.append((score, idx))
             scored.sort(key=lambda item: (-item[0], item[1]))
             hits = [
                 {
                     "score": round(score, 4),
-                    "source": self.chunks[idx]["source"],
-                    "snippet": " ".join(self.chunks[idx]["text"].split())[:220],
+                    "source": chunks[idx]["source"],
+                    "doc_id": chunks[idx].get("doc_id", chunks[idx]["source"]),
+                    "metadata": dict(chunks[idx].get("metadata") or {}),
+                    "snippet": " ".join(chunks[idx]["text"].split())[:220],
                 }
                 for score, idx in scored[:top_k]
             ]
@@ -193,12 +364,14 @@ class RecallIndex:
                 "corpus_chunks": len(self.chunks),
             }
 
-        chunks = self.chunks
         source_cache: dict[str, tuple[float, bool]] = {}
         dropped_stale = 0
         decayed_scored: list[tuple[float, int, float]] = []
         for idx in candidates:
-            source = chunks[idx]["source"]
+            chunk = chunks[idx]
+            if filters and not self._matches_filters(chunk, filters):
+                continue
+            source = chunk["source"]
             cached = source_cache.get(source)
             if cached is None:
                 if source in attention_ledger:
@@ -226,20 +399,25 @@ class RecallIndex:
                 val = v_get(feat)
                 if val is not None:
                     cosine += weight * val
+            bm25 = self._bm25_score(idx, query_stems)
             tset = token_sets[idx]
             exact_hits = 0
-            for t in query_tokens:
-                if t in tset:
+            for t, st in query_stem_pairs:
+                if t in tset or st in tset:
                     exact_hits += 1
-            relevance = (cosine + exact_weight * exact_hits) * multipliers[idx]
+            hybrid = (1.0 - eff_alpha) * bm25 + eff_alpha * cosine
+            relevance = (hybrid + exact_weight * exact_hits) * multipliers[idx]
             if relevance > 0:
                 score = relevance * (0.5 + attn_score)
-                decayed_scored.append((score, idx, attn_score))
+                if score >= min_score:
+                    decayed_scored.append((score, idx, attn_score))
         decayed_scored.sort(key=lambda item: (-item[0], item[1]))
         hits = [
             {
                 "score": round(score, 4),
                 "source": chunks[idx]["source"],
+                "doc_id": chunks[idx].get("doc_id", chunks[idx]["source"]),
+                "metadata": dict(chunks[idx].get("metadata") or {}),
                 "snippet": " ".join(chunks[idx]["text"].split())[:220],
                 "attention_score": round(attn_score, 4),
             }
@@ -259,6 +437,59 @@ class RecallIndex:
             "latency_ms": round((time.perf_counter() - start) * 1000, 3),
             "corpus_chunks": len(self.chunks),
         }
+
+    def save_index(self, path: Path | str) -> Path:
+        """Persist index state to a JSON file on disk."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": RECALL_SCHEMA_VERSION,
+            "k1": self.k1,
+            "b": self.b,
+            "alpha": self.alpha,
+            "chunks": [
+                {
+                    "doc_id": c.get("doc_id", c["source"]),
+                    "source": c["source"],
+                    "text": c["text"],
+                    "tokens": c["tokens"],
+                    "metadata": c.get("metadata") or {},
+                }
+                for c in self.chunks
+            ],
+        }
+        out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return out
+
+    @classmethod
+    def load_index(cls, path: Path | str) -> "RecallIndex":
+        """Load a persisted JSON index from disk and rebuild runtime postings."""
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        idx = cls(
+            k1=float(data.get("k1", 1.5)),
+            b=float(data.get("b", 0.75)),
+            alpha=float(data.get("alpha", 0.5)),
+        )
+        for item in data.get("chunks", []):
+            toks = list(item.get("tokens") or _tokens(item.get("text", "")))
+            idx.chunks.append({
+                "doc_id": item.get("doc_id", item["source"]),
+                "source": item["source"],
+                "text": item["text"],
+                "tokens": toks,
+                "metadata": dict(item.get("metadata") or {}),
+            })
+        return idx.build()
+
+
+def save_index(index: RecallIndex, path: Path | str) -> Path:
+    """Persist ``index`` to ``path`` as JSON."""
+    return index.save_index(path)
+
+
+def load_index(path: Path | str) -> RecallIndex:
+    """Load a ``RecallIndex`` from JSON at ``path``."""
+    return RecallIndex.load_index(path)
 
 
 def _chunk_text(text: str, *, max_chars: int = 700) -> list[str]:
@@ -327,7 +558,96 @@ def index_repo(repo: Path) -> RecallIndex:
     return index.build()
 
 
-def bench_recall(repo: Path, *, queries: list[str] | None = None, rounds: int = 25) -> dict[str, Any]:
+def _canonical_json_bytes(data: dict[str, Any]) -> bytes:
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def build_recall_receipt(bench_dict: dict[str, Any], signing_key: str = "") -> dict[str, Any]:
+    """Seal a Recall benchmark result in a canonical SHA-256 (+ optional HMAC-SHA256) receipt."""
+    payload: dict[str, Any] = {
+        "schema_version": RECALL_SCHEMA_VERSION,
+        "tool": RECALL_TOOL_NAME,
+        "corpus_chunks": int(bench_dict.get("corpus_chunks", 0)),
+        "queries": int(bench_dict.get("queries", 0)),
+        "rounds_per_query": int(bench_dict.get("rounds_per_query", 0)),
+        "hit_count": int(bench_dict.get("hit_count", 0)),
+        "median_latency_ms": float(bench_dict.get("median_latency_ms", 0.0)),
+        "p95_latency_ms": float(bench_dict.get("p95_latency_ms", 0.0)),
+        "budget_ms": float(bench_dict.get("budget_ms", 10.0)),
+        "verdict": str(bench_dict.get("verdict", "rejected")),
+        "created_at": str(
+            bench_dict.get(
+                "created_at",
+                datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+        ),
+    }
+    canonical = _canonical_json_bytes(payload)
+    receipt = dict(payload)
+    receipt["payload_sha256"] = hashlib.sha256(canonical).hexdigest()
+    if signing_key:
+        receipt["signature_hmac_sha256"] = hmac.new(
+            signing_key.encode("utf-8"), canonical, hashlib.sha256
+        ).hexdigest()
+    else:
+        receipt["signature_hmac_sha256"] = ""
+    return receipt
+
+
+def verify_recall_receipt(receipt: dict[str, Any], signing_key: str = "") -> tuple[bool, list[str]]:
+    """Verify a Rattle Recall receipt offline using constant-time SHA-256 / HMAC-SHA256."""
+    if not isinstance(receipt, dict):
+        return False, ["receipt must be a JSON object"]
+    errors: list[str] = []
+    if receipt.get("tool") != RECALL_TOOL_NAME:
+        errors.append(f"unexpected tool: {receipt.get('tool')!r}")
+    if receipt.get("verdict") not in {"win", "rejected"}:
+        errors.append(f"invalid verdict: {receipt.get('verdict')!r}")
+    expected_sha = receipt.get("payload_sha256")
+    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+        errors.append("missing or invalid payload_sha256")
+        return False, errors
+
+    payload = {
+        k: v
+        for k, v in receipt.items()
+        if k not in {"payload_sha256", "signature_hmac_sha256"}
+    }
+    canonical = _canonical_json_bytes(payload)
+    actual_sha = hashlib.sha256(canonical).hexdigest()
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        errors.append(f"payload_sha256 mismatch: expected {expected_sha}, computed {actual_sha}")
+
+    if signing_key:
+        sig = receipt.get("signature_hmac_sha256", "")
+        if not isinstance(sig, str) or not sig:
+            errors.append("missing signature_hmac_sha256 for provided signing_key")
+        else:
+            expected_sig = hmac.new(
+                signing_key.encode("utf-8"), canonical, hashlib.sha256
+            ).hexdigest()
+            if not hmac.compare_digest(sig, expected_sig):
+                errors.append("signature_hmac_sha256 mismatch")
+
+    # Enforce .rt contract invariant on win receipts
+    if receipt.get("verdict") == "win":
+        if int(receipt.get("corpus_chunks", 0)) <= 0:
+            errors.append("win verdict requires corpus_chunks > 0")
+        if int(receipt.get("hit_count", 0)) <= 0:
+            errors.append("win verdict requires hit_count > 0")
+        if float(receipt.get("median_latency_ms", 999.0)) >= float(receipt.get("budget_ms", 10.0)):
+            errors.append("win verdict requires median_latency_ms < budget_ms")
+
+    return len(errors) == 0, errors
+
+
+def bench_recall(
+    repo: Path,
+    *,
+    queries: list[str] | None = None,
+    rounds: int = 25,
+    signing_key: str = "",
+) -> dict[str, Any]:
     index = index_repo(repo)
     probes = queries or [
         "how does the factory heal itself",
@@ -336,22 +656,33 @@ def bench_recall(repo: Path, *, queries: list[str] | None = None, rounds: int = 
         "never weaken a contract clause",
         "semantic search inside the agent runtime",
     ]
-    latencies, results = [], []
+    latencies: list[float] = []
+    results: list[dict[str, Any]] = []
+    hit_count = 0
     for probe in probes:
-        runs = [index.query(probe, top_k=3) for _ in range(rounds)]
+        runs = [index.query(probe, top_k=3) for _ in range(max(1, rounds))]
         latencies.extend(run["latency_ms"] for run in runs)
-        results.append({"query": probe, "top": runs[0]["hits"][:1]})
-    median_ms = round(statistics.median(latencies), 3)
-    return {
-        "corpus_chunks": len(index.chunks),
+        top_hits = runs[0]["hits"][:1]
+        hit_count += len(runs[0]["hits"])
+        results.append({"query": probe, "top": top_hits})
+    median_ms = round(statistics.median(latencies), 3) if latencies else 0.0
+    p95_idx = max(0, int(len(latencies) * 0.95) - 1) if latencies else 0
+    p95_ms = round(sorted(latencies)[p95_idx], 3) if latencies else 0.0
+    corpus_chunks = len(index.chunks)
+    is_win = corpus_chunks > 0 and hit_count > 0 and median_ms < 10.0
+    report: dict[str, Any] = {
+        "corpus_chunks": corpus_chunks,
         "queries": len(probes),
         "rounds_per_query": rounds,
+        "hit_count": hit_count,
         "median_latency_ms": median_ms,
-        "p95_latency_ms": round(sorted(latencies)[int(len(latencies) * 0.95) - 1], 3),
+        "p95_latency_ms": p95_ms,
         "budget_ms": 10.0,
-        "verdict": "win" if median_ms < 10.0 else "rejected",
+        "verdict": "win" if is_win else "rejected",
         "results": results,
     }
+    report["receipt"] = build_recall_receipt(report, signing_key=signing_key)
+    return report
 
 
 def rattle_recall_contract_text() -> str:

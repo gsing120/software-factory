@@ -7,9 +7,11 @@ from software_factory.gates import check_rattle_contracts
 from software_factory.shield import (
     CATEGORIES,
     demo_shield,
+    format_shield_sarif,
     rattle_shield_contract_text,
     rattle_shield_source_text,
     scaffold_shield,
+    scan_diff_text,
     scan_path,
     scan_text,
     verify_shield_receipt,
@@ -460,6 +462,224 @@ class ShieldScannerTests(unittest.TestCase):
         self.assertEqual(result["hardened"]["score"], 100)
         self.assertEqual(result["hardened"]["findings_count"], 0)
         self.assertTrue(result["hardened"]["receipt_verified"])
+
+    def test_p0_generic_secret_redaction_and_new_provider_patterns(self) -> None:
+        raw_jwt = "supersecretvalue12345"
+        py_lit = f'JWT_SECRET = "{raw_jwt}"\n'
+        f_py = scan_text(py_lit, filename="settings.py")
+        self.assertEqual(len(f_py), 1)
+        self.assertEqual(f_py[0]["rule_id"], "SHIELD-SECRET-002")
+        self.assertNotIn(raw_jwt, f_py[0]["snippet"])
+        self.assertIn("****", f_py[0]["snippet"])
+
+        env_lit = f"JWT_SECRET={raw_jwt}\n"
+        f_env = scan_text(env_lit, filename=".env")
+        self.assertEqual(len(f_env), 1)
+        self.assertNotIn(raw_jwt, f_env[0]["snippet"])
+
+        openai_k = "sk-" + "proj-" + "AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+        anth_k = "sk-" + "ant-" + "api03-AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+        goog_k = "AIza" + "SyD1234567890abcdefghijklmnopqrstuv"
+        db_url = "postgres://" + "admin:MyProdPass987@" + "db.internal:5432/app"
+        multi = (
+            f"OPENAI_KEY = '{openai_k}'\n"
+            f"ANTHROPIC_KEY = '{anth_k}'\n"
+            f"GOOGLE_KEY = '{goog_k}'\n"
+            f"DATABASE_URL = '{db_url}'\n"
+        )
+        f_prov = scan_text(multi, filename="creds.py")
+        self.assertEqual(len(f_prov), 4)
+        self.assertTrue(all(f["rule_id"] == "SHIELD-SECRET-001" for f in f_prov))
+        for raw_val in (openai_k, anth_k, goog_k, "MyProdPass987"):
+            for f in f_prov:
+                self.assertNotIn(raw_val, f["snippet"])
+
+    def test_upload_pt3_webroot_double_ext_and_no_004_suppression(self) -> None:
+        # SHIELD-UPLOAD-004 must NOT be suppressed when SHIELD-UPLOAD-001 fires
+        py_both = (
+            "import os\n"
+            "@app.post('/upload')\n"
+            "@login_required\n"
+            "def upload_file(request):\n"
+            "    f = request.files['doc']\n"
+            "    dest = os.path.join('/var/uploads', f.filename)\n"
+            "    f.save(dest)\n"
+        )
+        r_both = {f["rule_id"] for f in scan_text(py_both, filename="up.py")}
+        self.assertIn("SHIELD-UPLOAD-001", r_both)
+        self.assertIn("SHIELD-UPLOAD-004", r_both)
+
+        # Uploads into served web roots (public/, static/, www/, htdocs/, dist/)
+        py_webroot = (
+            "from pathlib import Path\n"
+            "from werkzeug.utils import secure_filename\n"
+            "ALLOWED_EXTENSIONS = {'.png'}\n"
+            "MAX_UPLOAD_BYTES = 1024\n"
+            "@app.post('/upload')\n"
+            "@login_required\n"
+            "def upload_avatar(request):\n"
+            "    f = request.files['img']\n"
+            "    if request.content_length > MAX_UPLOAD_BYTES:\n"
+            "        return 413\n"
+            "    clean = secure_filename(f.filename)\n"
+            "    if Path(clean).suffix.lower() not in ALLOWED_EXTENSIONS:\n"
+            "        return 400\n"
+            "    dest = Path('public/uploads') / clean\n"
+            "    f.save(dest)\n"
+        )
+        r_web = {f["rule_id"] for f in scan_text(py_webroot, filename="up.py")}
+        self.assertIn("SHIELD-UPLOAD-005", r_web)
+
+        # Double-extension bypass + Content-Type-only without magic bytes
+        py_double_ext = (
+            "from werkzeug.utils import secure_filename\n"
+            "MAX_UPLOAD_BYTES = 1024\n"
+            "@app.post('/upload')\n"
+            "@login_required\n"
+            "def upload_img(request):\n"
+            "    f = request.files['img']\n"
+            "    if request.content_length > MAX_UPLOAD_BYTES: return 413\n"
+            "    if '.png' not in f.filename: return 400\n"
+            "    f.save('/var/uploads/' + secure_filename(f.filename))\n"
+        )
+        r_dbl = {f["rule_id"] for f in scan_text(py_double_ext, filename="up.py")}
+        self.assertIn("SHIELD-UPLOAD-006", r_dbl)
+
+        py_ct_only = (
+            "from werkzeug.utils import secure_filename\n"
+            "MAX_UPLOAD_BYTES = 1024\n"
+            "@app.post('/upload')\n"
+            "@login_required\n"
+            "def upload_img(request):\n"
+            "    f = request.files['img']\n"
+            "    if request.content_length > MAX_UPLOAD_BYTES: return 413\n"
+            "    if f.content_type != 'image/png': return 400\n"
+            "    f.save('/var/uploads/' + secure_filename(f.filename))\n"
+        )
+        r_ct = {f["rule_id"] for f in scan_text(py_ct_only, filename="up.py")}
+        self.assertIn("SHIELD-UPLOAD-006", r_ct)
+
+    def test_webhook_raw_body_order_and_replay_window(self) -> None:
+        # JSON parsed BEFORE signature verification -> SHIELD-WEBHOOK-003
+        py_order = (
+            "import hashlib, hmac, json, os\n"
+            "@app.post('/webhook/payment')\n"
+            "def payment_webhook(request):\n"
+            "    event = json.loads(request.data)\n"
+            "    secret = os.environ['WH_SECRET'].encode()\n"
+            "    expected = hmac.new(secret, request.data, hashlib.sha256).hexdigest()\n"
+            "    sig = request.headers.get('X-Sig', '')\n"
+            "    if not hmac.compare_digest(expected, sig): return 401\n"
+            "    return event\n"
+        )
+        r_ord = {f["rule_id"] for f in scan_text(py_order, filename="wh.py")}
+        self.assertIn("SHIELD-WEBHOOK-003", r_ord)
+
+        # Stripe-Signature header verified without timestamp replay check -> SHIELD-WEBHOOK-004
+        py_replay = (
+            "import hashlib, hmac, json, os\n"
+            "@app.post('/webhook/stripe')\n"
+            "def stripe_hook(request):\n"
+            "    sig = request.headers.get('Stripe-Signature', '')\n"
+            "    secret = os.environ['STRIPE_SECRET'].encode()\n"
+            "    expected = hmac.new(secret, request.data, hashlib.sha256).hexdigest()\n"
+            "    if not hmac.compare_digest(expected, sig): return 401\n"
+            "    return json.loads(request.data)\n"
+        )
+        r_rep = {f["rule_id"] for f in scan_text(py_replay, filename="wh.py")}
+        self.assertIn("SHIELD-WEBHOOK-004", r_rep)
+
+        # Stripe construct_event with tolerance=0 -> SHIELD-WEBHOOK-004
+        py_tol = (
+            "import os, stripe\n"
+            "@app.post('/webhook/stripe')\n"
+            "def stripe_hook(request):\n"
+            "    sig = request.headers.get('Stripe-Signature', '')\n"
+            "    return stripe.Webhook.construct_event(request.data, sig, os.environ['S'], tolerance=0)\n"
+        )
+        r_tol = {f["rule_id"] for f in scan_text(py_tol, filename="wh.py")}
+        self.assertIn("SHIELD-WEBHOOK-004", r_tol)
+
+    def test_high_signal_sast_sqli_cmdi_deser_and_weak_jwt(self) -> None:
+        vuln_py = (
+            "import jwt, pickle, subprocess, yaml\n"
+            "def bad(cursor, uid, cmd, blob, yml_str, token, key):\n"
+            "    cursor.execute(f'SELECT * FROM users WHERE id = {uid}')\n"
+            "    subprocess.run(cmd, shell=True)\n"
+            "    a = pickle.loads(blob)\n"
+            "    b = yaml.load(yml_str)\n"
+            "    c = jwt.decode(token, key, options={'verify_signature': False})\n"
+            "    d = jwt.decode(token, key, algorithms=['none'])\n"
+            "    return a, b, c, d\n"
+        )
+        findings = scan_text(vuln_py, filename="sast.py")
+        self._assert_finding_schema(findings)
+        by_rule = {f["rule_id"]: f for f in findings}
+        self.assertEqual(by_rule["SHIELD-SQLI-001"]["cwe"], "CWE-89")
+        self.assertEqual(by_rule["SHIELD-CMDI-001"]["cwe"], "CWE-78")
+        self.assertEqual(by_rule["SHIELD-DESER-001"]["cwe"], "CWE-502")
+        self.assertEqual(by_rule["SHIELD-JWT-001"]["cwe"], "CWE-347")
+
+        safe_py = (
+            "import json, jwt, subprocess, yaml\n"
+            "def good(cursor, uid, blob, yml_str, token, key):\n"
+            "    cursor.execute('SELECT * FROM users WHERE id = ? AND owner_id = ?', (uid, current_user.id))\n"
+            "    subprocess.run(['echo', 'ok'], shell=False)\n"
+            "    a = json.loads(blob)\n"
+            "    b = yaml.safe_load(yml_str)\n"
+            "    b2 = yaml.load(yml_str, Loader=yaml.SafeLoader)\n"
+            "    c = jwt.decode(token, key, algorithms=['HS256'])\n"
+            "    return a, b, b2, c\n"
+        )
+        self.assertEqual(scan_text(safe_py, filename="sast.py"), [])
+
+    def test_format_shield_sarif_and_scan_diff_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app.py"
+            target.write_text(
+                "import pickle\n"
+                "def old_vuln(b):\n"
+                "    return pickle.loads(b)\n"
+                "def new_vuln(cursor, uid):\n"
+                "    cursor.execute(f'DELETE FROM items WHERE id = {uid}')\n",
+                encoding="utf-8",
+            )
+            # Diff only adds lines 4-5; old line 3 must NOT be reported in diff-scoped scan!
+            diff = (
+                "diff --git a/app.py b/app.py\n"
+                "--- a/app.py\n"
+                "+++ b/app.py\n"
+                "@@ -3,0 +4,2 @@\n"
+                "+def new_vuln(cursor, uid):\n"
+                "+    cursor.execute(f'DELETE FROM items WHERE id = {uid}')\n"
+            )
+            diff_rep = scan_diff_text(diff, repo_root=root)
+            self.assertEqual(diff_rep["verdict"], "blocked")
+            self.assertEqual([f["rule_id"] for f in diff_rep["findings"]], ["SHIELD-SQLI-001"])
+            self.assertEqual(diff_rep["findings"][0]["line"], 5)
+
+            # Standalone diff scan (repo_root=None) with indented hunk
+            standalone_diff = (
+                "--- a/svc.py\n"
+                "+++ b/svc.py\n"
+                "@@ -10,0 +11,2 @@\n"
+                "+    import subprocess\n"
+                "+    subprocess.run(user_cmd, shell=True)\n"
+            )
+            st_rep = scan_diff_text(standalone_diff)
+            self.assertEqual(st_rep["verdict"], "blocked")
+            self.assertEqual([f["rule_id"] for f in st_rep["findings"]], ["SHIELD-CMDI-001"])
+            self.assertEqual(st_rep["findings"][0]["line"], 12)
+
+            # SARIF 2.1.0 output
+            sarif = format_shield_sarif(diff_rep)
+            self.assertEqual(sarif["version"], "2.1.0")
+            self.assertIn("sarif-2.1.0", sarif["$schema"])
+            self.assertEqual(sarif["runs"][0]["tool"]["driver"]["name"], "rattle-shield")
+            self.assertEqual(len(sarif["runs"][0]["results"]), 1)
+            self.assertEqual(sarif["runs"][0]["results"][0]["ruleId"], "SHIELD-SQLI-001")
+            self.assertEqual(sarif["runs"][0]["results"][0]["level"], "error")
 
 
 if __name__ == "__main__":

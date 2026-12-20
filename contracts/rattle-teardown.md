@@ -11,7 +11,8 @@
 - Default deny rejects empty, missing, or unmatched feature analyses with verdict="rejected" and diagnostic reasons.
 - Contract extraction generates a clean-room Rattle contract (Requires, Ensures, Failure modes, Assumptions) that passes rattle_contract_guard with zero copied proprietary source lines.
 - Rebuild work order emission produces a schema-valid factory WorkOrder JSON payload consumable by sf run --orders with clean-room IP metadata, acceptance criteria, and acceptance_cmd.
-- Every teardown, contract, and rebuild output emits a canonical offline-verifiable SHA-256 (and optional HMAC-SHA256) receipt verified in constant time via hmac.compare_digest; tampered receipts are rejected under default deny.
+- Teardown completeness gate (`audit_teardown_completeness`, `completeness_gate_is_win`) extracts untruncated upstream fine-feature manifests, detects and classifies repository licenses, verifies real normalized shingle overlap (`copied_source_lines == 0` for clean-room/copyleft boundaries), classifies every fine feature as `built`, `partial`, `missing`, or `waived` (with mandatory `reason` + `review_by` date), and rejects under default deny when any required fine feature is missing, completeness falls below `min_completeness_bps`, license compliance fails, or copied lines are detected.
+- Every teardown, contract, rebuild, and completeness gate output emits a canonical offline-verifiable SHA-256 (and optional HMAC-SHA256) receipt verified in constant time via hmac.compare_digest; tampered receipts are rejected under default deny.
 - The verdict core is written in Rattle (rattle-teardown/src/lib.rt) and mirrored by the Python harness.
 
 ## Failure modes

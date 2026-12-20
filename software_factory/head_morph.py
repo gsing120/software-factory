@@ -16,14 +16,20 @@ Attribution (Apache-2.0):
 
 from __future__ import annotations
 
+import abc
+import ast
+import collections
 import hashlib
 import hmac
 import json
 import math
 import random
+import statistics
+import struct
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+import zipfile
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum, IntEnum
 from pathlib import Path
@@ -122,6 +128,90 @@ def offset_uvs_to_udim(
 def tile_from_udim_uv(u: float, v: float) -> int:
     """Recover UDIM tile index (1001 + int(u) + 10 * int(v)) from UDIM UV coordinates."""
     return UDIM_FIRST_TILE + int(math.floor(u)) + UDIM_TILES_PER_ROW * int(math.floor(v))
+
+
+def split_triangles_by_tile(
+    triangles: Sequence[tuple[int, int, int]],
+    uvs: Sequence[Any],
+    *,
+    check_disjoint: bool = True,
+) -> dict[int, dict[str, Any]]:
+    """Split mesh triangles by UDIM tile using min-of-corners boundary assignment.
+
+    Accepts ``uvs`` as either per-face corner UVs of shape ``(F, 3, 2)`` or
+    per-vertex UVs of shape ``(V, 2)`` indexed by ``triangles``.
+
+    Using the component-wise minimum of the three triangle corners places a
+    triangle touching the upper integer boundary of a tile (e.g., ``u == 1.0``)
+    into the lower tile rather than spilling into the next tile. When
+    ``check_disjoint`` is True, raises ``ValueError`` if any triangle spans
+    strictly across a tile boundary.
+    """
+    if not triangles:
+        return {}
+
+    first_uv = uvs[0]
+    per_face_uvs = (
+        isinstance(first_uv, (tuple, list))
+        and len(first_uv) == 3
+        and isinstance(first_uv[0], (tuple, list))
+    )
+    if per_face_uvs and len(uvs) != len(triangles):
+        raise ValueError(
+            f"Per-face uvs length ({len(uvs)}) does not match triangles length ({len(triangles)})"
+        )
+
+    split: dict[int, dict[str, Any]] = {}
+    assigned_indices: set[int] = set()
+    eps = 1e-5
+
+    for f_idx, tri in enumerate(triangles):
+        if len(tri) != 3:
+            raise ValueError(f"Triangle {f_idx} must have 3 vertex indices, got {len(tri)}")
+        i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
+        if per_face_uvs:
+            corners = tuple((float(c[0]), float(c[1])) for c in uvs[f_idx])
+        else:
+            corners = (
+                (float(uvs[i0][0]), float(uvs[i0][1])),
+                (float(uvs[i1][0]), float(uvs[i1][1])),
+                (float(uvs[i2][0]), float(uvs[i2][1])),
+            )
+        for u, v in corners:
+            if not (math.isfinite(u) and math.isfinite(v)):
+                raise ValueError(f"Non-finite UV coordinate in triangle {f_idx}: {corners}")
+
+        u_min = min(c[0] for c in corners)
+        v_min = min(c[1] for c in corners)
+        u_max = max(c[0] for c in corners)
+        v_max = max(c[1] for c in corners)
+        u_off = int(math.floor(u_min))
+        v_off = int(math.floor(v_min))
+
+        if check_disjoint and ((u_max - u_off) > 1.0 + eps or (v_max - v_off) > 1.0 + eps):
+            raise ValueError(
+                f"Triangle {f_idx} crosses UDIM tile boundary: U in [{u_min}, {u_max}], V in [{v_min}, {v_max}]"
+            )
+
+        tile = UDIM_FIRST_TILE + u_off + UDIM_TILES_PER_ROW * v_off
+        local_corners = tuple(
+            (round(u - u_off, 6), round(v - v_off, 6)) for u, v in corners
+        )
+        bucket = split.setdefault(
+            tile,
+            {"triangle_indices": [], "triangles": [], "local_uvs": []},
+        )
+        bucket["triangle_indices"].append(f_idx)
+        bucket["triangles"].append((i0, i1, i2))
+        bucket["local_uvs"].append(local_corners)
+        assigned_indices.add(f_idx)
+
+    if check_disjoint:
+        total_assigned = sum(len(b["triangle_indices"]) for b in split.values())
+        if total_assigned != len(triangles) or len(assigned_indices) != len(triangles):
+            raise ValueError("UDIM tile split failed disjointness invariant")
+
+    return split
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +365,733 @@ def openxr_to_facs_weights(openxr_weights: Mapping[str, float]) -> dict[str, flo
     return out
 
 
+# Canonical Khronos XR_ANDROID_face_tracking 68-channel table (63 facial + 5 tongue).
+XR_ANDROID_68_NAMES: tuple[str, ...] = (
+    "BrowLowererL",
+    "BrowLowererR",
+    "CheekPuffL",
+    "CheekPuffR",
+    "CheekRaiserL",
+    "CheekRaiserR",
+    "CheekSuckL",
+    "CheekSuckR",
+    "ChinRaiserB",
+    "ChinRaiserT",
+    "DimplerL",
+    "DimplerR",
+    "EyesClosedL",
+    "EyesClosedR",
+    "EyesLookDownL",
+    "EyesLookDownR",
+    "EyesLookLeftL",
+    "EyesLookLeftR",
+    "EyesLookRightL",
+    "EyesLookRightR",
+    "EyesLookUpL",
+    "EyesLookUpR",
+    "InnerBrowRaiserL",
+    "InnerBrowRaiserR",
+    "JawDrop",
+    "JawSidewaysLeft",
+    "JawSidewaysRight",
+    "JawThrust",
+    "LidTightenerL",
+    "LidTightenerR",
+    "LipCornerDepressorL",
+    "LipCornerDepressorR",
+    "LipCornerPullerL",
+    "LipCornerPullerR",
+    "LipFunnelerLB",
+    "LipFunnelerLT",
+    "LipFunnelerRB",
+    "LipFunnelerRT",
+    "LipPressorL",
+    "LipPressorR",
+    "LipPuckerL",
+    "LipPuckerR",
+    "LipStretcherL",
+    "LipStretcherR",
+    "LipSuckLB",
+    "LipSuckLT",
+    "LipSuckRB",
+    "LipSuckRT",
+    "LipTightenerL",
+    "LipTightenerR",
+    "LipsToward",
+    "LowerLipDepressorL",
+    "LowerLipDepressorR",
+    "MouthLeft",
+    "MouthRight",
+    "NoseWrinklerL",
+    "NoseWrinklerR",
+    "OuterBrowRaiserL",
+    "OuterBrowRaiserR",
+    "UpperLidRaiserL",
+    "UpperLidRaiserR",
+    "UpperLipRaiserL",
+    "UpperLipRaiserR",
+    "TongueOut",
+    "TongueLeft",
+    "TongueRight",
+    "TongueUp",
+    "TongueDown",
+)
+
+_XR_ANDROID_NORM_TO_IDX: dict[str, int] = {
+    name.lower().replace("_", ""): idx for idx, name in enumerate(XR_ANDROID_68_NAMES)
+}
+
+
+class _XrAndroidIdx(IntEnum):
+    """Canonical Khronos XR_ANDROID_face_tracking channel indices."""
+
+    EYES_CLOSED_L = 12
+    EYES_CLOSED_R = 13
+    EYES_LOOK_DOWN_L = 14
+    EYES_LOOK_DOWN_R = 15
+    EYES_LOOK_LEFT_L = 16
+    EYES_LOOK_LEFT_R = 17
+    EYES_LOOK_RIGHT_L = 18
+    EYES_LOOK_RIGHT_R = 19
+    EYES_LOOK_UP_L = 20
+    EYES_LOOK_UP_R = 21
+    JAW_DROP = 24
+    LID_TIGHTENER_L = 28
+    LID_TIGHTENER_R = 29
+    LIPS_TOWARD = 50
+    TONGUE_OUT = 63
+    TONGUE_LEFT = 64
+    TONGUE_RIGHT = 65
+    TONGUE_UP = 66
+    TONGUE_DOWN = 67
+
+
+def facs_to_xr_android_68(expr: Mapping[str, float]) -> dict[str, float]:
+    """Map 52 FACS weights into the canonical 68 Khronos ``XR_ANDROID_face_tracking`` channels."""
+    c = {k: round(_clamp(float(v), 0.0, 1.0), 5) for k, v in expr.items() if k in _FACS_SET}
+    g = c.get
+    raw: dict[str, float] = {
+        "BrowLowererL": g("browDownLeft", 0.0),
+        "BrowLowererR": g("browDownRight", 0.0),
+        "CheekPuffL": g("cheekPuff", 0.0),
+        "CheekPuffR": g("cheekPuff", 0.0),
+        "CheekRaiserL": g("cheekSquintLeft", 0.0),
+        "CheekRaiserR": g("cheekSquintRight", 0.0),
+        "CheekSuckL": 0.0,
+        "CheekSuckR": 0.0,
+        "ChinRaiserB": g("mouthShrugLower", 0.0),
+        "ChinRaiserT": g("mouthShrugUpper", 0.0),
+        "DimplerL": g("mouthDimpleLeft", 0.0),
+        "DimplerR": g("mouthDimpleRight", 0.0),
+        "EyesClosedL": g("eyeBlinkLeft", 0.0),
+        "EyesClosedR": g("eyeBlinkRight", 0.0),
+        "EyesLookDownL": g("eyeLookDownLeft", 0.0),
+        "EyesLookDownR": g("eyeLookDownRight", 0.0),
+        "EyesLookLeftL": g("eyeLookOutLeft", 0.0),
+        "EyesLookLeftR": g("eyeLookInRight", 0.0),
+        "EyesLookRightL": g("eyeLookInLeft", 0.0),
+        "EyesLookRightR": g("eyeLookOutRight", 0.0),
+        "EyesLookUpL": g("eyeLookUpLeft", 0.0),
+        "EyesLookUpR": g("eyeLookUpRight", 0.0),
+        "InnerBrowRaiserL": g("browInnerUp", 0.0),
+        "InnerBrowRaiserR": g("browInnerUp", 0.0),
+        "JawDrop": g("jawOpen", 0.0),
+        "JawSidewaysLeft": g("jawLeft", 0.0),
+        "JawSidewaysRight": g("jawRight", 0.0),
+        "JawThrust": g("jawForward", 0.0),
+        "LidTightenerL": g("eyeSquintLeft", 0.0),
+        "LidTightenerR": g("eyeSquintRight", 0.0),
+        "LipCornerDepressorL": g("mouthFrownLeft", 0.0),
+        "LipCornerDepressorR": g("mouthFrownRight", 0.0),
+        "LipCornerPullerL": g("mouthSmileLeft", 0.0),
+        "LipCornerPullerR": g("mouthSmileRight", 0.0),
+        "LipFunnelerLB": g("mouthFunnel", 0.0),
+        "LipFunnelerLT": g("mouthFunnel", 0.0),
+        "LipFunnelerRB": g("mouthFunnel", 0.0),
+        "LipFunnelerRT": g("mouthFunnel", 0.0),
+        "LipPressorL": g("mouthPressLeft", 0.0),
+        "LipPressorR": g("mouthPressRight", 0.0),
+        "LipPuckerL": g("mouthPucker", 0.0),
+        "LipPuckerR": g("mouthPucker", 0.0),
+        "LipStretcherL": g("mouthStretchLeft", 0.0),
+        "LipStretcherR": g("mouthStretchRight", 0.0),
+        "LipSuckLB": g("mouthRollLower", 0.0),
+        "LipSuckLT": g("mouthRollUpper", 0.0),
+        "LipSuckRB": g("mouthRollLower", 0.0),
+        "LipSuckRT": g("mouthRollUpper", 0.0),
+        "LipTightenerL": round(g("mouthPressLeft", 0.0) * 0.85, 5),
+        "LipTightenerR": round(g("mouthPressRight", 0.0) * 0.85, 5),
+        "LipsToward": g("mouthClose", 0.0),
+        "LowerLipDepressorL": g("mouthLowerDownLeft", 0.0),
+        "LowerLipDepressorR": g("mouthLowerDownRight", 0.0),
+        "MouthLeft": g("mouthLeft", 0.0),
+        "MouthRight": g("mouthRight", 0.0),
+        "NoseWrinklerL": g("noseSneerLeft", 0.0),
+        "NoseWrinklerR": g("noseSneerRight", 0.0),
+        "OuterBrowRaiserL": g("browOuterUpLeft", 0.0),
+        "OuterBrowRaiserR": g("browOuterUpRight", 0.0),
+        "UpperLidRaiserL": g("eyeWideLeft", 0.0),
+        "UpperLidRaiserR": g("eyeWideRight", 0.0),
+        "UpperLipRaiserL": g("mouthUpperUpLeft", 0.0),
+        "UpperLipRaiserR": g("mouthUpperUpRight", 0.0),
+        "TongueOut": g("tongueOut", 0.0),
+        "TongueLeft": 0.0,
+        "TongueRight": 0.0,
+        "TongueUp": 0.0,
+        "TongueDown": 0.0,
+    }
+    return {name: raw[name] for name in XR_ANDROID_68_NAMES}
+
+
+def xr_android_68_to_facs(weights: Mapping[str, float] | Sequence[float]) -> dict[str, float]:
+    """Project canonical 68-channel ``XR_ANDROID_face_tracking`` weights back to 52 FACS channels."""
+    vec = [0.0] * len(XR_ANDROID_68_NAMES)
+    if isinstance(weights, Mapping):
+        for key, val in weights.items():
+            idx = _XR_ANDROID_NORM_TO_IDX.get(str(key).strip().lower().replace("_", ""))
+            if idx is not None:
+                v = float(val)
+                if math.isfinite(v):
+                    vec[idx] = _clamp(v, 0.0, 1.0)
+    else:
+        if len(weights) < len(XR_ANDROID_68_NAMES):
+            raise ValueError(
+                f"Expected at least {len(XR_ANDROID_68_NAMES)} XR_ANDROID weights, got {len(weights)}"
+            )
+        for idx in range(len(XR_ANDROID_68_NAMES)):
+            v = float(weights[idx])
+            if math.isfinite(v):
+                vec[idx] = _clamp(v, 0.0, 1.0)
+
+    def _w(name: str) -> float:
+        return vec[_XR_ANDROID_NORM_TO_IDX[name.lower()]]
+
+    raw_facs: dict[str, float] = {
+        "eyeBlinkLeft": _w("EyesClosedL"),
+        "eyeBlinkRight": _w("EyesClosedR"),
+        "eyeLookDownLeft": _w("EyesLookDownL"),
+        "eyeLookDownRight": _w("EyesLookDownR"),
+        "eyeLookInLeft": _w("EyesLookRightL"),
+        "eyeLookInRight": _w("EyesLookLeftR"),
+        "eyeLookOutLeft": _w("EyesLookLeftL"),
+        "eyeLookOutRight": _w("EyesLookRightR"),
+        "eyeLookUpLeft": _w("EyesLookUpL"),
+        "eyeLookUpRight": _w("EyesLookUpR"),
+        "eyeSquintLeft": _w("LidTightenerL"),
+        "eyeSquintRight": _w("LidTightenerR"),
+        "eyeWideLeft": _w("UpperLidRaiserL"),
+        "eyeWideRight": _w("UpperLidRaiserR"),
+        "jawForward": _w("JawThrust"),
+        "jawLeft": _w("JawSidewaysLeft"),
+        "jawRight": _w("JawSidewaysRight"),
+        "jawOpen": _w("JawDrop"),
+        "mouthClose": _w("LipsToward"),
+        "mouthFunnel": 0.25 * (_w("LipFunnelerLB") + _w("LipFunnelerLT") + _w("LipFunnelerRB") + _w("LipFunnelerRT")),
+        "mouthPucker": 0.5 * (_w("LipPuckerL") + _w("LipPuckerR")),
+        "mouthLeft": _w("MouthLeft"),
+        "mouthRight": _w("MouthRight"),
+        "mouthSmileLeft": _w("LipCornerPullerL"),
+        "mouthSmileRight": _w("LipCornerPullerR"),
+        "mouthFrownLeft": _w("LipCornerDepressorL"),
+        "mouthFrownRight": _w("LipCornerDepressorR"),
+        "mouthDimpleLeft": _w("DimplerL"),
+        "mouthDimpleRight": _w("DimplerR"),
+        "mouthStretchLeft": _w("LipStretcherL"),
+        "mouthStretchRight": _w("LipStretcherR"),
+        "mouthRollLower": 0.5 * (_w("LipSuckLB") + _w("LipSuckRB")),
+        "mouthRollUpper": 0.5 * (_w("LipSuckLT") + _w("LipSuckRT")),
+        "mouthShrugLower": _w("ChinRaiserB"),
+        "mouthShrugUpper": _w("ChinRaiserT"),
+        "mouthPressLeft": _w("LipPressorL") if _w("LipPressorL") > 1e-6 else _w("LipTightenerL"),
+        "mouthPressRight": _w("LipPressorR") if _w("LipPressorR") > 1e-6 else _w("LipTightenerR"),
+        "mouthLowerDownLeft": _w("LowerLipDepressorL"),
+        "mouthLowerDownRight": _w("LowerLipDepressorR"),
+        "mouthUpperUpLeft": _w("UpperLipRaiserL"),
+        "mouthUpperUpRight": _w("UpperLipRaiserR"),
+        "browDownLeft": _w("BrowLowererL"),
+        "browDownRight": _w("BrowLowererR"),
+        "browInnerUp": 0.5 * (_w("InnerBrowRaiserL") + _w("InnerBrowRaiserR")),
+        "browOuterUpLeft": _w("OuterBrowRaiserL"),
+        "browOuterUpRight": _w("OuterBrowRaiserR"),
+        "cheekPuff": 0.5 * (_w("CheekPuffL") + _w("CheekPuffR")),
+        "cheekSquintLeft": _w("CheekRaiserL"),
+        "cheekSquintRight": _w("CheekRaiserR"),
+        "noseSneerLeft": _w("NoseWrinklerL"),
+        "noseSneerRight": _w("NoseWrinklerR"),
+        "tongueOut": _w("TongueOut"),
+    }
+    return {
+        k: round(_clamp(v, 0.0, 1.0), 5)
+        for k, v in raw_facs.items()
+        if v > 1e-6
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1b. Singularity-Free SO(3) Rodrigues Math, EyeLookConverter & Postprocessors
+# ---------------------------------------------------------------------------
+
+
+def axis_angle_to_rotation_matrix(
+    rv: Sequence[float],
+) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    """Convert an axis-angle rotation vector (radians) to a 3x3 SO(3) matrix.
+
+    Uses Rodrigues' formula with a Taylor series near ``||rv|| == 0`` so the
+    mapping is singularity-free and accurate at both ``0`` and ``pi``.
+    """
+    if len(rv) != 3:
+        raise ValueError(f"axis_angle_to_rotation_matrix expects 3 elements, got {len(rv)}")
+    rx, ry, rz = float(rv[0]), float(rv[1]), float(rv[2])
+    if not (math.isfinite(rx) and math.isfinite(ry) and math.isfinite(rz)):
+        raise ValueError(f"Non-finite axis-angle vector: {rv!r}")
+
+    theta2 = rx * rx + ry * ry + rz * rz
+    theta = math.sqrt(theta2)
+    if theta < 1e-6:
+        # sin(theta)/theta and (1 - cos(theta))/theta^2 via Taylor expansion
+        a = 1.0 - theta2 / 6.0 + (theta2 * theta2) / 120.0
+        b = 0.5 - theta2 / 24.0 + (theta2 * theta2) / 720.0
+    else:
+        a = math.sin(theta) / theta
+        b = (1.0 - math.cos(theta)) / theta2
+
+    # K = [[0, -rz, ry], [rz, 0, -rx], [-ry, rx, 0]]
+    # K^2 = [[-ry^2-rz^2, rx*ry, rx*rz], [rx*ry, -rx^2-rz^2, ry*rz], [rx*rz, ry*rz, -rx^2-ry^2]]
+    r00 = 1.0 + b * (-(ry * ry + rz * rz))
+    r01 = a * (-rz) + b * (rx * ry)
+    r02 = a * ry + b * (rx * rz)
+
+    r10 = a * rz + b * (rx * ry)
+    r11 = 1.0 + b * (-(rx * rx + rz * rz))
+    r12 = a * (-rx) + b * (ry * rz)
+
+    r20 = a * (-ry) + b * (rx * rz)
+    r21 = a * rx + b * (ry * rz)
+    r22 = 1.0 + b * (-(rx * rx + ry * ry))
+    return ((r00, r01, r02), (r10, r11, r12), (r20, r21, r22))
+
+
+def rotation_matrix_to_axis_angles(R: Sequence[Sequence[float]]) -> tuple[float, float, float]:
+    """Convert a 3x3 SO(3) rotation matrix to an axis-angle vector in radians.
+
+    Extracts a unit quaternion using Shepperd's 4-branch method (avoiding
+    singularities at ``theta == 0`` and ``theta == pi``), enforces ``w >= 0``
+    so ``||rv|| in [0, pi]``, and converts via ``2 * atan2(||q_xyz||, w)``.
+    """
+    if len(R) != 3 or any(len(row) != 3 for row in R):
+        raise ValueError("rotation_matrix_to_axis_angles expects a 3x3 matrix")
+    m00, m01, m02 = float(R[0][0]), float(R[0][1]), float(R[0][2])
+    m10, m11, m12 = float(R[1][0]), float(R[1][1]), float(R[1][2])
+    m20, m21, m22 = float(R[2][0]), float(R[2][1]), float(R[2][2])
+    if any(not math.isfinite(v) for v in (m00, m01, m02, m10, m11, m12, m20, m21, m22)):
+        raise ValueError("rotation_matrix_to_axis_angles received non-finite entries")
+
+    trace = m00 + m11 + m22
+    if trace > 0.0:
+        s = 2.0 * math.sqrt(max(trace + 1.0, 1e-15))
+        w = 0.25 * s
+        x = (m21 - m12) / s
+        y = (m02 - m20) / s
+        z = (m10 - m01) / s
+    elif m00 > m11 and m00 > m22:
+        s = 2.0 * math.sqrt(max(1.0 + m00 - m11 - m22, 1e-15))
+        w = (m21 - m12) / s
+        x = 0.25 * s
+        y = (m01 + m10) / s
+        z = (m02 + m20) / s
+    elif m11 > m22:
+        s = 2.0 * math.sqrt(max(1.0 + m11 - m00 - m22, 1e-15))
+        w = (m02 - m20) / s
+        x = (m01 + m10) / s
+        y = 0.25 * s
+        z = (m12 + m21) / s
+    else:
+        s = 2.0 * math.sqrt(max(1.0 + m22 - m00 - m11, 1e-15))
+        w = (m10 - m01) / s
+        x = (m02 + m20) / s
+        y = (m12 + m21) / s
+        z = 0.25 * s
+
+    if w < 0.0:
+        w, x, y, z = -w, -x, -y, -z
+
+    d = math.sqrt(x * x + y * y + z * z)
+    if d < 1e-12:
+        return (2.0 * x, 2.0 * y, 2.0 * z)
+    scale = (2.0 * math.atan2(d, w)) / d
+    return (x * scale, y * scale, z * scale)
+
+
+def _mat3_vec(R: Sequence[Sequence[float]], v: Vec) -> Vec:
+    return (
+        R[0][0] * v[0] + R[0][1] * v[1] + R[0][2] * v[2],
+        R[1][0] * v[0] + R[1][1] * v[1] + R[1][2] * v[2],
+        R[2][0] * v[0] + R[2][1] * v[1] + R[2][2] * v[2],
+    )
+
+
+def _rotation_matrix_to_euler_xyz(R: Sequence[Sequence[float]]) -> tuple[float, float, float]:
+    """Extract extrinsic XYZ Euler angles ``(rx, ry, rz)`` from ``R = Rz @ Ry @ Rx``."""
+    sy = _clamp(-float(R[2][0]), -1.0, 1.0)
+    ry = math.asin(sy)
+    if abs(math.cos(ry)) > 1e-7:
+        rx = math.atan2(float(R[2][1]), float(R[2][2]))
+        rz = math.atan2(float(R[1][0]), float(R[0][0]))
+    else:
+        rx = math.atan2(-float(R[1][2]), float(R[1][1]))
+        rz = 0.0
+    return (rx, ry, rz)
+
+
+_EYE_LOOK_REQUIRED_KEYS: tuple[str, ...] = (
+    "eyesclosedl",
+    "eyesclosedr",
+    "eyeslookdownl",
+    "eyeslookdownr",
+    "eyeslookleftl",
+    "eyeslookleftr",
+    "eyeslookrightl",
+    "eyeslookrightr",
+    "eyeslookupl",
+    "eyeslookupr",
+)
+
+
+class EyeLookConverter:
+    """Convert left/right eye axis-angle rotations to OpenXR ``EyesLook*`` weights.
+
+    Mirrors GNM's ``EyeLookConverter``:
+    - Converts axis-angle rotations (radians) to extrinsic XYZ Euler angles.
+    - Scales by inverse max angles (up=15 deg, down=30 deg, in=30 deg, out=35 deg).
+    - Linearly damps look weights once ``EyesClosedL/R`` exceeds ``eye_close_cutoff`` (0.5).
+    - Reduces ``EyesClosedL/R`` by ``eye_close_cutoff * EyesLookDownL/R`` during downward gaze.
+    """
+
+    def __init__(
+        self,
+        expression_names: Sequence[str] = XR_ANDROID_68_NAMES,
+        *,
+        up_angle_max_deg: float = 15.0,
+        down_angle_max_deg: float = 30.0,
+        in_angle_max_deg: float = 30.0,
+        out_angle_max_deg: float = 35.0,
+        eye_close_cutoff: float = 0.5,
+    ) -> None:
+        if not (0.0 <= eye_close_cutoff < 1.0):
+            raise ValueError(f"eye_close_cutoff must be in [0.0, 1.0), got {eye_close_cutoff!r}")
+        for label, deg in (
+            ("up_angle_max_deg", up_angle_max_deg),
+            ("down_angle_max_deg", down_angle_max_deg),
+            ("in_angle_max_deg", in_angle_max_deg),
+            ("out_angle_max_deg", out_angle_max_deg),
+        ):
+            if not math.isfinite(deg) or deg <= 0.0:
+                raise ValueError(f"{label} must be positive and finite, got {deg!r}")
+
+        names = list(expression_names)
+        norm_to_idx = {n.lower().replace("_", ""): i for i, n in enumerate(names)}
+        missing = [k for k in _EYE_LOOK_REQUIRED_KEYS if k not in norm_to_idx]
+        if missing:
+            raise ValueError(f"expression_names missing required eye channels: {missing}")
+
+        self.expression_names = tuple(names)
+        self.up_angle_max_deg = float(up_angle_max_deg)
+        self.down_angle_max_deg = float(down_angle_max_deg)
+        self.in_angle_max_deg = float(in_angle_max_deg)
+        self.out_angle_max_deg = float(out_angle_max_deg)
+        self.eye_close_cutoff = float(eye_close_cutoff)
+
+        self._idx = {k: norm_to_idx[k] for k in _EYE_LOOK_REQUIRED_KEYS}
+        self._key_name = {k: names[norm_to_idx[k]] for k in _EYE_LOOK_REQUIRED_KEYS}
+        self._up_scale = 1.0 / math.radians(self.up_angle_max_deg)
+        self._down_scale = 1.0 / math.radians(self.down_angle_max_deg)
+        self._in_scale = 1.0 / math.radians(self.in_angle_max_deg)
+        self._out_scale = 1.0 / math.radians(self.out_angle_max_deg)
+
+    def __call__(
+        self,
+        openxr_parameters: Mapping[str, float] | Sequence[float],
+        left_eye_rotation: Sequence[float],
+        right_eye_rotation: Sequence[float],
+    ) -> dict[str, float] | list[float]:
+        lx, ly, _ = _rotation_matrix_to_euler_xyz(axis_angle_to_rotation_matrix(left_eye_rotation))
+        rx, ry, _ = _rotation_matrix_to_euler_xyz(axis_angle_to_rotation_matrix(right_eye_rotation))
+
+        is_mapping = isinstance(openxr_parameters, Mapping)
+        if is_mapping:
+            out_map: dict[str, float] = {str(k): float(v) for k, v in openxr_parameters.items()}
+            norm_existing = {k.lower().replace("_", ""): k for k in out_map}
+
+            def _get(norm_k: str) -> float:
+                actual = norm_existing.get(norm_k, self._key_name[norm_k])
+                return float(out_map.get(actual, 0.0))
+
+            def _set(norm_k: str, val: float) -> None:
+                actual = norm_existing.get(norm_k, self._key_name[norm_k])
+                out_map[actual] = val
+        else:
+            if len(openxr_parameters) != len(self.expression_names):
+                raise ValueError(
+                    f"Expected {len(self.expression_names)} OpenXR channels, got {len(openxr_parameters)}"
+                )
+            out_vec = [float(v) for v in openxr_parameters]
+
+            def _get(norm_k: str) -> float:
+                return out_vec[self._idx[norm_k]]
+
+            def _set(norm_k: str, val: float) -> None:
+                out_vec[self._idx[norm_k]] = val
+
+        cutoff = self.eye_close_cutoff
+        inv_span = 1.0 / (1.0 - cutoff)
+
+        # Left eye
+        closed_l = _get("eyesclosedl")
+        damp_l = max(1.0 - max(closed_l - cutoff, 0.0) * inv_span, 0.0)
+        down_l = _clamp(lx * self._down_scale * damp_l, 0.0, 1.0)
+        up_l = _clamp(-lx * self._up_scale * damp_l, 0.0, 1.0)
+        left_l = _clamp(ly * self._out_scale * damp_l, 0.0, 1.0)
+        right_l = _clamp(-ly * self._in_scale * damp_l, 0.0, 1.0)
+        _set("eyeslookdownl", down_l)
+        _set("eyeslookupl", up_l)
+        _set("eyeslookleftl", left_l)
+        _set("eyeslookrightl", right_l)
+        _set("eyesclosedl", max(closed_l - cutoff * down_l, 0.0))
+
+        # Right eye
+        closed_r = _get("eyesclosedr")
+        damp_r = max(1.0 - max(closed_r - cutoff, 0.0) * inv_span, 0.0)
+        down_r = _clamp(rx * self._down_scale * damp_r, 0.0, 1.0)
+        up_r = _clamp(-rx * self._up_scale * damp_r, 0.0, 1.0)
+        left_r = _clamp(ry * self._in_scale * damp_r, 0.0, 1.0)
+        right_r = _clamp(-ry * self._out_scale * damp_r, 0.0, 1.0)
+        _set("eyeslookdownr", down_r)
+        _set("eyeslookupr", up_r)
+        _set("eyeslookleftr", left_r)
+        _set("eyeslookrightr", right_r)
+        _set("eyesclosedr", max(closed_r - cutoff * down_r, 0.0))
+
+        return out_map if is_mapping else out_vec
+
+    convert = __call__
+
+
+def _unpack_xr_frame(
+    frame: Mapping[str, float] | Sequence[float],
+) -> tuple[list[float], bool, dict[str, str], dict[str, float]]:
+    """Convert a single XR_ANDROID_68 frame (dict or sequence) into an indexed float vector."""
+    if isinstance(frame, Mapping):
+        vec = [0.0] * len(XR_ANDROID_68_NAMES)
+        raw_map = {str(k): float(v) for k, v in frame.items()}
+        norm_to_orig: dict[str, str] = {}
+        for k, v in raw_map.items():
+            nk = k.lower().replace("_", "")
+            norm_to_orig[nk] = k
+            idx = _XR_ANDROID_NORM_TO_IDX.get(nk)
+            if idx is not None:
+                vec[idx] = v
+        return vec, True, norm_to_orig, raw_map
+    if len(frame) < len(XR_ANDROID_68_NAMES):
+        raise ValueError(
+            f"Expected single frame of at least {len(XR_ANDROID_68_NAMES)} OpenXR channels, got {len(frame)}"
+        )
+    return [float(v) for v in frame], False, {}, {}
+
+
+def _repack_xr_frame(
+    vec: list[float],
+    is_mapping: bool,
+    norm_to_orig: dict[str, str],
+    raw_map: dict[str, float],
+    modified_indices: Sequence[int],
+) -> dict[str, float] | list[float]:
+    if not is_mapping:
+        return vec
+    out = dict(raw_map)
+    for idx in modified_indices:
+        canon = XR_ANDROID_68_NAMES[idx]
+        key = norm_to_orig.get(canon.lower(), canon)
+        out[key] = vec[idx]
+    return out
+
+
+class AnimationSignalPostprocessor(abc.ABC):
+    """Stateful per-frame OpenXR blendshape animation signal postprocessor."""
+
+    @abc.abstractmethod
+    def postprocess(
+        self, expression_parameters: Mapping[str, float] | Sequence[float]
+    ) -> dict[str, float] | list[float]:
+        raise NotImplementedError
+
+    def __call__(
+        self, expression_parameters: Mapping[str, float] | Sequence[float]
+    ) -> dict[str, float] | list[float]:
+        return self.postprocess(expression_parameters)
+
+
+class SelectiveSmoothingPostprocessor(AnimationSignalPostprocessor):
+    """Adaptive mid-range temporal smoothing for jittery OpenXR channels (JawDrop, TongueOut).
+
+    Applies maximum smoothing near 0.5 and decays quadratically to 0 at 0.0 and 1.0,
+    preserving crisp closed/extreme poses while damping mid-range flicker.
+    """
+
+    _INDICES: tuple[int, ...] = (_XrAndroidIdx.JAW_DROP, _XrAndroidIdx.TONGUE_OUT)
+
+    def __init__(self, *, max_smoothing: float = 0.8, momentum: float = 0.75) -> None:
+        if not (0.0 <= max_smoothing <= 1.0):
+            raise ValueError(f"max_smoothing must be in [0.0, 1.0], got {max_smoothing!r}")
+        if not (0.0 <= momentum <= 2.0):
+            raise ValueError(f"momentum must be in [0.0, 2.0], got {momentum!r}")
+        self.max_smoothing = float(max_smoothing)
+        self.momentum = float(momentum)
+        self._previous: list[float] | None = None
+
+    def reset(self) -> None:
+        self._previous = None
+
+    def postprocess(
+        self, expression_parameters: Mapping[str, float] | Sequence[float]
+    ) -> dict[str, float] | list[float]:
+        vec, is_map, norm_to_orig, raw_map = _unpack_xr_frame(expression_parameters)
+        if self._previous is None:
+            self._previous = list(vec)
+            return _repack_xr_frame(list(vec), is_map, norm_to_orig, raw_map, ())
+
+        out = list(vec)
+        for idx in self._INDICES:
+            curr = vec[idx]
+            prev = self._previous[idx]
+            term1 = abs(0.5 - curr)
+            term2 = abs(0.5 - prev)
+            term3 = self.momentum * abs(0.5 - 0.5 * (prev + curr))
+            inner_max = max(term1, term2, term3)
+            clamped = _clamp(2.0 * inner_max, 0.0, 1.0)
+            weight = (1.0 - clamped) ** 2
+            smooth_factor = weight * self.max_smoothing
+            out[idx] = prev * smooth_factor + curr * (1.0 - smooth_factor)
+
+        self._previous = list(out)
+        return _repack_xr_frame(out, is_map, norm_to_orig, raw_map, self._INDICES)
+
+
+class TonguePostprocessor(AnimationSignalPostprocessor):
+    """9-frame median filter on TongueOut + jaw-opening and lips-toward collision rules."""
+
+    _MODIFIED_INDICES: tuple[int, ...] = (
+        _XrAndroidIdx.JAW_DROP,
+        _XrAndroidIdx.LIPS_TOWARD,
+        _XrAndroidIdx.TONGUE_OUT,
+        _XrAndroidIdx.TONGUE_UP,
+        _XrAndroidIdx.TONGUE_DOWN,
+    )
+
+    def __init__(self, *, median_window: int = 9) -> None:
+        if median_window < 1:
+            raise ValueError(f"median_window must be >= 1, got {median_window!r}")
+        self.median_window = int(median_window)
+        self._history: collections.deque[float] = collections.deque(maxlen=self.median_window)
+
+    def reset(self) -> None:
+        self._history.clear()
+
+    @staticmethod
+    def _open_mouth_for_tongue(
+        out: list[float],
+        expr_idx: int,
+        min_jaw_drop: float,
+        low_threshold: float,
+        high_threshold: float,
+    ) -> None:
+        jaw_idx = _XrAndroidIdx.JAW_DROP
+        t_out_idx = _XrAndroidIdx.TONGUE_OUT
+        if out[jaw_idx] < min_jaw_drop and (
+            out[t_out_idx] > low_threshold or out[expr_idx] > low_threshold
+        ):
+            t = (max(out[expr_idx], out[t_out_idx]) - low_threshold) / (high_threshold - low_threshold)
+            t = _clamp(t, 0.0, 1.0)
+            out[jaw_idx] = max(out[jaw_idx], t * min_jaw_drop + (1.0 - t) * out[jaw_idx])
+
+    def postprocess(
+        self, expression_parameters: Mapping[str, float] | Sequence[float]
+    ) -> dict[str, float] | list[float]:
+        vec, is_map, norm_to_orig, raw_map = _unpack_xr_frame(expression_parameters)
+        out = list(vec)
+
+        t_out_idx = _XrAndroidIdx.TONGUE_OUT
+        self._history.append(out[t_out_idx])
+        if len(self._history) >= 3:
+            out[t_out_idx] = float(statistics.median(self._history))
+
+        self._open_mouth_for_tongue(out, _XrAndroidIdx.TONGUE_DOWN, 0.45, 0.15, 0.30)
+        self._open_mouth_for_tongue(out, _XrAndroidIdx.TONGUE_UP, 0.55, 0.10, 0.25)
+
+        jaw_drop = out[_XrAndroidIdx.JAW_DROP]
+        new_tongue_out = min(jaw_drop / 0.3, out[t_out_idx])
+        new_tongue_down = min(out[_XrAndroidIdx.TONGUE_DOWN], new_tongue_out * new_tongue_out)
+        new_tongue_up = min(out[_XrAndroidIdx.TONGUE_UP], new_tongue_out * new_tongue_out)
+        new_lips_toward = min(
+            out[_XrAndroidIdx.LIPS_TOWARD],
+            max(0.0, 1.0 - new_tongue_out / 0.5),
+        )
+
+        out[t_out_idx] = new_tongue_out
+        out[_XrAndroidIdx.TONGUE_DOWN] = new_tongue_down
+        out[_XrAndroidIdx.TONGUE_UP] = new_tongue_up
+        out[_XrAndroidIdx.LIPS_TOWARD] = new_lips_toward
+        return _repack_xr_frame(out, is_map, norm_to_orig, raw_map, self._MODIFIED_INDICES)
+
+
+class EyeWinkPostprocessor(AnimationSignalPostprocessor):
+    """Lid-tightener threshold interpolation (0.70 -> 0.80) ensuring crisp eye closure on winks."""
+
+    _MODIFIED_INDICES: tuple[int, ...] = (
+        _XrAndroidIdx.EYES_CLOSED_L,
+        _XrAndroidIdx.EYES_CLOSED_R,
+    )
+
+    def __init__(
+        self,
+        *,
+        eye_close_threshold: float = 0.80,
+        eye_start_closing_threshold: float = 0.70,
+    ) -> None:
+        if eye_close_threshold <= eye_start_closing_threshold:
+            raise ValueError(
+                f"eye_close_threshold ({eye_close_threshold}) must exceed "
+                f"eye_start_closing_threshold ({eye_start_closing_threshold})"
+            )
+        self.eye_close_threshold = float(eye_close_threshold)
+        self.eye_start_closing_threshold = float(eye_start_closing_threshold)
+
+    def _interp_close(self, eye_closed: float, lid_tightener: float) -> float:
+        eye_wink = min(1.0, eye_closed + lid_tightener * 0.5)
+        fully_closed = 1.0 - lid_tightener * 0.5
+        if eye_wink > self.eye_close_threshold:
+            return fully_closed
+        if eye_wink > self.eye_start_closing_threshold:
+            t = (eye_wink - self.eye_start_closing_threshold) / (
+                self.eye_close_threshold - self.eye_start_closing_threshold
+            )
+            return eye_closed * (1.0 - t) + fully_closed * t
+        return eye_closed
+
+    def postprocess(
+        self, expression_parameters: Mapping[str, float] | Sequence[float]
+    ) -> dict[str, float] | list[float]:
+        vec, is_map, norm_to_orig, raw_map = _unpack_xr_frame(expression_parameters)
+        out = list(vec)
+        out[_XrAndroidIdx.EYES_CLOSED_L] = self._interp_close(
+            out[_XrAndroidIdx.EYES_CLOSED_L], out[_XrAndroidIdx.LID_TIGHTENER_L]
+        )
+        out[_XrAndroidIdx.EYES_CLOSED_R] = self._interp_close(
+            out[_XrAndroidIdx.EYES_CLOSED_R], out[_XrAndroidIdx.LID_TIGHTENER_R]
+        )
+        return _repack_xr_frame(out, is_map, norm_to_orig, raw_map, self._MODIFIED_INDICES)
+
+
 @dataclass
 class HeadMorphSliders:
     """Disentangled parametric head controller: identity, expression, pose, translation."""
@@ -401,6 +1218,11 @@ def morph_head_mesh(
     yaw = math.radians(morph.pose["neck_yaw_deg"])
     pitch = math.radians(morph.pose["neck_pitch_deg"])
     roll = math.radians(morph.pose["neck_roll_deg"])
+    eye_yaw = math.radians(morph.pose["eye_yaw_deg"])
+    eye_pitch = math.radians(morph.pose["eye_pitch_deg"])
+    has_eye_pose = abs(eye_yaw) > 1e-7 or abs(eye_pitch) > 1e-7
+    left_eye_pivot = (0.30 * head_radius, -0.72 * head_radius, 0.15 * head_radius)
+    right_eye_pivot = (-0.30 * head_radius, -0.72 * head_radius, 0.15 * head_radius)
     cyw, syw = math.cos(yaw), math.sin(yaw)
     cp, sp = math.cos(pitch), math.sin(pitch)
     cr, sr = math.cos(roll), math.sin(roll)
@@ -438,6 +1260,22 @@ def morph_head_mesh(
             - jaw_open * 0.018 * (jaw_mask + chin_mask) * 0.6
         )
 
+        # Apply eye-region SO(3) rotation around left/right eyeball pivots when eye pose is non-zero
+        if has_eye_pose and ny < 0.0:
+            eye_front = max(0.0, -ny)
+            l_w = math.exp(-((nx - 0.30) ** 2 + (nz - 0.15) ** 2) * 18.0) * eye_front
+            r_w = math.exp(-((nx + 0.30) ** 2 + (nz - 0.15) ** 2) * 18.0) * eye_front
+            if l_w >= r_w and l_w > 1e-5:
+                r_eye = axis_angle_to_rotation_matrix((eye_pitch * l_w, 0.0, eye_yaw * l_w))
+                px, py, pz = left_eye_pivot
+                rx, ry, rz = _mat3_vec(r_eye, (dx - px, dy - py, dz - pz))
+                dx, dy, dz = px + rx, py + ry, pz + rz
+            elif r_w > 1e-5:
+                r_eye = axis_angle_to_rotation_matrix((eye_pitch * r_w, 0.0, eye_yaw * r_w))
+                px, py, pz = right_eye_pivot
+                rx, ry, rz = _mat3_vec(r_eye, (dx - px, dy - py, dz - pz))
+                dx, dy, dz = px + rx, py + ry, pz + rz
+
         # Apply neck rotation (roll around Y, pitch around X, yaw around Z)
         # Pitch (X)
         y1 = dy * cp - dz * sp
@@ -455,6 +1293,368 @@ def morph_head_mesh(
         new_verts.append((cx + x3 + tx, cy + y3 + ty, cz + z3 + tz))
 
     return Mesh(vertices=new_verts, triangles=list(mesh.triangles))
+
+
+# ---------------------------------------------------------------------------
+# 1c. Tikhonov Regularized Least Squares, Linear PCA Basis & Vertex Groups
+# ---------------------------------------------------------------------------
+
+
+def _solve_linear_system(matrix: list[list[float]], rhs: list[list[float]]) -> list[list[float]]:
+    """Solve ``matrix @ X = rhs`` via Gaussian elimination with partial pivoting."""
+    n = len(matrix)
+    k_cols = len(rhs[0]) if rhs else 0
+    a = [list(row) for row in matrix]
+    b = [list(row) for row in rhs]
+
+    for col in range(n):
+        pivot_row = max(range(col, n), key=lambda r: abs(a[r][col]))
+        pivot_val = a[pivot_row][col]
+        if abs(pivot_val) < 1e-15:
+            raise ValueError(f"Singular linear system at column {col} (pivot={pivot_val!r})")
+        if pivot_row != col:
+            a[col], a[pivot_row] = a[pivot_row], a[col]
+            b[col], b[pivot_row] = b[pivot_row], b[col]
+        inv_pivot = 1.0 / a[col][col]
+        for j in range(col, n):
+            a[col][j] *= inv_pivot
+        for c in range(k_cols):
+            b[col][c] *= inv_pivot
+        for r in range(n):
+            if r == col:
+                continue
+            factor = a[r][col]
+            if factor == 0.0:
+                continue
+            for j in range(col, n):
+                a[r][j] -= factor * a[col][j]
+            for c in range(k_cols):
+                b[r][c] -= factor * b[col][c]
+    return b
+
+
+def regularized_least_squares(
+    A: Sequence[Sequence[float]],
+    b: Sequence[float] | Sequence[Sequence[float]],
+    gamma: float = 1e-4,
+) -> list[float] | list[list[float]]:
+    """Solve Tikhonov-regularized least squares ``(A^T A + gamma I) x = A^T b``.
+
+    Supports 1D right-hand side ``b`` of shape ``(N,)`` (returning ``list[float]``
+    of length ``M``) or 2D ``b`` of shape ``(N, K)`` (returning ``list[list[float]]``
+    of shape ``(M, K)``).
+    """
+    if not math.isfinite(gamma) or gamma < 0.0:
+        raise ValueError(f"gamma must be finite and non-negative, got {gamma!r}")
+    n_rows = len(A)
+    if n_rows == 0:
+        raise ValueError("Matrix A cannot be empty")
+    n_cols = len(A[0])
+    if n_cols == 0:
+        raise ValueError("Matrix A must have at least one column")
+    if any(len(row) != n_cols for row in A):
+        raise ValueError("All rows of matrix A must have identical length")
+    if len(b) != n_rows:
+        raise ValueError(f"RHS length ({len(b)}) does not match A rows ({n_rows})")
+
+    is_2d_rhs = isinstance(b[0], (tuple, list))
+    if is_2d_rhs:
+        k_cols = len(b[0])  # type: ignore[arg-type]
+        if k_cols == 0 or any(len(row) != k_cols for row in b):  # type: ignore[arg-type]
+            raise ValueError("2D RHS b must have uniform positive column count")
+        b_mat = [[float(v) for v in row] for row in b]  # type: ignore[union-attr]
+    else:
+        k_cols = 1
+        b_mat = [[float(v)] for v in b]  # type: ignore[arg-type]
+
+    a_mat = [[float(v) for v in row] for row in A]
+    if any(not math.isfinite(v) for row in a_mat for v in row):
+        raise ValueError("Matrix A contains non-finite values")
+    if any(not math.isfinite(v) for row in b_mat for v in row):
+        raise ValueError("RHS b contains non-finite values")
+
+    gram = [[0.0] * n_cols for _ in range(n_cols)]
+    rhs = [[0.0] * k_cols for _ in range(n_cols)]
+    for i in range(n_rows):
+        row = a_mat[i]
+        b_row = b_mat[i]
+        for j in range(n_cols):
+            aj = row[j]
+            if aj == 0.0:
+                continue
+            for c in range(k_cols):
+                rhs[j][c] += aj * b_row[c]
+            g_row = gram[j]
+            for l in range(j, n_cols):
+                g_row[l] += aj * row[l]
+    for j in range(n_cols):
+        gram[j][j] += float(gamma)
+        for l in range(j + 1, n_cols):
+            gram[l][j] = gram[j][l]
+
+    sol = _solve_linear_system(gram, rhs)
+    if is_2d_rhs:
+        return sol
+    return [row[0] for row in sol]
+
+
+def vertex_group_mask(
+    groups: Mapping[str, Sequence[bool | int | float]],
+    *exprs: str,
+    threshold: float = 0.0,
+) -> list[bool]:
+    """Evaluate GNM-style sequential vertex group boolean algebra.
+
+    Each expression has form ``[op][~]group_name`` where ``op`` is one of:
+    - ``|`` (default): union with accumulated mask
+    - ``&``: intersection with accumulated mask
+    - ``-``: set difference (remove group from accumulated mask)
+    and optional ``~`` complements the referenced group before applying ``op``.
+    """
+    if not groups:
+        raise ValueError("groups mapping cannot be empty")
+    lengths = {len(v) for v in groups.values()}
+    if len(lengths) != 1:
+        raise ValueError(f"All vertex groups must share the same vertex count, got {sorted(lengths)}")
+    num_vertices = next(iter(lengths))
+    result = [False] * num_vertices
+
+    for raw_expr in exprs:
+        if not isinstance(raw_expr, str) or not raw_expr:
+            raise ValueError(f"Vertex group expression must be a non-empty string, got {raw_expr!r}")
+        op = "|"
+        expr = raw_expr
+        if expr[0] in "|&-":
+            op, expr = expr[0], expr[1:]
+        negate = False
+        if expr.startswith("~"):
+            negate, expr = True, expr[1:]
+        if expr not in groups:
+            raise KeyError(f"Unknown vertex group: {expr!r}")
+        g_vals = groups[expr]
+        g_mask = [
+            (bool(v) if isinstance(v, bool) else float(v) > threshold)
+            for v in g_vals
+        ]
+        if negate:
+            g_mask = [not flag for flag in g_mask]
+        if op == "|":
+            result = [r or g for r, g in zip(result, g_mask)]
+        elif op == "&":
+            result = [r and g for r, g in zip(result, g_mask)]
+        elif op == "-":
+            result = [r and (not g) for r, g in zip(result, g_mask)]
+    return result
+
+
+def vertex_group_indices(
+    groups: Mapping[str, Sequence[bool | int | float]],
+    *exprs: str,
+    threshold: float = 0.0,
+) -> list[int]:
+    """Return sorted vertex indices matching ``vertex_group_mask(groups, *exprs)``."""
+    return [i for i, keep in enumerate(vertex_group_mask(groups, *exprs, threshold=threshold)) if keep]
+
+
+class LinearMorphModel:
+    """Linear PCA vertex morph model with template, identity/expression bases, and joint regressor."""
+
+    def __init__(
+        self,
+        template: Sequence[Vec],
+        identity_basis: Sequence[Sequence[Vec]] = (),
+        expression_basis: Sequence[Sequence[Vec]] = (),
+        *,
+        joint_regressor: Sequence[Sequence[float]] | None = None,
+        vertex_groups: Mapping[str, Sequence[bool | int | float]] | None = None,
+    ) -> None:
+        if not template:
+            raise ValueError("template vertices cannot be empty")
+        self.template: list[Vec] = [(float(v[0]), float(v[1]), float(v[2])) for v in template]
+        n_verts = len(self.template)
+
+        def _validate_basis(basis: Sequence[Sequence[Vec]], label: str) -> list[list[Vec]]:
+            parsed: list[list[Vec]] = []
+            for idx, comp in enumerate(basis):
+                if len(comp) != n_verts:
+                    raise ValueError(
+                        f"{label}[{idx}] has {len(comp)} vertices, expected {n_verts}"
+                    )
+                parsed.append([(float(v[0]), float(v[1]), float(v[2])) for v in comp])
+            return parsed
+
+        self.identity_basis: list[list[Vec]] = _validate_basis(identity_basis, "identity_basis")
+        self.expression_basis: list[list[Vec]] = _validate_basis(expression_basis, "expression_basis")
+
+        if joint_regressor is not None:
+            parsed_jr: list[list[float]] = []
+            for j_idx, row in enumerate(joint_regressor):
+                if len(row) != n_verts:
+                    raise ValueError(
+                        f"joint_regressor[{j_idx}] length ({len(row)}) != num_vertices ({n_verts})"
+                    )
+                parsed_jr.append([float(w) for w in row])
+            self.joint_regressor: list[list[float]] | None = parsed_jr
+        else:
+            self.joint_regressor = None
+
+        self.vertex_groups: dict[str, list[float]] = {}
+        if vertex_groups is not None:
+            for name, vals in vertex_groups.items():
+                if len(vals) != n_verts:
+                    raise ValueError(
+                        f"vertex_group {name!r} length ({len(vals)}) != num_vertices ({n_verts})"
+                    )
+                self.vertex_groups[str(name)] = [float(v) for v in vals]
+
+    @property
+    def num_vertices(self) -> int:
+        return len(self.template)
+
+    @property
+    def identity_dim(self) -> int:
+        return len(self.identity_basis)
+
+    @property
+    def expression_dim(self) -> int:
+        return len(self.expression_basis)
+
+    @property
+    def num_joints(self) -> int:
+        return len(self.joint_regressor) if self.joint_regressor is not None else 0
+
+    def evaluate(
+        self,
+        identity: Sequence[float] | None = None,
+        expression: Sequence[float] | None = None,
+    ) -> list[Vec]:
+        """Evaluate linear blendshape model ``template + B_id @ id + B_expr @ expr``."""
+        xs = [v[0] for v in self.template]
+        ys = [v[1] for v in self.template]
+        zs = [v[2] for v in self.template]
+        n_verts = len(self.template)
+
+        if identity is not None:
+            if len(identity) != self.identity_dim:
+                raise ValueError(
+                    f"identity length ({len(identity)}) != identity_dim ({self.identity_dim})"
+                )
+            for c, comp in zip(identity, self.identity_basis):
+                cf = float(c)
+                if cf == 0.0:
+                    continue
+                for v_idx in range(n_verts):
+                    dx, dy, dz = comp[v_idx]
+                    xs[v_idx] += cf * dx
+                    ys[v_idx] += cf * dy
+                    zs[v_idx] += cf * dz
+
+        if expression is not None:
+            if len(expression) != self.expression_dim:
+                raise ValueError(
+                    f"expression length ({len(expression)}) != expression_dim ({self.expression_dim})"
+                )
+            for c, comp in zip(expression, self.expression_basis):
+                cf = float(c)
+                if cf == 0.0:
+                    continue
+                for v_idx in range(n_verts):
+                    dx, dy, dz = comp[v_idx]
+                    xs[v_idx] += cf * dx
+                    ys[v_idx] += cf * dy
+                    zs[v_idx] += cf * dz
+
+        return [(xs[i], ys[i], zs[i]) for i in range(n_verts)]
+
+    def regress_joints(self, vertices: Sequence[Vec]) -> list[Vec]:
+        """Regress 3D joint positions ``J @ vertices`` using the optional joint regressor."""
+        if self.joint_regressor is None:
+            raise ValueError("LinearMorphModel was constructed without a joint_regressor")
+        if len(vertices) != self.num_vertices:
+            raise ValueError(
+                f"vertices length ({len(vertices)}) != num_vertices ({self.num_vertices})"
+            )
+        joints: list[Vec] = []
+        for row in self.joint_regressor:
+            jx = jy = jz = 0.0
+            for w, (vx, vy, vz) in zip(row, vertices):
+                if w != 0.0:
+                    jx += w * vx
+                    jy += w * vy
+                    jz += w * vz
+            joints.append((jx, jy, jz))
+        return joints
+
+    def project_on_basis(
+        self,
+        target_vertices: Sequence[Vec],
+        gamma: float = 1e-4,
+        *,
+        basis: str = "both",
+        vertex_indices: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
+        """Project ``target_vertices`` onto the linear PCA basis via Tikhonov least squares."""
+        if len(target_vertices) != self.num_vertices:
+            raise ValueError(
+                f"target_vertices length ({len(target_vertices)}) != num_vertices ({self.num_vertices})"
+            )
+        indices = list(range(self.num_vertices)) if vertex_indices is None else [int(i) for i in vertex_indices]
+        if not indices:
+            raise ValueError("vertex_indices cannot be empty")
+
+        mode = basis.strip().lower()
+        if mode == "identity":
+            active_comps = list(self.identity_basis)
+            n_id, n_expr = len(self.identity_basis), 0
+        elif mode == "expression":
+            active_comps = list(self.expression_basis)
+            n_id, n_expr = 0, len(self.expression_basis)
+        elif mode == "both":
+            active_comps = list(self.identity_basis) + list(self.expression_basis)
+            n_id, n_expr = len(self.identity_basis), len(self.expression_basis)
+        else:
+            raise ValueError(f"Unsupported basis mode {basis!r}; expected 'identity', 'expression', or 'both'")
+
+        if not active_comps:
+            raise ValueError(f"No basis components available for basis={basis!r}")
+
+        n_comp = len(active_comps)
+        a_mat: list[list[float]] = []
+        b_vec: list[float] = []
+        for v_idx in indices:
+            tx, ty, tz = self.template[v_idx]
+            vx, vy, vz = target_vertices[v_idx]
+            b_vec.extend((float(vx) - tx, float(vy) - ty, float(vz) - tz))
+            a_mat.append([active_comps[c][v_idx][0] for c in range(n_comp)])
+            a_mat.append([active_comps[c][v_idx][1] for c in range(n_comp)])
+            a_mat.append([active_comps[c][v_idx][2] for c in range(n_comp)])
+
+        coeffs = regularized_least_squares(a_mat, b_vec, gamma=gamma)
+        assert isinstance(coeffs, list) and not isinstance(coeffs[0], list)
+        id_coeffs = [float(v) for v in coeffs[:n_id]]
+        expr_coeffs = [float(v) for v in coeffs[n_id : n_id + n_expr]]
+
+        recon = self.evaluate(
+            identity=id_coeffs if n_id > 0 else None,
+            expression=expr_coeffs if n_expr > 0 else None,
+        )
+        sq_err = 0.0
+        for v_idx in indices:
+            rx, ry, rz = recon[v_idx]
+            vx, vy, vz = target_vertices[v_idx]
+            sq_err += (rx - vx) ** 2 + (ry - vy) ** 2 + (rz - vz) ** 2
+        rmse = math.sqrt(sq_err / (3.0 * len(indices)))
+
+        result: dict[str, Any] = {
+            "coefficients": [float(v) for v in coeffs],
+            "identity": id_coeffs,
+            "expression": expr_coeffs,
+            "reconstruction": recon,
+            "rmse": rmse,
+        }
+        if self.joint_regressor is not None:
+            result["joints"] = self.regress_joints(recon)
+        return result
 
 
 def slider_catalog() -> dict[str, Any]:
@@ -664,8 +1864,148 @@ _ANCESTRY_PRIORS: dict[RattleAncestryPalette, dict[str, Any]] = {
 }
 
 
+_NPY_MAGIC: bytes = b"\x93NUMPY"
+_NPY_INT_FMT: dict[str, tuple[str, int]] = {
+    "|i1": ("b", 1),
+    "i1": ("b", 1),
+    "|u1": ("B", 1),
+    "u1": ("B", 1),
+    "<i2": ("h", 2),
+    "=i2": ("h", 2),
+    "<u2": ("H", 2),
+    "=u2": ("H", 2),
+    "<i4": ("i", 4),
+    "=i4": ("i", 4),
+    "<u4": ("I", 4),
+    "=u4": ("I", 4),
+    "<i8": ("q", 8),
+    "=i8": ("q", 8),
+    "<u8": ("Q", 8),
+    "=u8": ("Q", 8),
+}
+_NPY_FLOAT_FMT: dict[str, tuple[str, int]] = {
+    "<f4": ("f", 4),
+    "=f4": ("f", 4),
+    "<f8": ("d", 8),
+    "=f8": ("d", 8),
+}
+
+
+def _read_npy_bytes(raw: bytes) -> tuple[tuple[int, ...], str, Any]:
+    """Pure-stdlib reader for NumPy ``.npy`` v1.0/v2.0/v3.0 arrays (float32/float64 LE, int, string)."""
+    if len(raw) < 10 or raw[:6] != _NPY_MAGIC:
+        raise ValueError("Invalid .npy magic header")
+    major, minor = raw[6], raw[7]
+    if (major, minor) == (1, 0):
+        header_len = struct.unpack_from("<H", raw, 8)[0]
+        header_start = 10
+        encoding = "latin1"
+    elif (major, minor) in ((2, 0), (3, 0)):
+        if len(raw) < 12:
+            raise ValueError("Truncated .npy v2/v3 header")
+        header_len = struct.unpack_from("<I", raw, 8)[0]
+        header_start = 12
+        encoding = "utf-8" if major == 3 else "latin1"
+    else:
+        raise ValueError(f"Unsupported .npy format version {major}.{minor}")
+
+    data_start = header_start + header_len
+    if data_start > len(raw):
+        raise ValueError("Truncated .npy header payload")
+    header_text = raw[header_start:data_start].decode(encoding).strip()
+    try:
+        header = ast.literal_eval(header_text)
+    except Exception as exc:
+        raise ValueError(f"Malformed .npy header literal: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError("Malformed .npy header: expected dict")
+
+    for req_key in ("descr", "fortran_order", "shape"):
+        if req_key not in header:
+            raise ValueError(f"Malformed .npy header: missing {req_key!r}")
+
+    descr = header["descr"]
+    fortran_order = bool(header["fortran_order"])
+    shape = header["shape"]
+    if not isinstance(descr, str):
+        raise ValueError(f"Unsupported structured/non-string .npy descr: {descr!r}")
+    if not isinstance(shape, tuple) or any(
+        isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape
+    ):
+        raise ValueError(f"Invalid .npy shape: {shape!r}")
+
+    num_elems = 1
+    for dim in shape:
+        num_elems *= dim
+    payload = raw[data_start:]
+
+    if descr in _NPY_FLOAT_FMT:
+        fmt_char, itemsize = _NPY_FLOAT_FMT[descr]
+        expected_bytes = num_elems * itemsize
+        if len(payload) != expected_bytes:
+            raise ValueError(f"Array byte length {len(payload)} != expected {expected_bytes}")
+        flat: list[Any] = list(struct.unpack(f"<{num_elems}{fmt_char}", payload)) if num_elems else []
+    elif descr in _NPY_INT_FMT:
+        fmt_char, itemsize = _NPY_INT_FMT[descr]
+        expected_bytes = num_elems * itemsize
+        if len(payload) != expected_bytes:
+            raise ValueError(f"Array byte length {len(payload)} != expected {expected_bytes}")
+        flat = list(struct.unpack(f"<{num_elems}{fmt_char}", payload)) if num_elems else []
+    elif descr.startswith(("|S", "S")) and descr.lstrip("|")[1:].isdigit():
+        width = int(descr.lstrip("|")[1:])
+        if width <= 0:
+            raise ValueError(f"Invalid string dtype width: {descr!r}")
+        expected_bytes = num_elems * width
+        if len(payload) != expected_bytes:
+            raise ValueError(f"Array byte length {len(payload)} != expected {expected_bytes}")
+        flat = [
+            payload[i * width : (i + 1) * width].rstrip(b"\x00").decode("utf-8")
+            for i in range(num_elems)
+        ]
+    elif descr.startswith(("<U", "=U", "|U", "U")) and descr.lstrip("<=|")[1:].isdigit():
+        chars = int(descr.lstrip("<=|")[1:])
+        if chars <= 0:
+            raise ValueError(f"Invalid unicode dtype width: {descr!r}")
+        width = chars * 4
+        expected_bytes = num_elems * width
+        if len(payload) != expected_bytes:
+            raise ValueError(f"Array byte length {len(payload)} != expected {expected_bytes}")
+        flat = [
+            payload[i * width : (i + 1) * width].decode("utf-32-le").rstrip("\x00")
+            for i in range(num_elems)
+        ]
+    else:
+        raise ValueError(
+            f"Unsupported .npy dtype {descr!r} (expected little-endian float32/float64, int, or string)"
+        )
+
+    if len(shape) == 0:
+        return shape, descr, flat[0]
+    if len(shape) == 1:
+        return shape, descr, flat
+    if len(shape) == 2:
+        rows, cols = shape
+        if fortran_order:
+            mat = [[flat[r + c * rows] for c in range(cols)] for r in range(rows)]
+        else:
+            mat = [flat[r * cols : (r + 1) * cols] for r in range(rows)]
+        return shape, descr, mat
+    if fortran_order:
+        raise ValueError("Fortran-order arrays with ndim > 2 are not supported")
+
+    def _reshape(vals: list[Any], dims: tuple[int, ...]) -> Any:
+        if len(dims) == 1:
+            return vals
+        stride = 1
+        for d in dims[1:]:
+            stride *= d
+        return [_reshape(vals[i * stride : (i + 1) * stride], dims[1:]) for i in range(dims[0])]
+
+    return shape, descr, _reshape(flat, shape)
+
+
 class StdlibMlpDecoder:
-    """Pure-stdlib Dense+ReLU/linear MLP decoder loadable from JSON weights."""
+    """Pure-stdlib Dense+ReLU/linear MLP decoder loadable from JSON or ``.npz`` weights."""
 
     def __init__(
         self,
@@ -710,6 +2050,74 @@ class StdlibMlpDecoder:
         return cls(
             latent_dim=int(data["latent_dim"]),
             condition_dim=int(data["condition_dim"]),
+            layers=layers,
+        )
+
+    @classmethod
+    def from_npz_file(cls, path: Path | str) -> "StdlibMlpDecoder":
+        """Load a Dense+ReLU/linear MLP decoder from a ``.npz`` archive using stdlib only."""
+        p = Path(path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Decoder archive does not exist: {p}")
+        if not zipfile.is_zipfile(p):
+            raise ValueError(f"Expected a .npz zip archive: {p}")
+
+        arrays: dict[str, tuple[tuple[int, ...], str, Any]] = {}
+        with zipfile.ZipFile(p, "r") as zf:
+            for member in zf.namelist():
+                if not member.endswith(".npy"):
+                    continue
+                key = member[:-4]
+                arrays[key] = _read_npy_bytes(zf.read(member))
+
+        for req in ("latent_dim", "condition_dim", "activations"):
+            if req not in arrays:
+                raise ValueError(f"Missing required key {req!r} in .npz archive {p}")
+
+        def _extract_scalar_int(key: str) -> int:
+            shape, descr, val = arrays[key]
+            if descr not in _NPY_INT_FMT:
+                raise ValueError(f"{key} must have integer dtype, got {descr!r}")
+            if shape == ():
+                return int(val)
+            if shape == (1,):
+                return int(val[0])
+            raise ValueError(f"{key} must be scalar or shape (1,), got {shape}")
+
+        latent_dim = _extract_scalar_int("latent_dim")
+        condition_dim = _extract_scalar_int("condition_dim")
+
+        act_shape, _, act_vals = arrays["activations"]
+        if len(act_shape) != 1 or act_shape[0] == 0:
+            raise ValueError(f"activations must be a non-empty 1D array, got shape {act_shape}")
+
+        layers: list[tuple[list[list[float]], list[float], str]] = []
+        for idx, raw_act in enumerate(act_vals):
+            act = str(raw_act).strip().lower()
+            if act not in SUPPORTED_DECODER_ACTIVATIONS:
+                raise ValueError(f"Unsupported activation {act!r} at layer {idx}")
+            k_key, b_key = f"kernel_{idx}", f"bias_{idx}"
+            if k_key not in arrays or b_key not in arrays:
+                raise ValueError(f"Missing {k_key!r} or {b_key!r} in .npz archive {p}")
+            k_shape, k_descr, k_val = arrays[k_key]
+            b_shape, b_descr, b_val = arrays[b_key]
+            if k_descr not in _NPY_FLOAT_FMT:
+                raise ValueError(
+                    f"{k_key} must be little-endian float32/float64, got {k_descr!r}"
+                )
+            if b_descr not in _NPY_FLOAT_FMT:
+                raise ValueError(
+                    f"{b_key} must be little-endian float32/float64, got {b_descr!r}"
+                )
+            if len(k_shape) != 2:
+                raise ValueError(f"{k_key} must be 2D, got shape {k_shape}")
+            if len(b_shape) != 1:
+                raise ValueError(f"{b_key} must be 1D, got shape {b_shape}")
+            layers.append((k_val, b_val, act))
+
+        return cls(
+            latent_dim=latent_dim,
+            condition_dim=condition_dim,
             layers=layers,
         )
 
@@ -780,7 +2188,13 @@ class RattleExpressionSampler:
 
     @classmethod
     def from_custom_file(cls, path: Path | str) -> "RattleExpressionSampler":
-        return cls(decoder=StdlibMlpDecoder.from_json_file(path))
+        p = Path(path)
+        decoder = (
+            StdlibMlpDecoder.from_npz_file(p)
+            if p.suffix.lower() == ".npz"
+            else StdlibMlpDecoder.from_json_file(p)
+        )
+        return cls(decoder=decoder)
 
     @property
     def expression_names(self) -> tuple[str, ...]:
@@ -900,7 +2314,13 @@ class RattleIdentitySampler:
 
     @classmethod
     def from_custom_file(cls, path: Path | str) -> "RattleIdentitySampler":
-        return cls(decoder=StdlibMlpDecoder.from_json_file(path))
+        p = Path(path)
+        decoder = (
+            StdlibMlpDecoder.from_npz_file(p)
+            if p.suffix.lower() == ".npz"
+            else StdlibMlpDecoder.from_json_file(p)
+        )
+        return cls(decoder=decoder)
 
     @staticmethod
     def explain_classes() -> dict[str, dict[int, str]]:
@@ -917,26 +2337,49 @@ class RattleIdentitySampler:
         *,
         latent_scale: float = 0.35,
     ) -> tuple[HeadMorphSliders, dict[str, Any]]:
-        sliders: dict[str, float] = {spec.name: 0.0 for spec in IDENTITY_SLIDER_SPECS}
-        for p_cls, w in pres_weights.items():
-            for name, delta in _PRESENTATION_PRIORS[p_cls].items():
-                sliders[name] = sliders.get(name, 0.0) + delta * w
         mel, hem, car = 0.0, 0.0, 0.0
         for a_cls, w in pal_weights.items():
-            prior = _ANCESTRY_PRIORS[a_cls]
-            for name, delta in prior["sliders"].items():
-                sliders[name] = sliders.get(name, 0.0) + delta * w
-            pm, ph, pc = prior["skin"]
+            pm, ph, pc = _ANCESTRY_PRIORS[a_cls]["skin"]
             mel += pm * w
             hem += ph * w
             car += pc * w
-        if latent_scale > 0.0:
-            for spec in IDENTITY_SLIDER_SPECS:
-                sliders[spec.name] = _clamp(
-                    sliders[spec.name] + rng.gauss(0.0, latent_scale),
-                    spec.min_value,
-                    spec.max_value,
-                )
+
+        if self._decoder is not None:
+            cond = [0.0] * self._decoder.condition_dim
+            n_pres = min(len(RattlePresentationClass), self._decoder.condition_dim)
+            for p_cls, w in pres_weights.items():
+                if int(p_cls) < n_pres:
+                    cond[int(p_cls)] = float(w)
+            for a_cls, w in pal_weights.items():
+                idx = n_pres + int(a_cls)
+                if idx < len(cond):
+                    cond[idx] = float(w)
+            z = (
+                [rng.gauss(0.0, 1.0) for _ in range(self._latent_dim)]
+                if latent_scale > 0.0
+                else [0.0] * self._latent_dim
+            )
+            raw = self._decoder.predict(z, cond)
+            sliders: dict[str, float] = {spec.name: spec.default_value for spec in IDENTITY_SLIDER_SPECS}
+            for spec, val in zip(IDENTITY_SLIDER_SPECS, raw):
+                if math.isfinite(val):
+                    sliders[spec.name] = _clamp(float(val), spec.min_value, spec.max_value)
+        else:
+            sliders = {spec.name: 0.0 for spec in IDENTITY_SLIDER_SPECS}
+            for p_cls, w in pres_weights.items():
+                for name, delta in _PRESENTATION_PRIORS[p_cls].items():
+                    sliders[name] = sliders.get(name, 0.0) + delta * w
+            for a_cls, w in pal_weights.items():
+                for name, delta in _ANCESTRY_PRIORS[a_cls]["sliders"].items():
+                    sliders[name] = sliders.get(name, 0.0) + delta * w
+            if latent_scale > 0.0:
+                for spec in IDENTITY_SLIDER_SPECS:
+                    sliders[spec.name] = _clamp(
+                        sliders[spec.name] + rng.gauss(0.0, latent_scale),
+                        spec.min_value,
+                        spec.max_value,
+                    )
+
         mel = round(_clamp(mel + rng.gauss(0.0, 0.03 * latent_scale), 0.04, 0.90), 5)
         hem = round(_clamp(hem + rng.gauss(0.0, 0.02 * latent_scale), 0.08, 0.40), 5)
         car = round(_clamp(car + rng.gauss(0.0, 0.015 * latent_scale), 0.02, 0.25), 5)
@@ -1013,6 +2456,656 @@ class RattleIdentitySampler:
             morph, patch = self._decode_identity(p_norm, a_norm, rng, latent_scale=latent_scale)
             out.append({"morph": morph, "dna_patch": patch})
         return out
+
+    def randomize_identities(
+        self,
+        num_samples: int = 1,
+        max_categories: int = 3,
+        seed: int = 0,
+        *,
+        latent_scale: float = 0.25,
+    ) -> list[dict[str, Any]]:
+        """Generate deterministically randomized blended identities across presentation & palette axes."""
+        if num_samples <= 0:
+            raise ValueError(f"num_samples must be positive, got {num_samples}")
+        if max_categories <= 0:
+            raise ValueError(f"max_categories must be positive, got {max_categories}")
+        all_pres = list(RattlePresentationClass)
+        all_pal = list(RattleAncestryPalette)
+        pres_cap = max(1, min(int(max_categories), len(all_pres)))
+        pal_cap = max(1, min(int(max_categories), len(all_pal)))
+        rng = random.Random(int(seed) ^ 0x5EED_1D02)
+        results: list[dict[str, Any]] = []
+        for _ in range(num_samples):
+            kp = rng.randint(1, pres_cap)
+            chosen_p = rng.sample(all_pres, kp)
+            raw_pw = [rng.random() + 0.05 for _ in range(kp)]
+            sp = sum(raw_pw)
+            pres_w = {c: w / sp for c, w in zip(chosen_p, raw_pw)}
+
+            ka = rng.randint(1, pal_cap)
+            chosen_a = rng.sample(all_pal, ka)
+            raw_aw = [rng.random() + 0.05 for _ in range(ka)]
+            sa = sum(raw_aw)
+            pal_w = {c: w / sa for c, w in zip(chosen_a, raw_aw)}
+
+            morph, patch = self._decode_identity(pres_w, pal_w, rng, latent_scale=latent_scale)
+            results.append({"morph": morph, "dna_patch": patch})
+        return results
+
+
+# ---------------------------------------------------------------------------
+# 2b. Barycentric Landmarks, Losses & Video Frame Samplers
+# ---------------------------------------------------------------------------
+
+
+def vertices_and_landmarks(
+    vertices: Sequence[Vec],
+    barycentric_specs: Sequence[Any],
+) -> tuple[list[Vec], list[Vec]]:
+    """Extract 3D landmarks via barycentric interpolation over mesh vertices.
+
+    Each entry in ``barycentric_specs`` may be either ``(indices, weights)``
+    (two equal-length sequences of vertex indices and barycentric weights) or a
+    mapping ``{"indices": ..., "weights": ...}``.
+    """
+    verts: list[Vec] = [(float(v[0]), float(v[1]), float(v[2])) for v in vertices]
+    n_verts = len(verts)
+    landmarks: list[Vec] = []
+    for lm_idx, spec in enumerate(barycentric_specs):
+        if isinstance(spec, Mapping):
+            indices = spec["indices"]
+            weights = spec["weights"]
+        elif isinstance(spec, (tuple, list)) and len(spec) == 2:
+            indices, weights = spec
+        else:
+            raise ValueError(
+                f"barycentric_specs[{lm_idx}] must be (indices, weights) or mapping, got {spec!r}"
+            )
+        if not indices or len(indices) != len(weights):
+            raise ValueError(
+                f"barycentric_specs[{lm_idx}] indices/weights length mismatch"
+            )
+        lx = ly = lz = 0.0
+        for raw_i, raw_w in zip(indices, weights):
+            vi = int(raw_i)
+            if vi < 0 or vi >= n_verts:
+                raise IndexError(
+                    f"Landmark {lm_idx} vertex index {vi} out of range [0, {n_verts})"
+                )
+            w = float(raw_w)
+            if not math.isfinite(w):
+                raise ValueError(f"Non-finite barycentric weight at landmark {lm_idx}")
+            vx, vy, vz = verts[vi]
+            lx += w * vx
+            ly += w * vy
+            lz += w * vz
+        landmarks.append((lx, ly, lz))
+    return verts, landmarks
+
+
+_FLOAT32_TINY: float = 1.1754943508222875e-38
+
+
+def normalize_landmark_weights(
+    sigmas: Sequence[float],
+    landmarks_2d: Sequence[tuple[float, float]],
+    image_size: tuple[float, float],
+    out_of_frame_zero: bool = True,
+    target_scale: float = 1.0,
+    *,
+    power: float = 0.25,
+    eps: float = 1e-6,
+) -> list[float]:
+    """Log-space scale- and detector-invariant landmark weight normalization.
+
+    Converts detector uncertainties ``sigmas`` to inverse-variance precision
+    weights ``w_i = 1 / sigma_i^2``, optionally zeroes out landmarks outside
+    ``[0, width) x [0, height)``, and computes in overflow-safe log space:
+
+        w_norm_i = target_scale * (w_i / median(w_valid)) ** power / D_bbox^2
+
+    where ``D_bbox`` is the 2D diagonal of the bounding box enclosing valid
+    landmarks.
+    """
+    if not math.isfinite(target_scale) or target_scale <= 0.0:
+        raise ValueError(f"target_scale must be finite and positive, got {target_scale!r}")
+    if not math.isfinite(power) or power < 0.0:
+        raise ValueError(f"power must be finite and non-negative, got {power!r}")
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be finite and positive, got {eps!r}")
+    if len(sigmas) != len(landmarks_2d):
+        raise ValueError(
+            f"sigmas length ({len(sigmas)}) != landmarks_2d length ({len(landmarks_2d)})"
+        )
+    width, height = float(image_size[0]), float(image_size[1])
+    if not (math.isfinite(width) and math.isfinite(height) and width > 0.0 and height > 0.0):
+        raise ValueError(f"image_size must be positive finite (width, height), got {image_size!r}")
+
+    n = len(landmarks_2d)
+    if n == 0:
+        return []
+
+    raw_w: list[float] = [0.0] * n
+    valid_indices: list[int] = []
+    for i, (raw_s, pt) in enumerate(zip(sigmas, landmarks_2d)):
+        px, py = float(pt[0]), float(pt[1])
+        s = float(raw_s)
+        if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(s) and s > 0.0):
+            continue
+        if out_of_frame_zero and not (0.0 <= px < width and 0.0 <= py < height):
+            continue
+        w = 1.0 / (s * s)
+        if math.isfinite(w) and w >= _FLOAT32_TINY:
+            raw_w[i] = w
+            valid_indices.append(i)
+
+    if not valid_indices:
+        return [0.0] * n
+
+    xs = [float(landmarks_2d[i][0]) for i in valid_indices]
+    ys = [float(landmarks_2d[i][1]) for i in valid_indices]
+    dx = max(xs) - min(xs)
+    dy = max(ys) - min(ys)
+    diag_sq = dx * dx + dy * dy
+    if not math.isfinite(diag_sq) or diag_sq <= eps:
+        return [0.0] * n
+
+    sorted_w = sorted(raw_w[i] for i in valid_indices)
+    m = len(sorted_w)
+    lo = sorted_w[(m - 1) // 2]
+    hi = sorted_w[m // 2]
+    log_median = math.log(hi) + math.log(0.5 * (1.0 + lo / hi))
+    log_scale = math.log(target_scale) - math.log(diag_sq)
+
+    out = [0.0] * n
+    for i in valid_indices:
+        out[i] = math.exp(log_scale + power * (math.log(raw_w[i]) - log_median))
+    return out
+
+
+def _project_pinhole(pt: Vec, focal_px: float, cx: float, cy: float) -> tuple[float, float]:
+    z = float(pt[2])
+    z_safe = z if z > 1e-6 else 1e-6
+    return (focal_px * (float(pt[0]) / z_safe) + cx, focal_px * (float(pt[1]) / z_safe) + cy)
+
+
+def pixel_reprojection_metric(
+    landmarks_3d: Sequence[Vec],
+    landmarks_2d: Sequence[tuple[float, float]],
+    focal_px: float,
+    cx: float,
+    cy: float,
+    *,
+    weights: Sequence[float] | None = None,
+) -> dict[str, float]:
+    """Compute Euclidean pixel reprojection error statistics (mean, median, max, rmse)."""
+    if len(landmarks_3d) != len(landmarks_2d):
+        raise ValueError(
+            f"landmarks_3d length ({len(landmarks_3d)}) != landmarks_2d length ({len(landmarks_2d)})"
+        )
+    if weights is not None and len(weights) != len(landmarks_3d):
+        raise ValueError(
+            f"weights length ({len(weights)}) != landmarks length ({len(landmarks_3d)})"
+        )
+
+    dists: list[float] = []
+    w_sum = 0.0
+    w_dist_sum = 0.0
+    sq_sum = 0.0
+    for i, (p3, p2) in enumerate(zip(landmarks_3d, landmarks_2d)):
+        w = 1.0 if weights is None else float(weights[i])
+        if not math.isfinite(w) or w <= 0.0:
+            continue
+        tx, ty = float(p2[0]), float(p2[1])
+        if not (math.isfinite(tx) and math.isfinite(ty)):
+            continue
+        if any(not math.isfinite(float(c)) for c in p3):
+            continue
+        pu, pv = _project_pinhole(p3, focal_px, cx, cy)
+        d = math.hypot(pu - tx, pv - ty)
+        dists.append(d)
+        w_sum += w
+        w_dist_sum += w * d
+        sq_sum += d * d
+
+    if not dists:
+        return {
+            "mean_px": 0.0,
+            "weighted_mean_px": 0.0,
+            "median_px": 0.0,
+            "max_px": 0.0,
+            "rmse_px": 0.0,
+            "valid_count": 0.0,
+        }
+    return {
+        "mean_px": sum(dists) / len(dists),
+        "weighted_mean_px": w_dist_sum / w_sum if w_sum > 1e-12 else 0.0,
+        "median_px": float(statistics.median(dists)),
+        "max_px": max(dists),
+        "rmse_px": math.sqrt(sq_sum / len(dists)),
+        "valid_count": float(len(dists)),
+    }
+
+
+def landmark_reprojection_loss(
+    landmarks_3d: Sequence[Vec],
+    landmarks_2d: Sequence[tuple[float, float]],
+    weights: Sequence[float] | None,
+    focal_px: float,
+    cx: float,
+    cy: float,
+    robustifier: str = "l1",
+    *,
+    normalize_weights: bool = True,
+    return_metrics: bool = False,
+) -> float | tuple[float, dict[str, float]]:
+    """Compute weighted 2D pinhole landmark reprojection loss with ``l1`` or ``l2`` robustifier."""
+    rob = str(robustifier).strip().lower()
+    if rob not in {"l1", "l2"}:
+        raise ValueError(f"Unsupported robustifier {robustifier!r}; expected 'l1' or 'l2'")
+    if len(landmarks_3d) != len(landmarks_2d):
+        raise ValueError(
+            f"landmarks_3d length ({len(landmarks_3d)}) != landmarks_2d length ({len(landmarks_2d)})"
+        )
+    if weights is not None and len(weights) != len(landmarks_3d):
+        raise ValueError(
+            f"weights length ({len(weights)}) != landmarks length ({len(landmarks_3d)})"
+        )
+
+    total = 0.0
+    w_sum = 0.0
+    valid_count = 0
+    for i, (p3, p2) in enumerate(zip(landmarks_3d, landmarks_2d)):
+        w = 1.0 if weights is None else float(weights[i])
+        if not math.isfinite(w) or w <= 0.0:
+            continue
+        tx, ty = float(p2[0]), float(p2[1])
+        if not (math.isfinite(tx) and math.isfinite(ty)):
+            continue
+        if any(not math.isfinite(float(c)) for c in p3):
+            continue
+        pu, pv = _project_pinhole(p3, focal_px, cx, cy)
+        d = math.hypot(pu - tx, pv - ty)
+        kernel_val = d if rob == "l1" else (d * d)
+        total += w * kernel_val
+        w_sum += w
+        valid_count += 1
+
+    if valid_count == 0 or (normalize_weights and w_sum <= 1e-12):
+        loss = 0.0
+    elif normalize_weights:
+        loss = total / w_sum
+    else:
+        loss = total / valid_count
+
+    if return_metrics:
+        metrics = pixel_reprojection_metric(
+            landmarks_3d, landmarks_2d, focal_px, cx, cy, weights=weights
+        )
+        return loss, metrics
+    return loss
+
+
+def _flatten_numeric(item: Any) -> list[float]:
+    if isinstance(item, (int, float)) and not isinstance(item, bool):
+        return [float(item)]
+    if isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+        out: list[float] = []
+        for sub in item:
+            out.extend(_flatten_numeric(sub))
+        return out
+    raise ValueError(f"Unsupported element type in temporal sequence: {type(item).__name__}")
+
+
+def temporal_smoothness_loss(
+    sequence: Sequence[Any],
+    order: int = 1,
+    fps: float = 30.0,
+) -> float:
+    """Order-th finite-difference temporal smoothness loss scaled by ``fps ** order``."""
+    if isinstance(order, bool) or not isinstance(order, int) or order < 1:
+        raise ValueError(f"order must be a positive integer, got {order!r}")
+    if not math.isfinite(fps) or fps < 0.0:
+        raise ValueError(f"fps must be finite and non-negative, got {fps!r}")
+    n_frames = len(sequence)
+    if n_frames <= order:
+        return 0.0
+
+    rows = [_flatten_numeric(frame) for frame in sequence]
+    dim = len(rows[0])
+    if dim == 0 or any(len(r) != dim for r in rows):
+        raise ValueError("All frames in temporal sequence must have uniform non-empty dimension")
+
+    diffs = rows
+    for _ in range(order):
+        diffs = [
+            [diffs[t + 1][d] - diffs[t][d] for d in range(dim)]
+            for t in range(len(diffs) - 1)
+        ]
+
+    scale = (float(fps) ** order) if fps > 0.0 else 1.0
+    sq_sum = 0.0
+    for row in diffs:
+        for val in row:
+            sv = val * scale
+            sq_sum += sv * sv
+    return sq_sum / (len(diffs) * dim)
+
+
+def eyeball_collision_loss(
+    eyelid_pts: Sequence[Vec],
+    eye_center: Vec,
+    sclera_radius: float,
+    cornea_apex_dir: Vec,
+    cornea_bulge: float = 0.0025,
+    *,
+    limbus_angle_rad: float = math.pi / 6.0,
+    offset: float = 0.001,
+    mode: str = "intersection",
+) -> float:
+    """Eyeball-eyelid surface collision loss accounting for corneal bulge.
+
+    Mirrors GNM's ``eyeball_surface_distance_loss``: models the eyeball as a
+    sphere of ``sclera_radius`` plus a cosine-profile ``cornea_bulge`` within
+    ``limbus_angle_rad`` of ``cornea_apex_dir``. Supports ``mode`` in
+    ``{"intersection", "contact", "thickness"}``.
+    """
+    if sclera_radius <= 0.0 or not math.isfinite(sclera_radius):
+        raise ValueError(f"sclera_radius must be positive and finite, got {sclera_radius!r}")
+    if cornea_bulge < 0.0 or not math.isfinite(cornea_bulge):
+        raise ValueError(f"cornea_bulge must be non-negative and finite, got {cornea_bulge!r}")
+    m = str(mode).strip().lower()
+    if m not in {"intersection", "contact", "thickness"}:
+        raise ValueError(f"Unsupported eyeball collision mode {mode!r}")
+    if not eyelid_pts:
+        return 0.0
+
+    ax, ay, az = float(cornea_apex_dir[0]), float(cornea_apex_dir[1]), float(cornea_apex_dir[2])
+    a_norm = math.sqrt(ax * ax + ay * ay + az * az)
+    if a_norm <= 1e-12:
+        raise ValueError("cornea_apex_dir must be non-zero")
+    ux, uy, uz = ax / a_norm, ay / a_norm, az / a_norm
+    ex, ey, ez = float(eye_center[0]), float(eye_center[1]), float(eye_center[2])
+    limbus_cos = math.cos(limbus_angle_rad)
+
+    sq_sum = 0.0
+    for pt in eyelid_pts:
+        vx = float(pt[0]) - ex
+        vy = float(pt[1]) - ey
+        vz = float(pt[2]) - ez
+        dist = math.sqrt(vx * vx + vy * vy + vz * vz)
+        if dist > 1e-12:
+            cos_ang = _clamp((vx * ux + vy * uy + vz * uz) / dist, -1.0, 1.0)
+        else:
+            cos_ang = 1.0
+        surface_r = sclera_radius
+        if limbus_angle_rad > 0.0 and cos_ang > limbus_cos:
+            ang = math.acos(cos_ang)
+            bulge = 0.5 * (1.0 + math.cos((ang / limbus_angle_rad) * math.pi)) * cornea_bulge
+            surface_r += bulge
+        err = offset + surface_r - dist
+        if m == "intersection":
+            err = max(err, 0.0)
+        elif m == "thickness":
+            err = min(err, 0.0)
+        sq_sum += err * err
+    return sq_sum / len(eyelid_pts)
+
+
+def uniform_frame_indices(num_frames: int, max_frames: int = 100) -> list[int]:
+    """Select up to ``max_frames`` unique equidistant frame indices across ``[0, num_frames - 1]``."""
+    if num_frames < 1:
+        raise ValueError(f"num_frames must be >= 1, got {num_frames!r}")
+    if max_frames < 1:
+        raise ValueError(f"max_frames must be >= 1, got {max_frames!r}")
+    if num_frames <= max_frames:
+        return list(range(num_frames))
+    if max_frames == 1:
+        return [0]
+    seen: set[int] = set()
+    indices: list[int] = []
+    span = num_frames - 1
+    denom = max_frames - 1
+    for i in range(max_frames):
+        idx = int((i * span) // denom)
+        if idx not in seen:
+            seen.add(idx)
+            indices.append(idx)
+    return indices
+
+
+def iter_chunks(
+    num_frames: int,
+    chunk_size: int = 65,
+    overlap: int = 1,
+) -> Iterator[list[int]]:
+    """Yield contiguous overlapping frame index chunks covering ``range(num_frames)``."""
+    if num_frames < 1:
+        raise ValueError(f"num_frames must be >= 1, got {num_frames!r}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size!r}")
+    if overlap < 0 or overlap >= chunk_size:
+        raise ValueError(
+            f"overlap must satisfy 0 <= overlap < chunk_size, got overlap={overlap}, chunk_size={chunk_size}"
+        )
+    if num_frames <= chunk_size:
+        yield list(range(num_frames))
+        return
+    stride = chunk_size - overlap
+    last_start = -1
+    for start in range(0, max(num_frames - overlap, 1), stride):
+        end = start + chunk_size
+        if end >= num_frames:
+            chunk_start = max(0, num_frames - chunk_size)
+            if chunk_start != last_start:
+                yield list(range(chunk_start, num_frames))
+            break
+        yield list(range(start, end))
+        last_start = start
+
+
+class UniformFrameSampler:
+    """Sampler selecting up to ``max_frames`` equidistant unique keyframes."""
+
+    def __init__(self, max_frames: int = 100) -> None:
+        if max_frames < 1:
+            raise ValueError(f"max_frames must be >= 1, got {max_frames!r}")
+        self.max_frames = int(max_frames)
+
+    def sample(self, num_frames: int) -> list[int]:
+        return uniform_frame_indices(num_frames, max_frames=self.max_frames)
+
+    __call__ = sample
+
+
+class ChunkSampler:
+    """Sampler partitioning a video sequence into overlapping contiguous chunks."""
+
+    def __init__(
+        self,
+        chunk_size: int = 65,
+        overlap: int = 1,
+        *,
+        freeze_overlap: bool = False,
+    ) -> None:
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size!r}")
+        if overlap < 0 or overlap >= chunk_size:
+            raise ValueError(
+                f"overlap must satisfy 0 <= overlap < chunk_size, got overlap={overlap}, chunk_size={chunk_size}"
+            )
+        self.chunk_size = int(chunk_size)
+        self.overlap = int(overlap)
+        self.freeze_overlap = bool(freeze_overlap)
+
+    def chunks(self, num_frames: int) -> list[list[int]]:
+        return list(iter_chunks(num_frames, chunk_size=self.chunk_size, overlap=self.overlap))
+
+    def chunks_with_masks(self, num_frames: int) -> list[tuple[list[int], list[bool]]]:
+        """Return ``(indices, trainable_mask)`` per chunk (freezing overlap frames when configured)."""
+        result: list[tuple[list[int], list[bool]]] = []
+        covered: set[int] = set()
+        for chunk in self.chunks(num_frames):
+            if self.freeze_overlap and covered:
+                mask = [idx not in covered for idx in chunk]
+            else:
+                mask = [True] * len(chunk)
+            result.append((chunk, mask))
+            covered.update(chunk)
+        return result
+
+    __call__ = chunks
+
+
+_CANONICAL_FACE_LANDMARKS_BASE: tuple[tuple[str, Vec], ...] = (
+    ("brow_l", (-0.032, -0.042, -0.088)),
+    ("brow_r", (0.032, -0.042, -0.088)),
+    ("eye_l", (-0.032, -0.018, -0.086)),
+    ("eye_r", (0.032, -0.018, -0.086)),
+    ("nose_bridge", (0.0, -0.014, -0.098)),
+    ("nose_tip", (0.0, 0.010, -0.116)),
+    ("nose_wing_l", (-0.018, 0.014, -0.098)),
+    ("nose_wing_r", (0.018, 0.014, -0.098)),
+    ("cheek_l", (-0.056, 0.008, -0.072)),
+    ("cheek_r", (0.056, 0.008, -0.072)),
+    ("mouth_l", (-0.028, 0.042, -0.092)),
+    ("mouth_r", (0.028, 0.042, -0.092)),
+    ("lip_upper", (0.0, 0.036, -0.098)),
+    ("lip_lower", (0.0, 0.048, -0.097)),
+    ("jaw_l", (-0.052, 0.056, -0.058)),
+    ("chin", (0.0, 0.082, -0.086)),
+)
+
+
+def canonical_face_landmarks_3d(
+    morph: HeadMorphSliders,
+    count: int = 16,
+    *,
+    camera_distance: float = 0.65,
+) -> list[Vec]:
+    """Evaluate camera-space 3D facial landmarks driven by ``HeadMorphSliders``.
+
+    Uses OpenCV pinhole camera coordinates (``+X`` right, ``+Y`` down, ``+Z`` forward
+    from camera) with head center at ``(tx, ty, camera_distance + tz)``.
+    """
+    if count < 1:
+        raise ValueError(f"count must be >= 1, got {count!r}")
+    ident = morph.identity
+    expr = morph.expression
+    pose = morph.pose
+
+    head_sc = 1.0 + ident["head_scale"] * 0.025
+    jaw_w = ident["jaw_width"] * 0.009
+    cheek_w = ident["cheekbone_width"] * 0.009
+    cheek_h = ident["cheekbone_height"] * 0.006
+    chin_l = ident["chin_length"] * 0.008
+    chin_p = ident["chin_protrusion"] * 0.007
+    forehead_h = ident["forehead_height"] * 0.007
+    brow_r = ident["brow_ridge"] * 0.005
+    eye_sp = ident["eye_spacing"] * 0.006
+    nose_l = ident["nose_length"] * 0.007
+    nose_w = ident["nose_width"] * 0.005
+    nose_b = ident["nose_bridge"] * 0.005
+    lip_u = ident["lip_fullness_upper"] * 0.004
+    lip_l = ident["lip_fullness_lower"] * 0.004
+    mouth_w = ident["mouth_width"] * 0.007
+
+    brow_up = expr.get("browInnerUp", 0.0)
+    brow_dn_l = expr.get("browDownLeft", 0.0)
+    brow_dn_r = expr.get("browDownRight", 0.0)
+    smile_l = expr.get("mouthSmileLeft", 0.0)
+    smile_r = expr.get("mouthSmileRight", 0.0)
+    frown_l = expr.get("mouthFrownLeft", 0.0)
+    frown_r = expr.get("mouthFrownRight", 0.0)
+    pucker = expr.get("mouthPucker", 0.0)
+    sneer_l = expr.get("noseSneerLeft", 0.0)
+    sneer_r = expr.get("noseSneerRight", 0.0)
+    blink_l = expr.get("eyeBlinkLeft", 0.0)
+    blink_r = expr.get("eyeBlinkRight", 0.0)
+    jaw_open = max(expr.get("jawOpen", 0.0), pose["jaw_open_deg"] / 35.0)
+    eye_yaw_shift = math.radians(pose["eye_yaw_deg"]) * 0.012
+    eye_pitch_shift = math.radians(pose["eye_pitch_deg"]) * 0.010
+
+    rot = axis_angle_to_rotation_matrix((
+        math.radians(pose["neck_pitch_deg"]),
+        math.radians(pose["neck_yaw_deg"]),
+        math.radians(pose["neck_roll_deg"]),
+    ))
+    tx, ty, tz = morph.translation
+
+    def _deform_named(tag: str, base_pt: Vec) -> Vec:
+        x, y, z = base_pt[0] * head_sc, base_pt[1] * head_sc, base_pt[2] * head_sc
+        if tag == "brow_l":
+            y -= forehead_h + brow_up * 0.007 - brow_dn_l * 0.006
+            z -= brow_r
+        elif tag == "brow_r":
+            y -= forehead_h + brow_up * 0.007 - brow_dn_r * 0.006
+            z -= brow_r
+        elif tag == "eye_l":
+            x -= eye_sp - eye_yaw_shift
+            y += blink_l * 0.004 + eye_pitch_shift
+        elif tag == "eye_r":
+            x += eye_sp + eye_yaw_shift
+            y += blink_r * 0.004 + eye_pitch_shift
+        elif tag == "nose_bridge":
+            z -= nose_b
+        elif tag == "nose_tip":
+            y += nose_l
+            z -= nose_b * 0.5
+        elif tag == "nose_wing_l":
+            x -= nose_w
+            y -= sneer_l * 0.005
+        elif tag == "nose_wing_r":
+            x += nose_w
+            y -= sneer_r * 0.005
+        elif tag == "cheek_l":
+            x -= cheek_w
+            y -= cheek_h
+        elif tag == "cheek_r":
+            x += cheek_w
+            y -= cheek_h
+        elif tag == "mouth_l":
+            x -= mouth_w + smile_l * 0.006 - pucker * 0.008
+            y += -smile_l * 0.007 + frown_l * 0.006 + jaw_open * 0.006
+            z -= pucker * 0.006
+        elif tag == "mouth_r":
+            x += mouth_w + smile_r * 0.006 - pucker * 0.008
+            y += -smile_r * 0.007 + frown_r * 0.006 + jaw_open * 0.006
+            z -= pucker * 0.006
+        elif tag == "lip_upper":
+            y -= lip_u
+            z -= lip_u + pucker * 0.005
+        elif tag == "lip_lower":
+            y += lip_l + jaw_open * 0.016
+            z -= lip_l + pucker * 0.005
+        elif tag == "jaw_l":
+            x -= jaw_w
+            y += jaw_open * 0.012
+        elif tag == "chin":
+            y += chin_l + jaw_open * 0.020
+            z -= chin_p
+        rx, ry, rz = _mat3_vec(rot, (x, y, z))
+        return (rx + tx, ry + ty, camera_distance + rz + tz)
+
+    base_pts = [_deform_named(tag, pt) for tag, pt in _CANONICAL_FACE_LANDMARKS_BASE]
+    if count <= len(base_pts):
+        return base_pts[:count]
+
+    out = list(base_pts)
+    n_base = len(base_pts)
+    idx = 0
+    while len(out) < count:
+        a = base_pts[idx % n_base]
+        b = base_pts[(idx + 3) % n_base]
+        alpha = 0.25 + 0.5 * ((idx // n_base) % 2)
+        out.append((
+            a[0] * (1.0 - alpha) + b[0] * alpha,
+            a[1] * (1.0 - alpha) + b[1] * alpha,
+            a[2] * (1.0 - alpha) + b[2] * alpha,
+        ))
+        idx += 1
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1323,11 +3416,394 @@ def head_morph_fit_is_win(
     )
 
 
+_FIT_IDENTITY_KEYS: tuple[str, ...] = (
+    "head_scale",
+    "jaw_width",
+    "cheekbone_width",
+    "cheekbone_height",
+    "chin_length",
+    "chin_protrusion",
+    "forehead_height",
+    "brow_ridge",
+    "eye_spacing",
+    "nose_length",
+    "nose_width",
+    "nose_bridge",
+    "lip_fullness_upper",
+    "lip_fullness_lower",
+    "mouth_width",
+)
+_FIT_EXPRESSION_KEYS: tuple[str, ...] = (
+    "browInnerUp",
+    "browDownLeft",
+    "browDownRight",
+    "mouthSmileLeft",
+    "mouthSmileRight",
+    "mouthFrownLeft",
+    "mouthFrownRight",
+    "mouthPucker",
+    "jawOpen",
+    "noseSneerLeft",
+    "noseSneerRight",
+    "eyeBlinkLeft",
+    "eyeBlinkRight",
+)
+_FIT_POSE_KEYS: tuple[str, ...] = (
+    "neck_yaw_deg",
+    "neck_pitch_deg",
+    "neck_roll_deg",
+    "jaw_open_deg",
+    "eye_yaw_deg",
+    "eye_pitch_deg",
+)
+_REGION_PRIOR_WEIGHTS: dict[str, float] = {
+    "craniofacial": 0.004,
+    "eyes_brows": 0.005,
+    "nose": 0.005,
+    "mouth_ears": 0.004,
+}
+
+
 class RattlePhotoFitter:
     """Clean-room pure-stdlib multi-stage photo-fit optimizer with optional Tier-1 backend hook."""
 
     def __init__(self, *, backend: PhotoFitBackend | None = None) -> None:
         self.backend = backend
+
+    def _fit_with_landmarks(
+        self,
+        *,
+        observations: Sequence[PhotoFitObservation],
+        image_sizes: Sequence[tuple[int, int]],
+        initial_morph: HeadMorphSliders,
+        stages: Sequence[PhotoFitStageConfig],
+        scenario: PhotoFitScenario,
+        max_iters: int,
+    ) -> tuple[list[HeadMorphSliders], list[PhotoFitStageResult], int, dict[str, Any]]:
+        """Multi-stage finite-difference Adam optimization minimizing 2D landmark reprojection + priors."""
+        n_obs = len(observations)
+        share_identity = scenario != PhotoFitScenario.INDEPENDENT_IMAGES
+
+        # Per-observation camera intrinsics and normalized landmark weights
+        obs_cams: list[tuple[float, float, float]] = []
+        obs_weights: list[list[float]] = []
+        for obs, (w, h) in zip(observations, image_sizes):
+            focal_mm = float(obs.focal_mm) if obs.focal_mm is not None else 50.0
+            focal_px = (focal_mm / 36.0) * float(w)
+            cx, cy = float(w) * 0.5, float(h) * 0.5
+            obs_cams.append((focal_px, cx, cy))
+            if obs.landmarks_2d:
+                sigmas = obs.landmark_sigmas if obs.landmark_sigmas else tuple(1.0 for _ in obs.landmarks_2d)
+                weights = normalize_landmark_weights(
+                    sigmas, obs.landmarks_2d, (float(w), float(h)), out_of_frame_zero=True, target_scale=1.0
+                )
+            else:
+                weights = []
+            obs_weights.append(weights)
+
+        # Mutable per-frame state dictionaries
+        shared_id = dict(initial_morph.identity)
+        frame_ids = [dict(initial_morph.identity) for _ in range(n_obs)]
+        frame_exprs = [dict(initial_morph.expression) for _ in range(n_obs)]
+        frame_poses = [dict(initial_morph.pose) for _ in range(n_obs)]
+        frame_trans = [list(initial_morph.translation) for _ in range(n_obs)]
+
+        def _build_morph(f_idx: int) -> HeadMorphSliders:
+            id_dict = shared_id if share_identity else frame_ids[f_idx]
+            return HeadMorphSliders(
+                identity=id_dict,
+                expression=frame_exprs[f_idx],
+                pose=frame_poses[f_idx],
+                translation=(frame_trans[f_idx][0], frame_trans[f_idx][1], frame_trans[f_idx][2]),
+            )
+
+        def _reproj_stats(indices: Sequence[int]) -> tuple[float, float]:
+            loss_sum = 0.0
+            px_sum = 0.0
+            count = 0
+            for f_idx in indices:
+                obs = observations[f_idx]
+                if not obs.landmarks_2d:
+                    continue
+                focal_px, cx, cy = obs_cams[f_idx]
+                m = _build_morph(f_idx)
+                lm3d = canonical_face_landmarks_3d(m, count=len(obs.landmarks_2d))
+                res = landmark_reprojection_loss(
+                    lm3d,
+                    obs.landmarks_2d,
+                    obs_weights[f_idx],
+                    focal_px,
+                    cx,
+                    cy,
+                    robustifier="l2",
+                    normalize_weights=True,
+                    return_metrics=True,
+                )
+                assert isinstance(res, tuple)
+                l_val, metrics_d = res
+                loss_sum += l_val
+                px_sum += metrics_d["mean_px"]
+                count += 1
+            if count == 0:
+                return 0.0, 0.0
+            return loss_sum / count, px_sum / count
+
+        def _prior_loss(indices: Sequence[int]) -> float:
+            id_reg = 0.0
+            if share_identity:
+                for spec in IDENTITY_SLIDER_SPECS:
+                    rw = _REGION_PRIOR_WEIGHTS.get(spec.group, 0.004)
+                    v = shared_id[spec.name]
+                    id_reg += rw * v * v
+            else:
+                for f_idx in indices:
+                    for spec in IDENTITY_SLIDER_SPECS:
+                        rw = _REGION_PRIOR_WEIGHTS.get(spec.group, 0.004)
+                        v = frame_ids[f_idx][spec.name]
+                        id_reg += rw * v * v
+                id_reg /= max(len(indices), 1)
+            expr_reg = 0.0
+            pose_reg = 0.0
+            for f_idx in indices:
+                expr_reg += 0.002 * sum(v * v for v in frame_exprs[f_idx].values())
+                pose_reg += 0.001 * sum((v / 45.0) ** 2 for v in frame_poses[f_idx].values())
+            expr_reg /= max(len(indices), 1)
+            pose_reg /= max(len(indices), 1)
+            return id_reg + expr_reg + pose_reg
+
+        def _temporal_loss(indices: Sequence[int], disabled_terms: Sequence[str]) -> float:
+            if len(indices) <= 1:
+                return 0.0
+            t_loss = 0.0
+            if "expression_temporal" not in disabled_terms:
+                e_seq = [[frame_exprs[f].get(k, 0.0) for k in _FIT_EXPRESSION_KEYS] for f in indices]
+                t_loss += 1e-6 * temporal_smoothness_loss(e_seq, order=1, fps=30.0)
+            if "pose_temporal" not in disabled_terms:
+                p_seq = [[frame_poses[f][k] / 45.0 for k in _FIT_POSE_KEYS] for f in indices]
+                t_loss += 1e-6 * temporal_smoothness_loss(p_seq, order=1, fps=30.0)
+            if "translation_temporal" not in disabled_terms:
+                tr_seq = [list(frame_trans[f]) for f in indices]
+                t_loss += 1e-5 * temporal_smoothness_loss(tr_seq, order=1, fps=30.0)
+            return t_loss
+
+        all_indices = list(range(n_obs))
+        init_reproj_loss, init_reproj_px = _reproj_stats(all_indices)
+
+        stage_results: list[PhotoFitStageResult] = []
+        total_steps = 0
+
+        for stage in stages:
+            # Select frame schedule via UniformFrameSampler / ChunkSampler for video
+            if scenario == PhotoFitScenario.SINGLE_PERSON_VIDEO and n_obs > 1:
+                if stage.chunk_size > 0:
+                    chunks = ChunkSampler(stage.chunk_size, stage.overlap).chunks(n_obs)
+                else:
+                    chunks = [UniformFrameSampler(max_frames=min(n_obs, 100)).sample(n_obs)]
+            else:
+                chunks = [all_indices]
+
+            stage_init_loss, _ = _reproj_stats(all_indices)
+            stage_init_loss += _prior_loss(all_indices) + _temporal_loss(all_indices, stage.disabled_terms)
+            steps_budget = max(4, min(stage.num_steps, max(4, max_iters)))
+            steps_run = 0
+            converged = False
+            last_lr = stage.peak_lr
+
+            for chunk_indices in chunks:
+                # Assemble trainable parameter descriptors: (kind, f_idx, key, scale, lo, hi)
+                params: list[tuple[str, int, str | int, float, float, float]] = []
+                if "translation" in stage.trainable_groups:
+                    for f_idx in chunk_indices:
+                        for axis in range(3):
+                            params.append(("trans", f_idx, axis, 0.10, -0.5, 0.5))
+                if "pose" in stage.trainable_groups:
+                    for f_idx in chunk_indices:
+                        for key in _FIT_POSE_KEYS:
+                            lo, hi = POSE_SLIDER_BOUNDS[key]
+                            params.append(("pose", f_idx, key, 25.0, lo, hi))
+                if "identity" in stage.trainable_groups:
+                    if share_identity:
+                        for key in _FIT_IDENTITY_KEYS:
+                            spec = IDENTITY_SLIDER_MAP[key]
+                            params.append(("id_shared", -1, key, 1.0, spec.min_value, spec.max_value))
+                    else:
+                        for f_idx in chunk_indices:
+                            for key in _FIT_IDENTITY_KEYS:
+                                spec = IDENTITY_SLIDER_MAP[key]
+                                params.append(("id_frame", f_idx, key, 1.0, spec.min_value, spec.max_value))
+                if "expression" in stage.trainable_groups:
+                    for f_idx in chunk_indices:
+                        for key in _FIT_EXPRESSION_KEYS:
+                            params.append(("expr", f_idx, key, 0.5, 0.0, 1.0))
+
+                if not params:
+                    continue
+
+                def _get_vec() -> list[float]:
+                    vals: list[float] = []
+                    for kind, f_idx, key, scale, _, _ in params:
+                        if kind == "trans":
+                            raw_v = frame_trans[f_idx][int(key)]
+                        elif kind == "pose":
+                            raw_v = frame_poses[f_idx][str(key)]
+                        elif kind == "id_shared":
+                            raw_v = shared_id[str(key)]
+                        elif kind == "id_frame":
+                            raw_v = frame_ids[f_idx][str(key)]
+                        else:
+                            raw_v = frame_exprs[f_idx].get(str(key), 0.0)
+                        vals.append(raw_v / scale)
+                    return vals
+
+                def _set_vec(u_vec: Sequence[float]) -> None:
+                    for (kind, f_idx, key, scale, lo, hi), u in zip(params, u_vec):
+                        v = _clamp(float(u) * scale, lo, hi)
+                        if kind == "trans":
+                            frame_trans[f_idx][int(key)] = v
+                        elif kind == "pose":
+                            frame_poses[f_idx][str(key)] = v
+                        elif kind == "id_shared":
+                            shared_id[str(key)] = v
+                        elif kind == "id_frame":
+                            frame_ids[f_idx][str(key)] = v
+                        else:
+                            if v > 1e-6:
+                                frame_exprs[f_idx][str(key)] = v
+                            else:
+                                frame_exprs[f_idx].pop(str(key), None)
+
+                def _chunk_obj() -> float:
+                    rl, _ = _reproj_stats(chunk_indices)
+                    return rl + _prior_loss(chunk_indices) + _temporal_loss(chunk_indices, stage.disabled_terms)
+
+                def _chunk_residuals() -> list[float]:
+                    res_vec: list[float] = []
+                    for f_idx in chunk_indices:
+                        obs = observations[f_idx]
+                        if not obs.landmarks_2d:
+                            continue
+                        focal_px, cx, cy = obs_cams[f_idx]
+                        m = _build_morph(f_idx)
+                        lm3d = canonical_face_landmarks_3d(m, count=len(obs.landmarks_2d))
+                        w_raw = obs_weights[f_idx]
+                        w_sum = sum(w_raw) if w_raw else float(len(obs.landmarks_2d))
+                        inv_w = 1.0 / max(w_sum, 1e-12)
+                        for idx_l, ((lx, ly, lz), (tx, ty)) in enumerate(zip(lm3d, obs.landmarks_2d)):
+                            z_safe = lz if abs(lz) > 1e-6 else (1e-6 if lz >= 0 else -1e-6)
+                            px = focal_px * (lx / z_safe) + cx
+                            py = focal_px * (ly / z_safe) + cy
+                            w_i = math.sqrt(max(w_raw[idx_l] if idx_l < len(w_raw) else 1.0, 0.0) * inv_w)
+                            res_vec.append((px - tx) * w_i)
+                            res_vec.append((py - ty) * w_i)
+                    # Light prior residuals keeping unobservable directions well-conditioned
+                    for kind, f_idx, key, scale, _, _ in params:
+                        if kind == "id_shared":
+                            res_vec.append(math.sqrt(_REGION_PRIOR_WEIGHTS.get(IDENTITY_SLIDER_MAP[str(key)].group, 0.004)) * shared_id[str(key)])
+                        elif kind == "id_frame":
+                            res_vec.append(math.sqrt(_REGION_PRIOR_WEIGHTS.get(IDENTITY_SLIDER_MAP[str(key)].group, 0.004)) * frame_ids[f_idx][str(key)])
+                        elif kind == "expr":
+                            res_vec.append(math.sqrt(0.002) * frame_exprs[f_idx].get(str(key), 0.0))
+                        elif kind == "pose":
+                            res_vec.append(math.sqrt(0.001) * (frame_poses[f_idx][str(key)] / 45.0))
+                    return res_vec
+
+                u_cur = _get_vec()
+                n_p = len(u_cur)
+                cur_obj = _chunk_obj()
+                best_u = list(u_cur)
+                best_obj = cur_obj
+                stagnant = 0
+                fd_h = 1e-3
+                lm_gamma = 1e-2
+
+                for step in range(steps_budget):
+                    steps_run += 1
+                    total_steps += 1
+                    lr_sched = warmup_cosine_lr(
+                        step, steps_budget, peak_lr=stage.peak_lr, end_lr=stage.end_lr
+                    )
+                    last_lr = lr_sched
+
+                    r0 = _chunk_residuals()
+                    n_r = len(r0)
+                    if n_r == 0:
+                        break
+                    # Build Jacobian J (n_r x n_p) via central finite differences
+                    j_cols: list[list[float]] = []
+                    for idx_p in range(n_p):
+                        u_orig = u_cur[idx_p]
+                        u_cur[idx_p] = u_orig + fd_h
+                        _set_vec(u_cur)
+                        r_plus = _chunk_residuals()
+                        u_cur[idx_p] = u_orig - fd_h
+                        _set_vec(u_cur)
+                        r_minus = _chunk_residuals()
+                        u_cur[idx_p] = u_orig
+                        inv_2h = 1.0 / (2.0 * fd_h)
+                        j_cols.append([(rp - rm) * inv_2h for rp, rm in zip(r_plus, r_minus)])
+                    _set_vec(u_cur)
+
+                    j_mat = [[j_cols[c][r] for c in range(n_p)] for r in range(n_r)]
+                    neg_r0 = [-v for v in r0]
+                    step_du = regularized_least_squares(j_mat, neg_r0, gamma=lm_gamma)
+
+                    # Backtracking line search picking the best descent step
+                    best_trial_obj = cur_obj
+                    best_trial_u: list[float] | None = None
+                    for alpha in (1.0, 0.5, 0.25, 0.1):
+                        trial_u = [u_cur[i] + alpha * step_du[i] for i in range(n_p)]
+                        _set_vec(trial_u)
+                        trial_obj = _chunk_obj()
+                        if trial_obj < best_trial_obj:
+                            best_trial_obj = trial_obj
+                            best_trial_u = _get_vec()
+                    if best_trial_u is not None:
+                        u_cur = best_trial_u
+                        cur_obj = best_trial_obj
+                        _set_vec(u_cur)
+                        lm_gamma = max(1e-5, lm_gamma * 0.5)
+                    else:
+                        _set_vec(u_cur)
+                        lm_gamma = min(10.0, lm_gamma * 5.0)
+
+                    if cur_obj + stage.min_delta < best_obj:
+                        best_obj = cur_obj
+                        best_u = list(u_cur)
+                        stagnant = 0
+                    else:
+                        stagnant += 1
+                        if stage.early_stopping and stagnant >= stage.patience:
+                            converged = True
+                            break
+
+                _set_vec(best_u)
+
+            stage_final_loss, _ = _reproj_stats(all_indices)
+            stage_final_loss += _prior_loss(all_indices) + _temporal_loss(all_indices, stage.disabled_terms)
+            stage_results.append(
+                PhotoFitStageResult(
+                    stage_name=stage.name,
+                    steps_executed=steps_run,
+                    initial_loss=round(stage_init_loss, 6),
+                    final_loss=round(stage_final_loss, 6),
+                    converged=converged,
+                    trainable_groups=list(stage.trainable_groups),
+                    disabled_terms=list(stage.disabled_terms),
+                    final_lr=round(last_lr, 6),
+                )
+            )
+
+        final_reproj_loss, final_reproj_px = _reproj_stats(all_indices)
+        final_temporal = _temporal_loss(all_indices, ()) if n_obs > 1 else 0.0
+        final_morphs = [_build_morph(i) for i in range(n_obs)]
+        lm_metrics: dict[str, Any] = {
+            "initial_reprojection_px": round(init_reproj_px, 4),
+            "final_reprojection_px": round(final_reproj_px, 4),
+            "reprojection_loss_initial": round(init_reproj_loss, 6),
+            "reprojection_loss_final": round(final_reproj_loss, 6),
+            "temporal_loss": round(final_temporal, 6),
+        }
+        return final_morphs, stage_results, total_steps, lm_metrics
 
     def fit(self, request: PhotoFitRequest) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -1346,9 +3822,11 @@ class RattlePhotoFitter:
 
         # Validate PNG readability up front (fail closed on corrupt images)
         obs_hashes: dict[str, str] = {}
+        image_sizes: list[tuple[int, int]] = []
         for p in image_paths:
             raw = p.read_bytes()
-            decode_png_rgba(raw)
+            img_w, img_h, _ = decode_png_rgba(raw)
+            image_sizes.append((img_w, img_h))
             obs_hashes[p.name] = sha256_bytes(raw)
 
         # Stage 1: coarse initialization via optional Tier-1 backend or Tier-0 reference inversion
@@ -1368,78 +3846,90 @@ class RattlePhotoFitter:
             dna = matched_dna
             morph = head_morph_from_dna(dna)
 
-        # Compute deterministic multi-stage loss refinement over identity/expression sliders
-        # using skin Lab delta-E + silhouette IoU + landmark/prior regularization.
         ref_skin_hex = str(match_report.get("extracted_skin_hex", dna.skin_hex))
         base_iou = float(match_report.get("silhouette_iou", 0.0))
         base_de = float(match_report.get("palette_delta_e", 0.0))
-
-        # Regularized objective: lower is better
-        def _objective(cand_morph: HeadMorphSliders, iou_val: float, de_val: float) -> float:
-            reg = 0.002 * sum(v * v for v in cand_morph.identity.values())
-            expr_reg = 0.001 * sum(v * v for v in cand_morph.expression.values())
-            return (1.0 - iou_val) + 0.02 * de_val + reg + expr_reg
-
         cur_iou = base_iou
         cur_de = base_de
-        cur_loss = _objective(morph, cur_iou, cur_de)
-        stage_results: list[PhotoFitStageResult] = []
-        total_steps = 0
 
-        for stage in stages:
-            stage_init_loss = cur_loss
-            steps_run = 0
-            stagnant = 0
-            converged = False
-            last_lr = stage.peak_lr
-            # Bounded coordinate refinement on allowed trainable groups
-            probe_sliders: list[str] = []
-            if "identity" in stage.trainable_groups:
-                probe_sliders.extend(["jaw_width", "cheekbone_width", "chin_length", "nose_width"])
-            steps_budget = min(stage.num_steps, max(2, request.max_iters))
-            for step in range(steps_budget):
-                steps_run += 1
-                total_steps += 1
-                last_lr = warmup_cosine_lr(step, steps_budget, peak_lr=stage.peak_lr, end_lr=stage.end_lr)
-                improved = False
-                if probe_sliders:
-                    slider_name = probe_sliders[step % len(probe_sliders)]
-                    step_sigma = min(0.35, max(0.05, last_lr * 4.0))
-                    # Shrink extreme sigma gently toward prior when loss improves
-                    cur_v = morph.identity[slider_name]
-                    if abs(cur_v) > 0.05:
-                        trial_id = dict(morph.identity)
-                        trial_id[slider_name] = cur_v - math.copysign(min(abs(cur_v), step_sigma), cur_v)
-                        trial_m = HeadMorphSliders(
-                            identity=trial_id,
-                            expression=morph.expression,
-                            pose=morph.pose,
-                            translation=morph.translation,
-                        )
-                        trial_loss = _objective(trial_m, cur_iou, cur_de)
-                        if trial_loss + stage.min_delta < cur_loss:
-                            morph = trial_m
-                            cur_loss = trial_loss
-                            improved = True
-                if improved:
-                    stagnant = 0
-                else:
-                    stagnant += 1
-                    if stage.early_stopping and stagnant >= stage.patience:
-                        converged = True
-                        break
-            stage_results.append(
-                PhotoFitStageResult(
-                    stage_name=stage.name,
-                    steps_executed=steps_run,
-                    initial_loss=round(stage_init_loss, 6),
-                    final_loss=round(cur_loss, 6),
-                    converged=converged,
-                    trainable_groups=list(stage.trainable_groups),
-                    disabled_terms=list(stage.disabled_terms),
-                    final_lr=round(last_lr, 6),
-                )
+        has_landmarks = any(bool(obs.landmarks_2d) for obs in request.observations)
+        per_frame_morphs: list[HeadMorphSliders] | None = None
+        lm_extra_metrics: dict[str, Any] = {}
+
+        if has_landmarks:
+            per_frame_morphs, stage_results, total_steps, lm_extra_metrics = self._fit_with_landmarks(
+                observations=request.observations,
+                image_sizes=image_sizes,
+                initial_morph=morph,
+                stages=stages,
+                scenario=request.scenario,
+                max_iters=request.max_iters,
             )
+            morph = per_frame_morphs[0]
+        else:
+            # Tier-0 fallback: deterministic multi-stage loss refinement over identity/expression sliders
+            # using skin Lab delta-E + silhouette IoU + prior regularization.
+            def _objective(cand_morph: HeadMorphSliders, iou_val: float, de_val: float) -> float:
+                reg = 0.002 * sum(v * v for v in cand_morph.identity.values())
+                expr_reg = 0.001 * sum(v * v for v in cand_morph.expression.values())
+                return (1.0 - iou_val) + 0.02 * de_val + reg + expr_reg
+
+            cur_loss = _objective(morph, cur_iou, cur_de)
+            stage_results = []
+            total_steps = 0
+
+            for stage in stages:
+                stage_init_loss = cur_loss
+                steps_run = 0
+                stagnant = 0
+                converged = False
+                last_lr = stage.peak_lr
+                probe_sliders: list[str] = []
+                if "identity" in stage.trainable_groups:
+                    probe_sliders.extend(["jaw_width", "cheekbone_width", "chin_length", "nose_width"])
+                steps_budget = min(stage.num_steps, max(2, request.max_iters))
+                for step in range(steps_budget):
+                    steps_run += 1
+                    total_steps += 1
+                    last_lr = warmup_cosine_lr(step, steps_budget, peak_lr=stage.peak_lr, end_lr=stage.end_lr)
+                    improved = False
+                    if probe_sliders:
+                        slider_name = probe_sliders[step % len(probe_sliders)]
+                        step_sigma = min(0.35, max(0.05, last_lr * 4.0))
+                        cur_v = morph.identity[slider_name]
+                        if abs(cur_v) > 0.05:
+                            trial_id = dict(morph.identity)
+                            trial_id[slider_name] = cur_v - math.copysign(min(abs(cur_v), step_sigma), cur_v)
+                            trial_m = HeadMorphSliders(
+                                identity=trial_id,
+                                expression=morph.expression,
+                                pose=morph.pose,
+                                translation=morph.translation,
+                            )
+                            trial_loss = _objective(trial_m, cur_iou, cur_de)
+                            if trial_loss + stage.min_delta < cur_loss:
+                                morph = trial_m
+                                cur_loss = trial_loss
+                                improved = True
+                    if improved:
+                        stagnant = 0
+                    else:
+                        stagnant += 1
+                        if stage.early_stopping and stagnant >= stage.patience:
+                            converged = True
+                            break
+                stage_results.append(
+                    PhotoFitStageResult(
+                        stage_name=stage.name,
+                        steps_executed=steps_run,
+                        initial_loss=round(stage_init_loss, 6),
+                        final_loss=round(cur_loss, 6),
+                        converged=converged,
+                        trainable_groups=list(stage.trainable_groups),
+                        disabled_terms=list(stage.disabled_terms),
+                        final_lr=round(last_lr, 6),
+                    )
+                )
 
         fitted_dna = apply_head_morph_to_dna(dna, morph)
         openxr = morph.openxr_weights()
@@ -1460,6 +3950,14 @@ class RattlePhotoFitter:
         }
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        receipt_metrics: dict[str, Any] = {
+            "palette_delta_e": round(cur_de, 4),
+            "silhouette_iou": round(cur_iou, 4),
+            "landmark_rmse_iod": match_report.get("landmark_rmse_iod"),
+            "total_steps": total_steps,
+            "stages_executed": len(stage_results),
+            **lm_extra_metrics,
+        }
         receipt = build_head_morph_receipt(
             {
                 "mode": "photo_fit",
@@ -1469,13 +3967,7 @@ class RattlePhotoFitter:
                 "morph_hash": morph.morph_hash,
                 "character_id": fitted_dna.character_id,
                 "sharing": sharing,
-                "metrics": {
-                    "palette_delta_e": round(cur_de, 4),
-                    "silhouette_iou": round(cur_iou, 4),
-                    "landmark_rmse_iod": match_report.get("landmark_rmse_iod"),
-                    "total_steps": total_steps,
-                    "stages_executed": len(stage_results),
-                },
+                "metrics": receipt_metrics,
             },
             signing_key=request.signing_key,
         )
@@ -1488,7 +3980,7 @@ class RattlePhotoFitter:
             sliders_in_bounds=sliders_ok,
             receipt_verified=receipt_ok,
         )
-        return {
+        out: dict[str, Any] = {
             "tool": "rattle-head-morph",
             "mode": "photo_fit",
             "verdict": "win" if win else "rejected",
@@ -1500,13 +3992,9 @@ class RattlePhotoFitter:
             "openxr_weights": openxr,
             "stage_results": [sr.to_dict() for sr in stage_results],
             "metrics": {
-                "palette_delta_e": round(cur_de, 4),
-                "silhouette_iou": round(cur_iou, 4),
-                "landmark_rmse_iod": match_report.get("landmark_rmse_iod"),
+                **receipt_metrics,
                 "extracted_skin_hex": ref_skin_hex,
                 "matched_skin_hex": fitted_dna.skin_hex,
-                "total_steps": total_steps,
-                "stages_executed": len(stage_results),
                 "elapsed_ms": elapsed_ms,
             },
             "attribution": UPSTREAM_ATTRIBUTION,
@@ -1514,6 +4002,9 @@ class RattlePhotoFitter:
             "receipt_errors": receipt_errs,
             "receipt": receipt,
         }
+        if per_frame_morphs is not None and len(per_frame_morphs) > 1:
+            out["per_frame_morphs"] = [m.to_dict() for m in per_frame_morphs]
+        return out
 
 
 # ---------------------------------------------------------------------------

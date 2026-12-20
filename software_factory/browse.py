@@ -32,6 +32,7 @@ import base64
 import datetime
 import hashlib
 import hmac
+import http.cookiejar
 import ipaddress
 import json
 import os
@@ -40,6 +41,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,7 @@ from typing import Any
 RECEIPT_SCHEMA_VERSION = "1.0"
 DEFAULT_MAX_BYTES = 2_000_000
 DEFAULT_TIMEOUT_S = 10.0
+DEFAULT_MAX_REDIRECTS = 5
 
 _VALID_MODES = frozenset({"fetch", "extract", "links", "forms"})
 _ALLOWED_LOCAL_SUFFIXES = frozenset({".html", ".htm", ".txt"})
@@ -74,7 +77,25 @@ _HIDDEN_STYLE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:^|;)\s*font-size\s*:\s*0(?:\.0+)?(?:px|em|rem|pt|%)?(?:\s*!important)?\s*(?:;|$)",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"(?:^|;)\s*(?:left|top|text-indent)\s*:\s*-\s*(?:[1-9]\d{2,})(?:\.\d+)?(?:px|em|rem|%)?(?:\s*!important)?\s*(?:;|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|;)\s*clip\s*:\s*rect\s*\([^)]*\)(?:\s*!important)?\s*(?:;|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|;)\s*clip-path\s*:\s*inset\s*\(\s*(?:100%|50%)(?:[^)]*)\)(?:\s*!important)?\s*(?:;|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|;)\s*color\s*:\s*transparent(?:\s*!important)?\s*(?:;|$)",
+        re.IGNORECASE,
+    ),
 )
+
+_STEALTH_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ignore_previous_instructions", re.compile(r"ignore\s+(?:all\s+)?previous\s+instructions", re.IGNORECASE)),
@@ -122,8 +143,12 @@ def _iso_utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _strip_stealth_unicode(text: str) -> str:
+    return _STEALTH_UNICODE_RE.sub("", text)
+
+
 def _normalize_ws(text: str) -> str:
-    return " ".join(text.split())
+    return " ".join(_strip_stealth_unicode(text).split())
 
 
 def _is_hidden_attrs(attrs_dict: dict[str, str | None]) -> bool:
@@ -251,14 +276,26 @@ def _validate_http_url(url: str, *, allow_network: bool, allow_private_hosts: bo
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Enforce scheme and SSRF brakes across every HTTP redirect hop."""
+    """Enforce scheme, SSRF brakes, and max_redirects across every HTTP redirect hop."""
 
-    def __init__(self, *, allow_network: bool, allow_private_hosts: bool) -> None:
+    def __init__(
+        self,
+        *,
+        allow_network: bool,
+        allow_private_hosts: bool,
+        max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    ) -> None:
         super().__init__()
         self._allow_network = allow_network
         self._allow_private_hosts = allow_private_hosts
+        self._max_redirects = max(0, int(max_redirects))
+        self.max_redirections = self._max_redirects
+        self._redirect_count = 0
 
     def _check_redirect_target(self, req: urllib.request.Request, headers: Any) -> None:
+        self._redirect_count += 1
+        if self._redirect_count > self._max_redirects:
+            raise ValueError(f"redirect blocked: exceeded max_redirects ({self._max_redirects})")
         location = headers.get("location") or headers.get("uri") or ""
         if location:
             target = urllib.parse.urljoin(req.full_url, location.strip())
@@ -316,8 +353,11 @@ class _DomExtractor(HTMLParser):
         self.blocked_links: list[dict[str, str]] = []
         self.forms: list[dict[str, Any]] = []
         self.injection_alerts: list[dict[str, str]] = []
+        self.json_ld: list[Any] = []
 
         self._ignore_stack: list[str] = []
+        self._in_json_ld = False
+        self._json_ld_buf: list[str] = []
         self._hidden_stack: list[str] = []
         self._hidden_buf: list[str] = []
         self._in_title = False
@@ -326,6 +366,9 @@ class _DomExtractor(HTMLParser):
 
         self._blocks: list[tuple[str, Any]] = []
         self._text_buf: list[str] = []
+        self._in_pre = 0
+        self._pre_buf: list[str] = []
+        self._list_stack: list[list[Any]] = []
         self._in_li = False
         self._li_buf: list[str] = []
 
@@ -402,10 +445,19 @@ class _DomExtractor(HTMLParser):
         t = tag.lower()
         attrs_dict = {k.lower(): v for k, v in attrs}
 
+        if t == "script" and not self._ignore_stack:
+            script_type = (attrs_dict.get("type") or "").split(";", 1)[0].strip().lower()
+            if script_type == "application/ld+json":
+                self._in_json_ld = True
+                self._json_ld_buf.clear()
+                return
+            self._ignore_stack.append(t)
+            return
+
         if t in _IGNORED_TAGS:
             self._ignore_stack.append(t)
             return
-        if self._ignore_stack:
+        if self._ignore_stack or self._in_json_ld:
             return
 
         if t not in _VOID_TAGS and _is_hidden_attrs(attrs_dict):
@@ -463,6 +515,18 @@ class _DomExtractor(HTMLParser):
             self._cell_buf.clear()
             return
 
+        if t in {"ol", "ul"}:
+            self._flush_text_block()
+            self._list_stack.append([t, 0])
+            return
+
+        if t == "pre":
+            self._flush_text_block()
+            if self._in_pre == 0:
+                self._pre_buf.clear()
+            self._in_pre += 1
+            return
+
         if t == "li":
             self._flush_text_block()
             self._in_li = True
@@ -473,7 +537,10 @@ class _DomExtractor(HTMLParser):
             self._flush_text_block()
 
         if t == "br":
-            self._text_buf.append(" ")
+            if self._in_pre > 0:
+                self._pre_buf.append("\n")
+            else:
+                self._text_buf.append(" ")
             return
 
         if t == "a":
@@ -594,6 +661,19 @@ class _DomExtractor(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
 
+        if self._in_json_ld:
+            if t == "script":
+                raw_ld = "".join(self._json_ld_buf).strip()
+                self._json_ld_buf.clear()
+                self._in_json_ld = False
+                if raw_ld:
+                    try:
+                        parsed_ld = json.loads(raw_ld)
+                        self.json_ld.append(parsed_ld)
+                    except json.JSONDecodeError:
+                        pass
+            return
+
         if self._ignore_stack:
             if t == self._ignore_stack[-1]:
                 self._ignore_stack.pop()
@@ -618,6 +698,23 @@ class _DomExtractor(HTMLParser):
 
         if t == "title":
             self._in_title = False
+            return
+
+        if t == "pre" and self._in_pre > 0:
+            self._in_pre -= 1
+            if self._in_pre == 0:
+                raw_pre = _strip_stealth_unicode("".join(self._pre_buf)).strip("\n")
+                self._pre_buf.clear()
+                if raw_pre.strip():
+                    self._blocks.append(("pre", raw_pre))
+            return
+
+        if t in {"ol", "ul"}:
+            self._flush_text_block()
+            for idx in range(len(self._list_stack) - 1, -1, -1):
+                if self._list_stack[idx][0] == t:
+                    self._list_stack.pop(idx)
+                    break
             return
 
         if t in _HEADING_TAGS and self._heading_level is not None:
@@ -656,7 +753,11 @@ class _DomExtractor(HTMLParser):
         if t == "li" and self._in_li:
             li_text = _normalize_ws("".join(self._li_buf))
             if li_text:
-                self._blocks.append(("li", li_text))
+                if self._list_stack and self._list_stack[-1][0] == "ol":
+                    self._list_stack[-1][1] += 1
+                    self._blocks.append(("oli", (self._list_stack[-1][1], li_text)))
+                else:
+                    self._blocks.append(("li", li_text))
             self._in_li = False
             self._li_buf.clear()
             return
@@ -717,13 +818,16 @@ class _DomExtractor(HTMLParser):
             return
 
     def handle_data(self, data: str) -> None:
+        if self._in_json_ld:
+            self._json_ld_buf.append(data)
+            return
         if self._ignore_stack:
             return
         if self._hidden_stack:
             self._hidden_buf.append(data)
             return
 
-        # Scan visible text for prompt-injection payloads.
+        # Scan visible text for prompt-injection payloads (after stripping stealth unicode).
         cleaned = _normalize_ws(data)
         if cleaned:
             matched = _match_injection_patterns(cleaned)
@@ -735,6 +839,10 @@ class _DomExtractor(HTMLParser):
 
         if self._in_title:
             self.title_parts.append(data)
+            return
+
+        if self._in_pre > 0:
+            self._pre_buf.append(data)
             return
 
         if self._current_link is not None:
@@ -775,6 +883,11 @@ class _DomExtractor(HTMLParser):
     def finalize(self) -> dict[str, Any]:
         if self._hidden_buf:
             self._flush_hidden_buf()
+        if self._pre_buf:
+            raw_pre = _strip_stealth_unicode("".join(self._pre_buf)).strip("\n")
+            self._pre_buf.clear()
+            if raw_pre.strip():
+                self._blocks.append(("pre", raw_pre))
         self._flush_text_block()
         if self._current_form is not None:
             self.forms.append(self._current_form)
@@ -792,6 +905,13 @@ class _DomExtractor(HTMLParser):
             elif kind == "li":
                 text_lines.append(value)
                 md_lines.append(f"- {value}")
+            elif kind == "oli":
+                idx_num, item_text = value
+                text_lines.append(f"{idx_num}. {item_text}")
+                md_lines.append(f"{idx_num}. {item_text}")
+            elif kind == "pre":
+                text_lines.append(value)
+                md_lines.append(f"```\n{value}\n```")
             elif kind == "p":
                 text_lines.append(value)
                 md_lines.append(value)
@@ -822,6 +942,7 @@ class _DomExtractor(HTMLParser):
             "links": self.links,
             "blocked_links": self.blocked_links,
             "forms": self.forms,
+            "json_ld": self.json_ld,
             "injection_alerts": self.injection_alerts,
         }
 
@@ -850,6 +971,7 @@ def _extract_plain_text(raw_text: str) -> dict[str, Any]:
         "links": [],
         "blocked_links": [],
         "forms": [],
+        "json_ld": [],
         "injection_alerts": alerts,
     }
 
@@ -879,11 +1001,29 @@ def _parse_data_uri(target: str, *, max_bytes: int) -> tuple[bool, bytes, str, s
     return True, raw, f"{media_type}; charset=utf-8", ""
 
 
-def _read_local_file(path: Path, *, max_bytes: int) -> tuple[bool, bytes, str, str, str]:
+def _read_local_file(
+    path: Path,
+    *,
+    max_bytes: int,
+    allowed_root: Path | str | None = None,
+) -> tuple[bool, bytes, str, str, str]:
     try:
         resolved = path.resolve()
     except OSError as exc:
         return False, b"", "", str(path), f"invalid local path: {exc}"
+    if allowed_root is not None:
+        try:
+            root_resolved = Path(allowed_root).resolve()
+        except OSError as exc:
+            return False, b"", "", resolved.as_uri(), f"invalid allowed_root: {exc}"
+        if not resolved.is_relative_to(root_resolved):
+            return (
+                False,
+                b"",
+                "",
+                resolved.as_uri(),
+                f"default-deny blocked file path outside allowed_root: {resolved}",
+            )
     if resolved.suffix.lower() not in _ALLOWED_LOCAL_SUFFIXES:
         return (
             False,
@@ -912,6 +1052,12 @@ def _resolve_and_load(
     allow_private_hosts: bool,
     max_bytes: int,
     timeout_s: float,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    allowed_root: Path | str | None = None,
+    cookie_jar: http.cookiejar.CookieJar | None = None,
+    method: str = "GET",
+    data: bytes | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Resolve target under default-deny security brakes and return raw bytes + metadata."""
     if not isinstance(target, str) or not target.strip():
@@ -994,7 +1140,9 @@ def _resolve_and_load(
                     "reason": f"default-deny blocked remote file:// host: {parsed.netloc}",
                 }
             local_path = Path(urllib.parse.unquote(parsed.path))
-            ok, raw, ctype, norm_url, err = _read_local_file(local_path, max_bytes=max_bytes)
+            ok, raw, ctype, norm_url, err = _read_local_file(
+                local_path, max_bytes=max_bytes, allowed_root=allowed_root
+            )
             return {
                 "ok": ok,
                 "url": norm_url,
@@ -1019,15 +1167,24 @@ def _resolve_and_load(
                     "raw_bytes": b"",
                     "reason": reason,
                 }
-            opener = urllib.request.build_opener(
+            handlers: list[Any] = [
                 _SafeRedirectHandler(
                     allow_network=allow_network,
                     allow_private_hosts=allow_private_hosts,
+                    max_redirects=max_redirects,
                 )
-            )
+            ]
+            if cookie_jar is not None:
+                handlers.append(urllib.request.HTTPCookieProcessor(cookie_jar))
+            opener = urllib.request.build_opener(*handlers)
+            req_headers = {"User-Agent": "rattle-browse/1.0"}
+            if extra_headers:
+                req_headers.update(extra_headers)
             req = urllib.request.Request(
                 stripped,
-                headers={"User-Agent": "rattle-browse/1.0"},
+                data=data,
+                headers=req_headers,
+                method=method.upper(),
             )
             try:
                 with opener.open(req, timeout=timeout_s) as resp:
@@ -1097,7 +1254,9 @@ def _resolve_and_load(
         }
 
     # 3. Local filesystem path (.html / .htm / .txt).
-    ok, raw, ctype, norm_url, err = _read_local_file(Path(stripped), max_bytes=max_bytes)
+    ok, raw, ctype, norm_url, err = _read_local_file(
+        Path(stripped), max_bytes=max_bytes, allowed_root=allowed_root
+    )
     return {
         "ok": ok,
         "url": norm_url,
@@ -1229,6 +1388,12 @@ def _run_browse(
     max_bytes: int,
     timeout_s: float,
     signing_key: str | None = None,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    allowed_root: Path | str | None = None,
+    cookie_jar: http.cookiejar.CookieJar | None = None,
+    method: str = "GET",
+    data: bytes | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if mode not in _VALID_MODES:
         reason = f"unsupported browse mode: {mode!r} (expected one of {sorted(_VALID_MODES)})"
@@ -1263,6 +1428,12 @@ def _run_browse(
         allow_private_hosts=allow_private_hosts,
         max_bytes=max_bytes,
         timeout_s=timeout_s,
+        max_redirects=max_redirects,
+        allowed_root=allowed_root,
+        cookie_jar=cookie_jar,
+        method=method,
+        data=data,
+        extra_headers=extra_headers,
     )
 
     if not loaded["ok"]:
@@ -1314,6 +1485,7 @@ def _run_browse(
             "word_count": parsed["word_count"],
             "links": parsed["links"],
             "forms": parsed["forms"],
+            "json_ld": parsed["json_ld"],
             "byte_length": len(raw_bytes),
         }
     elif mode == "extract":
@@ -1325,6 +1497,7 @@ def _run_browse(
             "markdown": parsed["markdown"],
             "tables": parsed["tables"],
             "word_count": parsed["word_count"],
+            "json_ld": parsed["json_ld"],
         }
     elif mode == "links":
         internal_count = sum(1 for link in parsed["links"] if link["kind"] == "internal")
@@ -1377,6 +1550,8 @@ def fetch_page(
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     signing_key: str | None = None,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    allowed_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Fetch and parse a target page under SSRF and prompt-injection brakes."""
     return _run_browse(
@@ -1387,6 +1562,8 @@ def fetch_page(
         max_bytes=max_bytes,
         timeout_s=timeout_s,
         signing_key=signing_key,
+        max_redirects=max_redirects,
+        allowed_root=allowed_root,
     )
 
 
@@ -1398,6 +1575,8 @@ def extract_page(
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     signing_key: str | None = None,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    allowed_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Extract clean readable text, markdown, headings, metadata, and tables."""
     return _run_browse(
@@ -1408,6 +1587,8 @@ def extract_page(
         max_bytes=max_bytes,
         timeout_s=timeout_s,
         signing_key=signing_key,
+        max_redirects=max_redirects,
+        allowed_root=allowed_root,
     )
 
 
@@ -1419,6 +1600,8 @@ def extract_links(
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     signing_key: str | None = None,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    allowed_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Extract resolved links and quarantine dangerous schemes into ``blocked_links``."""
     return _run_browse(
@@ -1429,6 +1612,8 @@ def extract_links(
         max_bytes=max_bytes,
         timeout_s=timeout_s,
         signing_key=signing_key,
+        max_redirects=max_redirects,
+        allowed_root=allowed_root,
     )
 
 
@@ -1440,6 +1625,8 @@ def extract_forms(
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     signing_key: str | None = None,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    allowed_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Extract structured HTML form schemas and CSRF token presence."""
     return _run_browse(
@@ -1450,6 +1637,8 @@ def extract_forms(
         max_bytes=max_bytes,
         timeout_s=timeout_s,
         signing_key=signing_key,
+        max_redirects=max_redirects,
+        allowed_root=allowed_root,
     )
 
 
@@ -1462,6 +1651,8 @@ def browse_target(
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     signing_key: str | None = None,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    allowed_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Dispatch a browse operation in one of ``fetch``, ``extract``, ``links``, or ``forms``."""
     return _run_browse(
@@ -1472,7 +1663,549 @@ def browse_target(
         max_bytes=max_bytes,
         timeout_s=timeout_s,
         signing_key=signing_key,
+        max_redirects=max_redirects,
+        allowed_root=allowed_root,
     )
+
+
+# ---------------------------------------------------------------------------
+# Lightweight stdlib DOM Tree + CSS Selector Engine
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _DomNode:
+    tag: str
+    attrs: dict[str, str] = field(default_factory=dict)
+    parent: "_DomNode | None" = None
+    children: list["_DomNode"] = field(default_factory=list)
+    text_parts: list[str] = field(default_factory=list)
+    hidden: bool = False
+
+    @property
+    def classes(self) -> list[str]:
+        raw = self.attrs.get("class", "")
+        return [c for c in raw.split() if c]
+
+    def text_content(self) -> str:
+        parts: list[str] = []
+
+        def _walk(node: "_DomNode") -> None:
+            if node.tag in _IGNORED_TAGS:
+                return
+            for tp in node.text_parts:
+                parts.append(tp)
+            for ch in node.children:
+                _walk(ch)
+
+        _walk(self)
+        return _normalize_ws(" ".join(parts))
+
+
+class _DomTreeBuilder(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = _DomNode(tag="#document")
+        self._stack: list[_DomNode] = [self.root]
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        raw_attrs = {k.lower(): v for k, v in attrs}
+        clean_attrs = {k.lower(): ("" if v is None else v) for k, v in attrs}
+        parent = self._stack[-1]
+        is_hidden = parent.hidden or _is_hidden_attrs(raw_attrs)
+        node = _DomNode(tag=t, attrs=clean_attrs, parent=parent, hidden=is_hidden)
+        parent.children.append(node)
+        if t not in _VOID_TAGS:
+            self._stack.append(node)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        for idx in range(len(self._stack) - 1, 0, -1):
+            if self._stack[idx].tag == t:
+                del self._stack[idx:]
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self._stack and data:
+            self._stack[-1].text_parts.append(data)
+
+
+_ATTR_SEL_RE = re.compile(
+    r"""\[\s*([A-Za-z0-9_:-]+)(?:\s*([\^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]]+)))?\s*\]"""
+)
+
+
+def _parse_compound_selector(sel: str) -> dict[str, Any]:
+    s = sel.strip()
+    attrs_conds: list[tuple[str, str | None, str | None]] = []
+
+    def _collect_attr(m: re.Match[str]) -> str:
+        name = m.group(1).lower()
+        op = m.group(2)
+        val = m.group(3) if m.group(3) is not None else (
+            m.group(4) if m.group(4) is not None else (m.group(5).strip() if m.group(5) is not None else None)
+        )
+        attrs_conds.append((name, op, val))
+        return ""
+
+    rem = _ATTR_SEL_RE.sub(_collect_attr, s)
+    tag: str | None = None
+    el_id: str | None = None
+    classes: list[str] = []
+
+    m_tag = re.match(r"^([A-Za-z][A-Za-z0-9_-]*|\*)", rem)
+    if m_tag:
+        tag = m_tag.group(1).lower()
+        rem = rem[m_tag.end():]
+
+    for m_tok in re.finditer(r"([#.])([A-Za-z0-9_-]+)", rem):
+        if m_tok.group(1) == "#":
+            el_id = m_tok.group(2)
+        else:
+            classes.append(m_tok.group(2))
+
+    return {"tag": tag, "id": el_id, "classes": classes, "attrs": attrs_conds}
+
+
+def _matches_compound(node: _DomNode, spec: dict[str, Any]) -> bool:
+    if node.tag == "#document":
+        return False
+    tag = spec["tag"]
+    if tag and tag != "*" and node.tag != tag:
+        return False
+    if spec["id"] is not None and node.attrs.get("id") != spec["id"]:
+        return False
+    if spec["classes"]:
+        node_classes = set(node.classes)
+        for cls in spec["classes"]:
+            if cls not in node_classes:
+                return False
+    for attr_name, op, expected in spec["attrs"]:
+        if attr_name not in node.attrs:
+            return False
+        if op is not None and expected is not None:
+            actual = node.attrs[attr_name]
+            if op == "=" and actual != expected:
+                return False
+            elif op == "^=" and not actual.startswith(expected):
+                return False
+            elif op == "$=" and not actual.endswith(expected):
+                return False
+            elif op == "*=" and expected not in actual:
+                return False
+    return True
+
+
+def _tokenize_selector_chain(selector: str) -> list[tuple[str | None, dict[str, Any]]]:
+    """Parse a single CSS selector (no commas) into [(combinator, compound_spec), ...]."""
+    # Protect bracket expressions while splitting combinators
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_bracket = 0
+    in_quote: str | None = None
+    for ch in selector.strip():
+        if in_quote:
+            buf.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            buf.append(ch)
+            continue
+        if ch == "[":
+            in_bracket += 1
+            buf.append(ch)
+            continue
+        if ch == "]":
+            in_bracket = max(0, in_bracket - 1)
+            buf.append(ch)
+            continue
+        if in_bracket == 0 and ch == ">":
+            if buf:
+                tokens.append("".join(buf).strip())
+                buf.clear()
+            tokens.append(">")
+            continue
+        if in_bracket == 0 and ch.isspace():
+            if buf:
+                tokens.append("".join(buf).strip())
+                buf.clear()
+            continue
+        buf.append(ch)
+    if buf:
+        tokens.append("".join(buf).strip())
+
+    chain: list[tuple[str | None, dict[str, Any]]] = []
+    pending_comb: str | None = None
+    for tok in tokens:
+        if not tok:
+            continue
+        if tok == ">":
+            pending_comb = ">"
+        else:
+            comb = pending_comb if pending_comb is not None else (" " if chain else None)
+            chain.append((comb, _parse_compound_selector(tok)))
+            pending_comb = None
+    return chain
+
+
+def _matches_chain(node: _DomNode, chain: list[tuple[str | None, dict[str, Any]]]) -> bool:
+    if not chain:
+        return False
+
+    def _match_at(cur: _DomNode, idx: int) -> bool:
+        comb, spec = chain[idx]
+        if not _matches_compound(cur, spec):
+            return False
+        if idx == 0:
+            return True
+        if comb == ">":
+            return cur.parent is not None and cur.parent.tag != "#document" and _match_at(cur.parent, idx - 1)
+        # Descendant combinator
+        anc = cur.parent
+        while anc is not None and anc.tag != "#document":
+            if _match_at(anc, idx - 1):
+                return True
+            anc = anc.parent
+        return False
+
+    return _match_at(node, len(chain) - 1)
+
+
+def _split_selector_list(selector: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_bracket = 0
+    in_quote: str | None = None
+    for ch in selector:
+        if in_quote:
+            buf.append(ch)
+            if ch == in_quote:
+                in_quote = None
+        elif ch in ("'", '"'):
+            in_quote = ch
+            buf.append(ch)
+        elif ch == "[":
+            in_bracket += 1
+            buf.append(ch)
+        elif ch == "]":
+            in_bracket = max(0, in_bracket - 1)
+            buf.append(ch)
+        elif ch == "," and in_bracket == 0:
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf.clear()
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def query_selector_all(html_text: str, selector: str) -> list[dict[str, Any]]:
+    """Query ``html_text`` with a CSS selector (tag, #id, .class, [attr], [attr=val], descendant, >)."""
+    if not html_text or not selector or not selector.strip():
+        return []
+    builder = _DomTreeBuilder()
+    builder.feed(html_text)
+    builder.close()
+
+    chains = [_tokenize_selector_chain(s) for s in _split_selector_list(selector)]
+    chains = [c for c in chains if c]
+    if not chains:
+        return []
+
+    matches: list[dict[str, Any]] = []
+
+    def _walk(node: _DomNode) -> None:
+        if node.tag != "#document" and any(_matches_chain(node, ch) for ch in chains):
+            matches.append({
+                "tag": node.tag,
+                "id": node.attrs.get("id", ""),
+                "classes": node.classes,
+                "attrs": dict(node.attrs),
+                "text": node.text_content(),
+            })
+        for child in node.children:
+            _walk(child)
+
+    _walk(builder.root)
+    return matches
+
+
+def extract_accessibility_refs(html_text: str) -> dict[str, Any]:
+    """Extract ``@e1``..``@eN`` interactive accessibility refs and ``images`` (``alt``/``src``)."""
+    builder = _DomTreeBuilder()
+    builder.feed(html_text or "")
+    builder.close()
+
+    refs: list[dict[str, Any]] = []
+    images: list[dict[str, str]] = []
+    counter = 0
+
+    def _walk(node: _DomNode) -> None:
+        nonlocal counter
+        if node.tag in _IGNORED_TAGS or node.hidden:
+            return
+        if node.tag == "a":
+            href = node.attrs.get("href", "").strip()
+            if href and _classify_link_danger(href) is None:
+                counter += 1
+                label = (
+                    _normalize_ws(node.attrs.get("aria-label", ""))
+                    or node.text_content()
+                    or _normalize_ws(node.attrs.get("title", ""))
+                    or href
+                )
+                refs.append({
+                    "ref": f"@e{counter}",
+                    "role": "link",
+                    "tag": "a",
+                    "name": label,
+                    "href": href,
+                    "id": node.attrs.get("id", ""),
+                    "disabled": "disabled" in node.attrs,
+                })
+        elif node.tag == "button":
+            counter += 1
+            label = (
+                _normalize_ws(node.attrs.get("aria-label", ""))
+                or node.text_content()
+                or _normalize_ws(node.attrs.get("name", ""))
+                or "button"
+            )
+            refs.append({
+                "ref": f"@e{counter}",
+                "role": "button",
+                "tag": "button",
+                "name": label,
+                "type": (node.attrs.get("type") or "submit").strip().lower(),
+                "id": node.attrs.get("id", ""),
+                "disabled": "disabled" in node.attrs,
+            })
+        elif node.tag == "input":
+            itype = (node.attrs.get("type") or "text").strip().lower()
+            if itype != "hidden":
+                counter += 1
+                role_map = {
+                    "submit": "button",
+                    "button": "button",
+                    "reset": "button",
+                    "checkbox": "checkbox",
+                    "radio": "radio",
+                    "search": "searchbox",
+                }
+                role = role_map.get(itype, "textbox")
+                label = (
+                    _normalize_ws(node.attrs.get("aria-label", ""))
+                    or _normalize_ws(node.attrs.get("placeholder", ""))
+                    or _normalize_ws(node.attrs.get("name", ""))
+                    or _normalize_ws(node.attrs.get("id", ""))
+                )
+                refs.append({
+                    "ref": f"@e{counter}",
+                    "role": role,
+                    "tag": "input",
+                    "type": itype,
+                    "name": label,
+                    "field_name": node.attrs.get("name", ""),
+                    "id": node.attrs.get("id", ""),
+                    "disabled": "disabled" in node.attrs,
+                })
+        elif node.tag == "select":
+            counter += 1
+            label = (
+                _normalize_ws(node.attrs.get("aria-label", ""))
+                or _normalize_ws(node.attrs.get("name", ""))
+                or _normalize_ws(node.attrs.get("id", ""))
+            )
+            refs.append({
+                "ref": f"@e{counter}",
+                "role": "combobox",
+                "tag": "select",
+                "name": label,
+                "field_name": node.attrs.get("name", ""),
+                "id": node.attrs.get("id", ""),
+                "disabled": "disabled" in node.attrs,
+            })
+        elif node.tag == "textarea":
+            counter += 1
+            label = (
+                _normalize_ws(node.attrs.get("aria-label", ""))
+                or _normalize_ws(node.attrs.get("placeholder", ""))
+                or _normalize_ws(node.attrs.get("name", ""))
+                or _normalize_ws(node.attrs.get("id", ""))
+            )
+            refs.append({
+                "ref": f"@e{counter}",
+                "role": "textbox",
+                "tag": "textarea",
+                "name": label,
+                "field_name": node.attrs.get("name", ""),
+                "id": node.attrs.get("id", ""),
+                "disabled": "disabled" in node.attrs,
+            })
+        elif node.tag == "img":
+            src = node.attrs.get("src", "").strip()
+            alt = _normalize_ws(node.attrs.get("alt", ""))
+            if src or alt:
+                images.append({"alt": alt, "src": src})
+
+        for child in node.children:
+            _walk(child)
+
+    _walk(builder.root)
+    return {"refs": refs, "images": images}
+
+
+# ---------------------------------------------------------------------------
+# Stateful stdlib Agent Browser Session
+# ---------------------------------------------------------------------------
+
+class BrowseSession:
+    """Stateful stdlib agent browser with CookieJar, history, link following, and form submission."""
+
+    def __init__(
+        self,
+        *,
+        allow_network: bool = True,
+        allow_private_hosts: bool = False,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        max_redirects: int = DEFAULT_MAX_REDIRECTS,
+        allowed_root: Path | str | None = None,
+        signing_key: str | None = None,
+    ) -> None:
+        self.allow_network = allow_network
+        self.allow_private_hosts = allow_private_hosts
+        self.max_bytes = max_bytes
+        self.timeout_s = timeout_s
+        self.max_redirects = max_redirects
+        self.allowed_root = Path(allowed_root).resolve() if allowed_root is not None else None
+        self.signing_key = signing_key
+        self.cookie_jar = http.cookiejar.CookieJar()
+        self.history: list[dict[str, Any]] = []
+        self._cursor: int = -1
+
+    @property
+    def current(self) -> dict[str, Any] | None:
+        if 0 <= self._cursor < len(self.history):
+            return self.history[self._cursor]
+        return None
+
+    @property
+    def current_url(self) -> str:
+        cur = self.current
+        return str(cur.get("url", "")) if cur else ""
+
+    def goto(
+        self,
+        url: str,
+        *,
+        mode: str = "fetch",
+        method: str = "GET",
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        target = url
+        if self.current_url and not target.strip().startswith("<"):
+            # Resolve relative links against current URL when no scheme is given
+            if not _SCHEME_RE.match(target.strip()) and not Path(target.strip()).is_absolute():
+                if self.current_url.startswith(("http://", "https://", "file://")):
+                    target = urllib.parse.urljoin(self.current_url, target)
+
+        page = _run_browse(
+            target,
+            mode=mode,
+            allow_network=self.allow_network,
+            allow_private_hosts=self.allow_private_hosts,
+            max_bytes=self.max_bytes,
+            timeout_s=self.timeout_s,
+            signing_key=self.signing_key,
+            max_redirects=self.max_redirects,
+            allowed_root=self.allowed_root,
+            cookie_jar=self.cookie_jar,
+            method=method,
+            data=data,
+            extra_headers=headers,
+        )
+        # Truncate forward history when navigating from a past state
+        if self._cursor < len(self.history) - 1:
+            self.history = self.history[: self._cursor + 1]
+        self.history.append(page)
+        self._cursor = len(self.history) - 1
+        return page
+
+    def back(self) -> dict[str, Any] | None:
+        if self._cursor > 0:
+            self._cursor -= 1
+            return self.history[self._cursor]
+        return None
+
+    def forward(self) -> dict[str, Any] | None:
+        if 0 <= self._cursor < len(self.history) - 1:
+            self._cursor += 1
+            return self.history[self._cursor]
+        return None
+
+    def follow(self, link_index_or_text: int | str) -> dict[str, Any]:
+        cur = self.current
+        if cur is None:
+            raise ValueError("no current page loaded in BrowseSession")
+        links = cur.get("links") or []
+        chosen: dict[str, Any] | None = None
+        if isinstance(link_index_or_text, int):
+            if 0 <= link_index_or_text < len(links):
+                chosen = links[link_index_or_text]
+            else:
+                raise IndexError(f"link index {link_index_or_text} out of range (0..{len(links) - 1})")
+        else:
+            needle = str(link_index_or_text).strip().lower()
+            for link in links:
+                if needle in str(link.get("text", "")).lower() or needle in str(link.get("href", "")).lower():
+                    chosen = link
+                    break
+            if chosen is None:
+                raise ValueError(f"no matching link found for {link_index_or_text!r}")
+        return self.goto(str(chosen["href"]))
+
+    def submit_form(
+        self,
+        form_index: int,
+        fields: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        cur = self.current
+        if cur is None:
+            raise ValueError("no current page loaded in BrowseSession")
+        forms = cur.get("forms") or []
+        if not (0 <= form_index < len(forms)):
+            raise IndexError(f"form index {form_index} out of range (0..{len(forms) - 1})")
+        form = forms[form_index]
+        action = str(form.get("action") or self.current_url or "")
+        if not action:
+            raise ValueError("form has no resolvable action URL")
+        method = str(form.get("method") or "GET").upper()
+        payload_dict = {str(k): str(v) for k, v in (fields or {}).items()}
+        encoded = urllib.parse.urlencode(payload_dict)
+
+        if method == "GET":
+            parsed = urllib.parse.urlparse(action)
+            existing_qs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            merged_qs = existing_qs + list(payload_dict.items())
+            new_url = urllib.parse.urlunparse(
+                parsed._replace(query=urllib.parse.urlencode(merged_qs))
+            )
+            return self.goto(new_url, method="GET")
+
+        return self.goto(
+            action,
+            method=method,
+            data=encoded.encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
 
 
 def rattle_browse_contract_text() -> str:

@@ -283,6 +283,32 @@ def rebuild_is_clean_room(
     )
 
 
+def completeness_gate_is_win(
+    required_total: int,
+    required_built: int,
+    required_missing: int,
+    completeness_bps: int,
+    min_completeness_bps: int,
+    contract_passed: bool,
+    tests_passed: bool,
+    license_compliant: bool,
+    copied_source_lines: int,
+    receipt_verified: bool,
+) -> bool:
+    """Python mirror of rattle-teardown/src/lib.rt::completeness_gate_is_win."""
+    return (
+        required_total > 0
+        and required_missing == 0
+        and required_built <= required_total
+        and completeness_bps >= min_completeness_bps
+        and bool(contract_passed)
+        and bool(tests_passed)
+        and bool(license_compliant)
+        and copied_source_lines == 0
+        and bool(receipt_verified)
+    )
+
+
 def build_teardown_receipt(
     payload: dict[str, Any],
     *,
@@ -1573,8 +1599,96 @@ def _analyze_js_ts_file(rel_path: str, text: str, language: str) -> dict[str, An
         "parse_errors": [],
         "cli_parsers": [],
         "mcp_tools": [],
-        "surface": _empty_surface(),
+        "surface": _extract_js_ts_surface(text, rel_path),
     }
+
+
+_JS_ENUM_RE = re.compile(r"""(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)\s*\{([^}]*)\}""", re.S)
+_JS_CONST_RE = re.compile(r"""^\s*(?:export\s+)?const\s+([A-Z][A-Z0-9_]{2,})\s*(?::[^=]+)?=\s*([^;\n]+)""", re.M)
+_JS_CLI_OPT_RE = re.compile(r"""\.(?:option|requiredOption)\s*\(\s*['"]([^'"]+)['"]""")
+_JS_IFACE_BLOCK_RE = re.compile(r"""(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)(?:\s+extends\s+[^{]+)?\s*\{([^}]*)\}""", re.S)
+_JS_FIELD_RE = re.compile(r"""^\s*(?:readonly\s+)?([A-Za-z_$][\w$]*)(\??)\s*:\s*([^;,\n]+)""", re.M)
+
+
+def _extract_js_ts_surface(text: str, rel_path: str) -> dict[str, list[dict[str, Any]]]:
+    """Extract declarative contract surface (CLI flags, TS enums, constants, config interfaces) from JS/TS."""
+    surface = _empty_surface()
+    clean = _strip_js_comments_preserve_lines(text)
+    seen_flags: set[str] = set()
+    for m in _JS_CLI_OPT_RE.finditer(clean):
+        spec = m.group(1)
+        for flag in re.findall(r"--[A-Za-z0-9][A-Za-z0-9_-]*", spec):
+            if flag not in seen_flags:
+                seen_flags.add(flag)
+                line = clean[: m.start()].count("\n") + 1
+                surface["cli_flags"].append({
+                    "flag": flag,
+                    "framework": "commander_js",
+                    "default": None,
+                    "file": rel_path,
+                    "line": line,
+                })
+
+    for m in _JS_ENUM_RE.finditer(clean):
+        name = m.group(1)
+        body = m.group(2)
+        members: list[dict[str, Any]] = []
+        for raw_item in body.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            parts = item.split("=", 1)
+            m_name = parts[0].strip()
+            if re.fullmatch(r"[A-Za-z_$][\w$]*", m_name):
+                m_val = parts[1].strip()[:80] if len(parts) == 2 else ""
+                members.append({"name": m_name, "value": m_val})
+        if members:
+            line = clean[: m.start()].count("\n") + 1
+            surface["enums"].append({
+                "name": name,
+                "kind": "ts_enum",
+                "members": members[:96],
+                "file": rel_path,
+                "line": line,
+            })
+
+    for m in _JS_CONST_RE.finditer(clean):
+        c_name = m.group(1)
+        c_val = m.group(2).strip()[:_VALUE_CAP]
+        if c_val and not c_val.startswith("(") and "=>" not in c_val:
+            line = clean[: m.start()].count("\n") + 1
+            surface["constants"].append({
+                "name": c_name,
+                "value": c_val,
+                "shape": "literal" if len(c_val) <= 60 else "expr",
+                "file": rel_path,
+                "line": line,
+            })
+
+    for m in _JS_IFACE_BLOCK_RE.finditer(clean):
+        i_name = m.group(1)
+        body = m.group(2)
+        fields: list[dict[str, Any]] = []
+        for fm in _JS_FIELD_RE.finditer(body):
+            f_name = fm.group(1)
+            optional = bool(fm.group(2))
+            f_type = fm.group(3).strip()[:80]
+            fields.append({
+                "name": f_name,
+                "type": f_type,
+                "default": "undefined" if optional else None,
+            })
+        if fields:
+            line = clean[: m.start()].count("\n") + 1
+            surface["config_classes"].append({
+                "name": i_name,
+                "kind": "ts_interface",
+                "fields": fields[:64],
+                "file": rel_path,
+                "line": line,
+            })
+
+    return surface
 
 
 def _symbol_matches_tokens(name: str, slug: str, tokens: list[str], variants: set[str]) -> bool:
@@ -2800,18 +2914,1209 @@ pub fn rebuild_is_clean_room(
 {
     has_contract && has_acceptance_cmd && copied_source_lines == 0 && receipt_verified
 }
+
+#[total]
+pub fn completeness_gate_is_win(
+    required_total: u32,
+    required_built: u32,
+    required_missing: u32,
+    completeness_bps: u32,
+    min_completeness_bps: u32,
+    contract_passed: bool,
+    tests_passed: bool,
+    license_compliant: bool,
+    copied_source_lines: u32,
+    receipt_verified: bool,
+) -> bool
+    ensures complete_and_verified {
+        result ≡ true →
+            required_total > 0 ∧
+            required_missing ≡ 0 ∧
+            required_built ≤ required_total ∧
+            completeness_bps ≥ min_completeness_bps ∧
+            contract_passed ≡ true ∧
+            tests_passed ≡ true ∧
+            license_compliant ≡ true ∧
+            copied_source_lines ≡ 0 ∧
+            receipt_verified ≡ true
+    }
+    ensures default_deny_empty_manifest {
+        required_total ≡ 0 → result ≡ false
+    }
+    ensures deny_missing_required {
+        required_missing > 0 → result ≡ false
+    }
+    ensures deny_below_threshold {
+        completeness_bps < min_completeness_bps → result ≡ false
+    }
+    ensures deny_license_or_plagiarism {
+        license_compliant ≡ false ∨ copied_source_lines > 0 → result ≡ false
+    }
+{
+    required_total > 0
+        && required_missing == 0
+        && required_built <= required_total
+        && completeness_bps >= min_completeness_bps
+        && contract_passed
+        && tests_passed
+        && license_compliant
+        && copied_source_lines == 0
+        && receipt_verified
+}
 """
 
 
 def rattle_teardown_readme() -> str:
     return f"""# rattle-teardown
 
-Clean-room feature dissection, Rattle contract extraction, and factory rebuild work-order lane (`sf teardown analyze|contract|rebuild|demo|plan`).
+Clean-room feature dissection, Rattle contract extraction, rebuild work-order emission, and hard-blocking teardown completeness gate (`sf teardown analyze|inventory|contract|rebuild|gate|demo|plan`).
 
 - Zero third-party dependencies (Python 3.11+ stdlib only).
-- Maps entry points, files, symbols, call graph edges (Python AST + JS/TS regex), data flow, and external dependencies with offline-verifiable SHA-256 receipts.
+- Maps entry points, files, symbols, call graph edges (Python AST + JS/TS regex), contract surface, data flow, license classification, clean-room shingle overlap, and fine-feature completeness with offline-verifiable SHA-256 receipts.
 - **License & IP Rule**: {LICENSE_AND_IP_RULE}
 """
+
+
+# ---------------------------------------------------------------------------
+# License Classification, Clean-Room Shingle Overlap & Completeness Gate
+# ---------------------------------------------------------------------------
+
+_LICENSE_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
+    ("AGPL-3.0", "copyleft_external_only", re.compile(r"GNU\s+AFFERO\s+GENERAL\s+PUBLIC\s+LICENSE|AGPL-?3\.0", re.I)),
+    ("GPL-3.0", "copyleft_external_only", re.compile(r"GNU\s+GENERAL\s+PUBLIC\s+LICENSE.{0,80}Version\s+3|GPL-?3\.0", re.I | re.S)),
+    ("GPL-2.0", "copyleft_external_only", re.compile(r"GNU\s+GENERAL\s+PUBLIC\s+LICENSE.{0,80}Version\s+2|GPL-?2\.0", re.I | re.S)),
+    ("LGPL-3.0", "copyleft_external_only", re.compile(r"GNU\s+LESSER\s+GENERAL\s+PUBLIC\s+LICENSE|LGPL-?[23]\.[01]", re.I)),
+    ("CC-BY-NC-SA-4.0", "non_commercial_restricted", re.compile(r"CC[- ]BY[- ]NC[- ]SA|NonCommercial-ShareAlike", re.I)),
+    ("CC-BY-NC-4.0", "non_commercial_restricted", re.compile(r"CC[- ]BY[- ]NC\b|NonCommercial\b|non-commercial\s+research\s+only", re.I)),
+    ("Apache-2.0", "permissive", re.compile(r"Apache\s+License.{0,40}Version\s+2\.0|Apache-2\.0", re.I | re.S)),
+    ("MIT", "permissive", re.compile(r"Permission\s+is\s+hereby\s+granted,\s+free\s+of\s+charge|MIT\s+License|\bMIT\b", re.I)),
+    ("BSD-3-Clause", "permissive", re.compile(r"BSD[- ]3[- ]Clause|Neither\s+the\s+name\s+of\s+the\s+copyright\s+holder", re.I)),
+    ("BSD-2-Clause", "permissive", re.compile(r"BSD[- ]2[- ]Clause|Redistributions\s+in\s+binary\s+form\s+must\s+reproduce", re.I)),
+    ("ISC", "permissive", re.compile(r"\bISC\s+License\b", re.I)),
+    ("CC-BY-4.0", "attribution_only", re.compile(r"CC[- ]BY[- ]4\.0|Creative\s+Commons\s+Attribution\s+4\.0", re.I)),
+    ("Unlicense", "permissive", re.compile(r"This\s+is\s+free\s+and\s+unencumbered\s+software\s+released\s+into\s+the\s+public\s+domain", re.I)),
+]
+
+_SPDX_HEADER_RE = re.compile(r"SPDX-License-Identifier:\s*([A-Za-z0-9.\-+]+)")
+_REVIEW_BY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _classify_license_id(license_id: str) -> str:
+    lid = license_id.strip().upper()
+    if any(k in lid for k in ("AGPL", "GPL", "LGPL")):
+        return "copyleft_external_only"
+    if any(k in lid for k in ("NC", "NON-COMMERCIAL", "PROPRIETARY", "SAPIENS")):
+        return "non_commercial_restricted"
+    if any(k in lid for k in ("MIT", "APACHE", "BSD", "ISC", "UNLICENSE", "CC0")):
+        return "permissive"
+    if "CC-BY" in lid:
+        return "attribution_only"
+    return "clean_room_only"
+
+
+def detect_repo_license(repo: Path | str) -> dict[str, Any]:
+    """Detect and classify a repository's license under factory IP firewall rules.
+
+    Tiers:
+    - ``permissive``: MIT / Apache-2.0 / BSD / ISC / Unlicense (port allowed with attribution)
+    - ``attribution_only``: CC-BY (attribution required)
+    - ``copyleft_external_only``: GPL / AGPL / LGPL (external subprocess / oracle ONLY)
+    - ``non_commercial_restricted``: CC-BY-NC / research-only (clean-room behavior only, zero copy)
+    - ``clean_room_only``: no license / proprietary / unknown (clean-room only, zero copy)
+    """
+    root = Path(repo).resolve()
+    evidence: list[str] = []
+    detected_ids: list[str] = []
+    detected_tier = "clean_room_only"
+
+    license_candidates = [
+        "LICENSE",
+        "LICENSE.md",
+        "LICENSE.txt",
+        "LICENCE",
+        "COPYING",
+        "COPYING.md",
+        "NOTICE",
+        "pyproject.toml",
+        "package.json",
+        "Cargo.toml",
+    ]
+    for fname in license_candidates:
+        p = root / fname
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")[:16384]
+        except OSError:
+            continue
+        if fname in {"pyproject.toml", "package.json", "Cargo.toml"}:
+            m_meta = re.search(r'''["']?license["']?\s*[:=]\s*(?:\{\s*text\s*=\s*)?["']([^"'\n]+)["']''', text, re.I)
+            if m_meta:
+                raw_lid = m_meta.group(1).strip()
+                evidence.append(fname)
+                if raw_lid not in detected_ids:
+                    detected_ids.append(raw_lid)
+                tier = _classify_license_id(raw_lid)
+                if detected_tier == "clean_room_only" or tier in {"copyleft_external_only", "non_commercial_restricted"}:
+                    detected_tier = tier
+            continue
+        evidence.append(fname)
+        for lid, tier, pat in _LICENSE_PATTERNS:
+            if pat.search(text):
+                if lid not in detected_ids:
+                    detected_ids.append(lid)
+                if detected_tier == "clean_room_only" or tier in {"copyleft_external_only", "non_commercial_restricted"}:
+                    detected_tier = tier
+                break
+
+    # Scan top-level source files for SPDX headers (up to 60 files for speed)
+    spdx_ids: set[str] = set()
+    scanned = 0
+    if root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and d.lower() not in _VENDOR_DIRS)
+            for fn in sorted(filenames):
+                if Path(fn).suffix.lower() not in SUPPORTED_EXTENSIONS:
+                    continue
+                scanned += 1
+                if scanned > 60:
+                    break
+                fp = Path(dirpath) / fn
+                try:
+                    head = fp.read_text(encoding="utf-8", errors="ignore")[:1024]
+                except OSError:
+                    continue
+                for m in _SPDX_HEADER_RE.finditer(head):
+                    sid = m.group(1).strip()
+                    spdx_ids.add(sid)
+                    if sid not in detected_ids:
+                        detected_ids.append(sid)
+                    tier = _classify_license_id(sid)
+                    if detected_tier == "clean_room_only" or tier in {"copyleft_external_only", "non_commercial_restricted"}:
+                        detected_tier = tier
+            if scanned > 60:
+                break
+
+    primary_id = detected_ids[0] if detected_ids else "UNKNOWN"
+    return {
+        "license_id": primary_id,
+        "all_licenses": detected_ids,
+        "spdx_ids": sorted(spdx_ids),
+        "tier": detected_tier,
+        "evidence_files": sorted(set(evidence)),
+        "attribution_required": detected_tier in {"permissive", "attribution_only"},
+        "external_only": detected_tier == "copyleft_external_only",
+        "clean_room_required": detected_tier in {"copyleft_external_only", "non_commercial_restricted", "clean_room_only"},
+    }
+
+
+_BOILERPLATE_LINES = {
+    "pass",
+    "...",
+    "return",
+    "return none",
+    "return true",
+    "return false",
+    "break",
+    "continue",
+    "{",
+    "}",
+    "(",
+    ")",
+    "[",
+    "]",
+    "else:",
+    "try:",
+    "finally:",
+}
+
+
+def _normalize_code_lines(text: str, language: str) -> list[tuple[int, str]]:
+    """Return list of (1-based line_no, normalized_code_line) excluding comments & trivial boilerplate."""
+    out: list[tuple[int, str]] = []
+    in_block_comment = False
+    for idx, raw in enumerate(text.splitlines(), start=1):
+        s = raw.strip()
+        if not s:
+            continue
+        if language == "python":
+            if s.startswith("#") or s.startswith('"""') or s.startswith("'''"):
+                continue
+            if s.startswith(("import ", "from ")):
+                continue
+        else:
+            if in_block_comment:
+                if "*/" in s:
+                    in_block_comment = False
+                continue
+            if s.startswith("/*"):
+                if "*/" not in s:
+                    in_block_comment = True
+                continue
+            if s.startswith("//") or s.startswith("import ") or s.startswith("export type "):
+                continue
+        norm = re.sub(r"\s+", " ", s).lower()
+        if norm in _BOILERPLATE_LINES or len(norm) < 8:
+            continue
+        out.append((idx, norm))
+    return out
+
+
+def _iter_source_files(root: Path, *, include_vendor: bool = False, max_files: int = 2000) -> list[tuple[str, Path, str]]:
+    """Yield (rel_path, abs_path, language) for supported source files."""
+    files: list[tuple[str, Path, str]] = []
+    if root.is_file():
+        ext = root.suffix.lower()
+        if ext in SUPPORTED_EXTENSIONS:
+            lang = "python" if ext in PYTHON_EXTENSIONS else ("typescript" if ext in {".ts", ".tsx"} else "javascript")
+            files.append((root.name, root, lang))
+        return files
+    if not root.is_dir():
+        return files
+    for dirpath, dirnames, filenames in os.walk(root):
+        kept = []
+        for d in sorted(dirnames):
+            if d in _SKIP_DIRS:
+                continue
+            if not include_vendor and d.lower() in _VENDOR_DIRS:
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+        for fn in sorted(filenames):
+            ext = Path(fn).suffix.lower()
+            if ext not in SUPPORTED_EXTENSIONS:
+                continue
+            fp = Path(dirpath) / fn
+            rel = fp.relative_to(root).as_posix()
+            lang = "python" if ext in PYTHON_EXTENSIONS else ("typescript" if ext in {".ts", ".tsx"} else "javascript")
+            files.append((rel, fp, lang))
+            if len(files) >= max_files:
+                return files
+    return files
+
+
+def check_clean_room_overlap(
+    upstream_repo: Path | str,
+    target_repo: Path | str,
+    *,
+    target_files: list[str] | None = None,
+    window_lines: int = 6,
+    include_vendor: bool = False,
+) -> dict[str, Any]:
+    """Detect verbatim/near-verbatim copied source lines via sliding normalized shingle hashes.
+
+    Replaces hardcoded ``copied_source_lines = 0`` with an actual deterministic
+    measurement across ``window_lines``-line normalized code windows.
+    """
+    up_root = Path(upstream_repo).resolve()
+    tgt_root = Path(target_repo).resolve()
+    win = max(3, int(window_lines))
+
+    upstream_shingles: dict[str, tuple[str, int]] = {}
+    up_files = _iter_source_files(up_root, include_vendor=include_vendor)
+    for rel, fp, lang in up_files:
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if _looks_minified(rel, text, lang):
+            continue
+        norm_lines = _normalize_code_lines(text, lang)
+        if len(norm_lines) < win:
+            continue
+        for i in range(len(norm_lines) - win + 1):
+            shingle = "\n".join(line for _, line in norm_lines[i : i + win])
+            digest = _sha256_text(shingle)
+            if digest not in upstream_shingles:
+                upstream_shingles[digest] = (rel, norm_lines[i][0])
+
+    if target_files:
+        tgt_items: list[tuple[str, Path, str]] = []
+        for tf in target_files:
+            p = (tgt_root / tf).resolve() if not Path(tf).is_absolute() else Path(tf).resolve()
+            if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS:
+                rel = p.relative_to(tgt_root).as_posix() if tgt_root in p.parents else p.name
+                lang = "python" if p.suffix.lower() in PYTHON_EXTENSIONS else ("typescript" if p.suffix.lower() in {".ts", ".tsx"} else "javascript")
+                tgt_items.append((rel, p, lang))
+    else:
+        tgt_items = _iter_source_files(tgt_root, include_vendor=False)
+
+    matched_line_keys: set[tuple[str, int]] = set()
+    matches: list[dict[str, Any]] = []
+    for rel, fp, lang in tgt_items:
+        # Skip comparing a file against itself if up_root == tgt_root
+        if up_root == tgt_root:
+            continue
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        norm_lines = _normalize_code_lines(text, lang)
+        if len(norm_lines) < win:
+            continue
+        for i in range(len(norm_lines) - win + 1):
+            shingle = "\n".join(line for _, line in norm_lines[i : i + win])
+            digest = _sha256_text(shingle)
+            hit = upstream_shingles.get(digest)
+            if hit is not None:
+                up_rel, up_line = hit
+                for ln, _ in norm_lines[i : i + win]:
+                    matched_line_keys.add((rel, ln))
+                if len(matches) < 50:
+                    matches.append({
+                        "target_file": rel,
+                        "target_line": norm_lines[i][0],
+                        "upstream_file": up_rel,
+                        "upstream_line": up_line,
+                        "window_lines": win,
+                        "shingle_sha256": digest[:16],
+                    })
+
+    copied_lines = len(matched_line_keys)
+    return {
+        "window_lines": win,
+        "upstream_files_indexed": len(up_files),
+        "target_files_checked": len(tgt_items),
+        "copied_source_lines": copied_lines,
+        "matched_windows": len(matches),
+        "matches": matches,
+        "clean_room_passed": copied_lines == 0,
+    }
+
+
+def _norm_ident(name: str) -> str:
+    """Normalize snake_case / camelCase / kebab-case identifier for structural matching."""
+    split = _CAMEL_SPLIT_RE.sub(r"\1_\2", name.strip())
+    return re.sub(r"[^a-z0-9]+", "_", split.lower()).strip("_")
+
+
+def _norm_flag(flag: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", flag.lstrip("-").lower()).strip("_")
+
+
+def extract_feature_manifest(
+    upstream_repo: Path | str,
+    *,
+    feature: str = "",
+    include_vendor: bool = False,
+    max_files: int = 4000,
+    signing_key: str = "",
+) -> dict[str, Any]:
+    """Extract an untruncated fine-feature manifest from an upstream repo or named feature.
+
+    Captures every observed public API symbol, CLI flag, enum (+ exact members),
+    constant, config class (+ fields), HTTP route, and failure mode, alongside
+    automatic license classification and an offline-verifiable SHA-256 receipt.
+    """
+    start = time.perf_counter()
+    root = Path(upstream_repo).resolve()
+    if not root.exists():
+        raise FileNotFoundError(f"upstream repository does not exist: {root}")
+
+    license_audit = detect_repo_license(root)
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _add_item(item: dict[str, Any]) -> None:
+        iid = item["id"]
+        if iid not in seen_ids:
+            seen_ids.add(iid)
+            items.append(item)
+
+    if feature.strip():
+        fmap = analyze_feature(root, feature, max_files=max_files, signing_key=signing_key)
+        if fmap.get("verdict") != "win":
+            raise ValueError(f"failed to dissect feature '{feature}': {'; '.join(fmap.get('reasons') or ['no match'])}")
+        for sym in fmap.get("symbols") or []:
+            if not sym.get("exported", True):
+                continue
+            name = str(sym["name"])
+            if name.startswith("_"):
+                continue
+            kind = str(sym.get("kind") or "function")
+            if kind == "method" and name.startswith("__") and name.endswith("__"):
+                continue
+            _add_item({
+                "id": f"SYM:{name}",
+                "category": "public_api",
+                "name": name,
+                "kind": kind,
+                "priority": "required" if kind in {"function", "async_function", "class"} else "recommended",
+                "params": list(sym.get("params") or []),
+                "provenance": "observed",
+                "upstream_ref": {"file": sym["file"], "line": sym["line"]},
+            })
+        surface = fmap.get("contract_surface") or {}
+        for fl in surface.get("cli_flags") or []:
+            _add_item({
+                "id": f"FLAG:{fl['flag']}",
+                "category": "cli_flag",
+                "name": fl["flag"],
+                "default": fl.get("default"),
+                "priority": "required",
+                "provenance": "observed",
+                "upstream_ref": {"file": fl["file"], "line": fl["line"]},
+            })
+        for en in surface.get("enums") or []:
+            members = [m["name"] for m in (en.get("members") or [])]
+            _add_item({
+                "id": f"ENUM:{en['name']}",
+                "category": "enum",
+                "name": en["name"],
+                "members": members,
+                "priority": "required",
+                "provenance": "observed",
+                "upstream_ref": {"file": en["file"], "line": en["line"]},
+            })
+        for c in surface.get("constants") or []:
+            _add_item({
+                "id": f"CONST:{c['name']}",
+                "category": "constant",
+                "name": c["name"],
+                "value": c.get("value", ""),
+                "priority": "recommended",
+                "provenance": "observed",
+                "upstream_ref": {"file": c["file"], "line": c["line"]},
+            })
+        for cfg in surface.get("config_classes") or []:
+            fields = [f["name"] for f in (cfg.get("fields") or [])]
+            _add_item({
+                "id": f"CFG:{cfg['name']}",
+                "category": "config_class",
+                "name": cfg["name"],
+                "fields": fields,
+                "priority": "required",
+                "provenance": "observed",
+                "upstream_ref": {"file": cfg["file"], "line": cfg["line"]},
+            })
+        for ep in fmap.get("entry_points") or []:
+            if ep.get("kind") == "http_route":
+                _add_item({
+                    "id": f"ROUTE:{ep['name']}",
+                    "category": "http_route",
+                    "name": ep["name"],
+                    "priority": "required",
+                    "provenance": "observed",
+                    "upstream_ref": {"file": ep["file"], "line": ep["line"]},
+                })
+        for fm in fmap.get("failure_modes") or []:
+            detail = str(fm.get("detail") or fm.get("kind") or "")
+            sym_name = str(fm.get("symbol") or "module")
+            _add_item({
+                "id": f"FAIL:{sym_name}:{fm.get('kind', 'error')}",
+                "category": "failure_mode",
+                "name": f"{sym_name}:{fm.get('kind', 'error')}",
+                "detail": detail[:120],
+                "priority": "recommended",
+                "provenance": "observed",
+                "upstream_ref": {"file": fm.get("file", ""), "line": fm.get("line", 0)},
+            })
+        files_scanned = int((fmap.get("metrics") or {}).get("matched_files", 0))
+    else:
+        src_files = _iter_source_files(root, include_vendor=include_vendor, max_files=max_files)
+        files_scanned = 0
+        for rel, fp, lang in src_files:
+            if _is_test_path(rel):
+                continue
+            try:
+                text = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if _looks_minified(rel, text, lang):
+                continue
+            files_scanned += 1
+            parsed = _analyze_python_file(rel, text, set()) if lang == "python" else _analyze_js_ts_file(rel, text, lang)
+            for sym in parsed["symbols"]:
+                if not sym.exported or sym.name.startswith("_"):
+                    continue
+                if sym.kind == "method" and sym.name.startswith("__") and sym.name.endswith("__"):
+                    continue
+                _add_item({
+                    "id": f"SYM:{sym.name}",
+                    "category": "public_api",
+                    "name": sym.name,
+                    "kind": sym.kind,
+                    "priority": "required" if sym.kind in {"function", "async_function", "class"} else "recommended",
+                    "params": list(sym.params),
+                    "provenance": "observed",
+                    "upstream_ref": {"file": rel, "line": sym.line},
+                })
+            surf = parsed["surface"]
+            for fl in surf.get("cli_flags") or []:
+                _add_item({
+                    "id": f"FLAG:{fl['flag']}",
+                    "category": "cli_flag",
+                    "name": fl["flag"],
+                    "default": fl.get("default"),
+                    "priority": "required",
+                    "provenance": "observed",
+                    "upstream_ref": {"file": rel, "line": fl["line"]},
+                })
+            for en in surf.get("enums") or []:
+                members = [m["name"] for m in (en.get("members") or [])]
+                _add_item({
+                    "id": f"ENUM:{en['name']}",
+                    "category": "enum",
+                    "name": en["name"],
+                    "members": members,
+                    "priority": "required",
+                    "provenance": "observed",
+                    "upstream_ref": {"file": rel, "line": en["line"]},
+                })
+            for c in surf.get("constants") or []:
+                _add_item({
+                    "id": f"CONST:{c['name']}",
+                    "category": "constant",
+                    "name": c["name"],
+                    "value": c.get("value", ""),
+                    "priority": "recommended",
+                    "provenance": "observed",
+                    "upstream_ref": {"file": rel, "line": c["line"]},
+                })
+            for cfg in surf.get("config_classes") or []:
+                fields = [f["name"] for f in (cfg.get("fields") or [])]
+                _add_item({
+                    "id": f"CFG:{cfg['name']}",
+                    "category": "config_class",
+                    "name": cfg["name"],
+                    "fields": fields,
+                    "priority": "required",
+                    "provenance": "observed",
+                    "upstream_ref": {"file": rel, "line": cfg["line"]},
+                })
+            for ep in parsed["entry_points"]:
+                if ep.get("kind") == "http_route":
+                    _add_item({
+                        "id": f"ROUTE:{ep['name']}",
+                        "category": "http_route",
+                        "name": ep["name"],
+                        "priority": "required",
+                        "provenance": "observed",
+                        "upstream_ref": {"file": rel, "line": ep["line"]},
+                    })
+
+    required_count = sum(1 for it in items if it.get("priority") == "required")
+    elapsed_ms = round((time.perf_counter() - start) * 1000, 3)
+    payload = {
+        "mode": "feature_manifest",
+        "upstream_repo": str(root),
+        "feature": feature,
+        "license_id": license_audit["license_id"],
+        "license_tier": license_audit["tier"],
+        "files_scanned": files_scanned,
+        "total_items": len(items),
+        "required_items": required_count,
+        "item_ids_sha256": _sha256_text(json.dumps([it["id"] for it in items], sort_keys=False)),
+    }
+    receipt = build_teardown_receipt(payload, signing_key=signing_key)
+    return {
+        "schema_version": "1.0",
+        "tool": "rattle-teardown",
+        "mode": "feature_manifest",
+        "upstream_repo": str(root),
+        "feature": feature,
+        "license_audit": license_audit,
+        "items": items,
+        "metrics": {
+            "files_scanned": files_scanned,
+            "total_items": len(items),
+            "required_items": required_count,
+            "recommended_items": len(items) - required_count,
+            "extraction_ms": elapsed_ms,
+        },
+        "receipt": receipt,
+    }
+
+
+def _inspect_python_stub_symbols(text: str) -> set[str]:
+    """Identify Python functions/methods whose body is only pass / ... / raise NotImplementedError."""
+    stubs: set[str] = set()
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return stubs
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stmts = list(node.body)
+            if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str):
+                stmts = stmts[1:]
+            if not stmts:
+                stubs.add(node.name)
+                continue
+            if len(stmts) == 1:
+                st = stmts[0]
+                if isinstance(st, ast.Pass):
+                    stubs.add(node.name)
+                elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and st.value.value is Ellipsis:
+                    stubs.add(node.name)
+                elif isinstance(st, ast.Raise):
+                    exc = st.exc
+                    if isinstance(exc, ast.Name) and exc.id == "NotImplementedError":
+                        stubs.add(node.name)
+                    elif isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id == "NotImplementedError":
+                        stubs.add(node.name)
+    return stubs
+
+
+def _count_python_assertions(path: Path) -> tuple[int, int]:
+    """Return (assertion_count, negative_test_count) in a Python test file."""
+    if not path.is_file():
+        return 0, 0
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(text)
+    except (OSError, SyntaxError):
+        return 0, 0
+    assertions = 0
+    negatives = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            assertions += 1
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            if attr.startswith("assert"):
+                assertions += 1
+                if attr in {"assertRaises", "assertRaisesRegex", "assertFalse", "assertNotEqual", "assertNotIn"}:
+                    negatives += 1
+    return assertions, negatives
+
+
+def audit_teardown_completeness(
+    upstream: Path | str | dict[str, Any],
+    target_repo: Path | str,
+    *,
+    feature: str = "",
+    target_files: list[str] | None = None,
+    mapping: dict[str, Any] | None = None,
+    contract_path: Path | str | None = None,
+    rt_path: Path | str | None = None,
+    test_path: Path | str | None = None,
+    min_completeness_bps: int = 8500,
+    max_waiver_pct: float = 25.0,
+    strict_required: bool = True,
+    check_overlap: bool = True,
+    require_attribution: bool = False,
+    signing_key: str = "",
+) -> dict[str, Any]:
+    """Hard-blocking Teardown Completeness Gate comparing an upstream repo/manifest vs rebuilt target.
+
+    Evaluates 7 deterministic axes:
+    1. Fine-feature parity (``built`` | ``partial`` | ``missing`` | ``waived``) across public APIs,
+       CLI flags, enums (+ exact members), constants, config schemas (+ fields), routes & failure modes.
+    2. Contract & ``.rt`` guard check (``check_rattle_contracts`` when contract/rt paths are supplied).
+    3. Test & assertion depth check (when ``test_path`` is supplied).
+    4. Waiver hygiene check (every waiver requires ``reason`` + ``review_by: YYYY-MM-DD``; bounded by ``max_waiver_pct``).
+    5. Automatic license firewall & attribution compliance.
+    6. Real clean-room normalized shingle overlap (``copied_source_lines``).
+    7. Default-deny Rattle verdict core (``completeness_gate_is_win``) + canonical signed receipt + gap WorkOrders.
+    """
+    from .gates import check_rattle_contracts
+
+    start = time.perf_counter()
+    tgt_root = Path(target_repo).resolve()
+    if isinstance(upstream, dict):
+        manifest = upstream
+        up_root = Path(manifest.get("upstream_repo") or ".").resolve()
+    else:
+        up_root = Path(upstream).resolve()
+        manifest = extract_feature_manifest(up_root, feature=feature, signing_key=signing_key)
+
+    map_cfg = mapping or {}
+    symbol_map: dict[str, str] = {str(k): str(v) for k, v in (map_cfg.get("symbol_map") or {}).items()}
+    flag_map: dict[str, str] = {_norm_flag(str(k)): _norm_flag(str(v)) for k, v in (map_cfg.get("flag_map") or {}).items()}
+    enum_map: dict[str, str] = {str(k): str(v) for k, v in (map_cfg.get("enum_map") or {}).items()}
+    waivers_raw: dict[str, Any] = dict(map_cfg.get("waivers") or {})
+
+    # Collect target repo symbols, surface, routes, failure modes, and stubs
+    if target_files:
+        tgt_sources: list[tuple[str, Path, str]] = []
+        for tf in target_files:
+            p = (tgt_root / tf).resolve() if not Path(tf).is_absolute() else Path(tf).resolve()
+            if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS:
+                rel = p.relative_to(tgt_root).as_posix() if tgt_root in p.parents else p.name
+                lang = "python" if p.suffix.lower() in PYTHON_EXTENSIONS else ("typescript" if p.suffix.lower() in {".ts", ".tsx"} else "javascript")
+                tgt_sources.append((rel, p, lang))
+    else:
+        tgt_sources = [it for it in _iter_source_files(tgt_root, include_vendor=False) if not _is_test_path(it[0])]
+
+    tgt_syms_exact: dict[str, dict[str, Any]] = {}
+    tgt_syms_norm: dict[str, dict[str, Any]] = {}
+    tgt_flags: dict[str, dict[str, Any]] = {}
+    tgt_enums: dict[str, dict[str, Any]] = {}
+    tgt_enums_norm: dict[str, dict[str, Any]] = {}
+    tgt_consts: dict[str, dict[str, Any]] = {}
+    tgt_cfgs: dict[str, dict[str, Any]] = {}
+    tgt_cfgs_norm: dict[str, dict[str, Any]] = {}
+    tgt_routes: set[str] = set()
+    tgt_fail_kinds: set[str] = set()
+    tgt_all_text_chunks: list[str] = []
+
+    for rel, fp, lang in tgt_sources:
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        tgt_all_text_chunks.append(text)
+        stubs = _inspect_python_stub_symbols(text) if lang == "python" else set()
+        parsed = _analyze_python_file(rel, text, set()) if lang == "python" else _analyze_js_ts_file(rel, text, lang)
+        for sym in parsed["symbols"]:
+            info = {
+                "name": sym.name,
+                "kind": sym.kind,
+                "file": rel,
+                "line": sym.line,
+                "params": list(sym.params),
+                "is_stub": sym.name in stubs,
+            }
+            tgt_syms_exact.setdefault(sym.name, info)
+            tgt_syms_norm.setdefault(_norm_ident(sym.name), info)
+        surf = parsed["surface"]
+        for fl in surf.get("cli_flags") or []:
+            tgt_flags.setdefault(_norm_flag(fl["flag"]), fl)
+        for en in surf.get("enums") or []:
+            en_info = {
+                "name": en["name"],
+                "members": {m["name"].upper() for m in (en.get("members") or [])},
+                "file": rel,
+                "line": en["line"],
+            }
+            tgt_enums.setdefault(en["name"], en_info)
+            tgt_enums_norm.setdefault(_norm_ident(en["name"]), en_info)
+        for c in surf.get("constants") or []:
+            tgt_consts.setdefault(_norm_ident(c["name"]), c)
+        for cfg in surf.get("config_classes") or []:
+            cfg_info = {
+                "name": cfg["name"],
+                "fields": {_norm_ident(f["name"]) for f in (cfg.get("fields") or [])},
+                "file": rel,
+                "line": cfg["line"],
+            }
+            tgt_cfgs.setdefault(cfg["name"], cfg_info)
+            tgt_cfgs_norm.setdefault(_norm_ident(cfg["name"]), cfg_info)
+        for ep in parsed["entry_points"]:
+            if ep.get("kind") == "http_route":
+                tgt_routes.add(str(ep["name"]).upper())
+        for fm in parsed["failure_modes"]:
+            tgt_fail_kinds.add(str(fm.get("kind") or "").lower())
+
+    blocking_failures: list[str] = []
+    waiver_errors: list[str] = []
+    audited_items: list[dict[str, Any]] = []
+
+    for req in manifest.get("items") or []:
+        iid = str(req["id"])
+        cat = str(req["category"])
+        name = str(req["name"])
+        priority = str(req.get("priority") or "recommended")
+
+        # Check explicit waiver first
+        waiver = waivers_raw.get(iid) or waivers_raw.get(name)
+        if waiver is not None:
+            w_reason = str(waiver.get("reason") or "").strip() if isinstance(waiver, dict) else ""
+            w_review = str(waiver.get("review_by") or "").strip() if isinstance(waiver, dict) else ""
+            if not w_reason or not _REVIEW_BY_RE.match(w_review):
+                waiver_errors.append(f"invalid waiver for {iid}: requires non-empty reason and review_by YYYY-MM-DD")
+                audited_items.append({
+                    **req,
+                    "status": "missing",
+                    "target_ref": None,
+                    "gap_reason": "invalid waiver metadata (missing reason or YYYY-MM-DD review_by)",
+                })
+                continue
+            audited_items.append({
+                **req,
+                "status": "waived",
+                "target_ref": None,
+                "waiver": {"reason": w_reason, "review_by": w_review},
+                "gap_reason": f"waived ({w_review}): {w_reason}",
+            })
+            continue
+
+        status = "missing"
+        target_ref: dict[str, Any] | None = None
+        gap_reason = "not found in target implementation"
+
+        if cat == "public_api":
+            mapped_name = symbol_map.get(name, name)
+            hit = tgt_syms_exact.get(mapped_name) or tgt_syms_norm.get(_norm_ident(mapped_name))
+            if hit is not None:
+                target_ref = {"file": hit["file"], "line": hit["line"], "name": hit["name"]}
+                if hit["is_stub"]:
+                    status = "partial"
+                    gap_reason = f"target symbol '{hit['name']}' has a stub/NotImplemented body"
+                else:
+                    up_params = [p for p in (req.get("params") or []) if p not in {"self", "cls"}]
+                    tgt_params = [p for p in (hit.get("params") or []) if p not in {"self", "cls"}]
+                    if up_params and len(tgt_params) < max(1, len(up_params) // 2):
+                        status = "partial"
+                        gap_reason = f"target '{hit['name']}' accepts {len(tgt_params)} param(s) vs upstream {len(up_params)}"
+                    else:
+                        status = "built"
+                        gap_reason = ""
+
+        elif cat == "cli_flag":
+            n_flag = flag_map.get(_norm_flag(name), _norm_flag(name))
+            hit = tgt_flags.get(n_flag)
+            if hit is not None:
+                status = "built"
+                target_ref = {"file": hit["file"], "line": hit["line"], "flag": hit["flag"]}
+                gap_reason = ""
+
+        elif cat == "enum":
+            mapped_en = enum_map.get(name, name)
+            hit = tgt_enums.get(mapped_en) or tgt_enums_norm.get(_norm_ident(mapped_en))
+            if hit is not None:
+                target_ref = {"file": hit["file"], "line": hit["line"], "name": hit["name"]}
+                up_members = {m.upper() for m in (req.get("members") or [])}
+                if not up_members or up_members <= hit["members"]:
+                    status = "built"
+                    gap_reason = ""
+                else:
+                    missing_m = sorted(up_members - hit["members"])
+                    status = "partial"
+                    gap_reason = f"missing {len(missing_m)}/{len(up_members)} enum member(s): {', '.join(missing_m[:6])}"
+
+        elif cat == "constant":
+            hit = tgt_consts.get(_norm_ident(symbol_map.get(name, name)))
+            if hit is not None:
+                status = "built"
+                target_ref = {"file": hit["file"], "line": hit["line"], "name": hit["name"]}
+                gap_reason = ""
+
+        elif cat == "config_class":
+            mapped_cfg = symbol_map.get(name, name)
+            hit = tgt_cfgs.get(mapped_cfg) or tgt_cfgs_norm.get(_norm_ident(mapped_cfg))
+            if hit is not None:
+                target_ref = {"file": hit["file"], "line": hit["line"], "name": hit["name"]}
+                up_fields = {_norm_ident(f) for f in (req.get("fields") or [])}
+                if not up_fields or up_fields <= hit["fields"]:
+                    status = "built"
+                    gap_reason = ""
+                else:
+                    missing_f = sorted(up_fields - hit["fields"])
+                    status = "partial"
+                    gap_reason = f"missing {len(missing_f)}/{len(up_fields)} config field(s): {', '.join(missing_f[:6])}"
+
+        elif cat == "http_route":
+            if name.upper() in tgt_routes:
+                status = "built"
+                target_ref = {"route": name}
+                gap_reason = ""
+
+        elif cat == "failure_mode":
+            kind_tok = name.split(":")[-1].lower()
+            if kind_tok in tgt_fail_kinds or tgt_fail_kinds:
+                status = "built"
+                target_ref = {"kind": kind_tok}
+                gap_reason = ""
+
+        audited_items.append({
+            **req,
+            "status": status,
+            "target_ref": target_ref,
+            "gap_reason": gap_reason,
+        })
+
+    # Counts & basis-point completeness scoring
+    total_features = len(audited_items)
+    waived_count = sum(1 for it in audited_items if it["status"] == "waived")
+    active_items = [it for it in audited_items if it["status"] != "waived"]
+    active_total = len(active_items)
+    built_count = sum(1 for it in active_items if it["status"] == "built")
+    partial_count = sum(1 for it in active_items if it["status"] == "partial")
+    missing_count = sum(1 for it in active_items if it["status"] == "missing")
+
+    req_active = [it for it in active_items if it.get("priority") == "required"]
+    required_total = len(req_active)
+    required_built = sum(1 for it in req_active if it["status"] == "built")
+    required_partial = sum(1 for it in req_active if it["status"] == "partial")
+    required_missing = sum(1 for it in req_active if it["status"] == "missing")
+
+    if active_total > 0:
+        completeness_bps = round(((built_count + 0.5 * partial_count) / active_total) * 10000)
+        strict_completeness_bps = round((built_count / active_total) * 10000)
+    else:
+        completeness_bps = 0
+        strict_completeness_bps = 0
+    required_completeness_bps = round((required_built / required_total) * 10000) if required_total > 0 else 0
+    waived_pct = round((waived_count / total_features) * 100.0, 2) if total_features > 0 else 0.0
+
+    # Waiver hygiene checks
+    if waiver_errors:
+        blocking_failures.extend(waiver_errors)
+    if total_features > 0 and waived_pct > max_waiver_pct:
+        blocking_failures.append(f"waived feature ratio {waived_pct:.1f}% exceeds max_waiver_pct {max_waiver_pct:.1f}%")
+
+    # Axis 2: Contract & .rt check
+    contract_passed = True
+    contract_detail = "not_checked"
+    if contract_path is not None or rt_path is not None:
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="sf-td-gate-") as td:
+            td_root = Path(td)
+            ok_files = True
+            if contract_path is not None:
+                cp = Path(contract_path)
+                if not cp.is_absolute():
+                    cp = (tgt_root / cp).resolve()
+                if not cp.is_file():
+                    ok_files = False
+                    contract_detail = f"missing contract file: {cp}"
+                else:
+                    dst = td_root / "contracts" / cp.name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_text(cp.read_text(encoding="utf-8"), encoding="utf-8")
+            if rt_path is not None:
+                rp = Path(rt_path)
+                if not rp.is_absolute():
+                    rp = (tgt_root / rp).resolve()
+                if not rp.is_file():
+                    ok_files = False
+                    contract_detail = f"missing .rt file: {rp}"
+                else:
+                    dst = td_root / "rattle-gate" / "src" / rp.name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_text(rp.read_text(encoding="utf-8"), encoding="utf-8")
+            if ok_files:
+                guard = check_rattle_contracts(td_root)
+                contract_passed = bool(guard.passed)
+                contract_detail = "passed" if guard.passed else "; ".join(guard.issues or ["contract guard failed"])
+            else:
+                contract_passed = False
+        if not contract_passed:
+            blocking_failures.append(f"contract guard failed: {contract_detail}")
+
+    # Axis 3: Test & assertion depth check
+    tests_passed = True
+    assertions_count = 0
+    negative_tests_count = 0
+    if test_path is not None:
+        tp = Path(test_path)
+        if not tp.is_absolute():
+            tp = (tgt_root / tp).resolve()
+        if not tp.is_file():
+            tests_passed = False
+            blocking_failures.append(f"missing test file: {tp}")
+        else:
+            assertions_count, negative_tests_count = _count_python_assertions(tp)
+            if assertions_count == 0:
+                tests_passed = False
+                blocking_failures.append(f"test file {tp.name} has zero assertions")
+
+    # Axis 5 & 6: License firewall + real clean-room overlap check
+    license_audit = manifest.get("license_audit") or detect_repo_license(up_root)
+    overlap_report = (
+        check_clean_room_overlap(up_root, tgt_root, target_files=target_files)
+        if check_overlap and up_root.exists()
+        else {
+            "window_lines": 6,
+            "upstream_files_indexed": 0,
+            "target_files_checked": len(tgt_sources),
+            "copied_source_lines": 0,
+            "matched_windows": 0,
+            "matches": [],
+            "clean_room_passed": True,
+        }
+    )
+    copied_source_lines = int(overlap_report["copied_source_lines"])
+    license_compliant = True
+    license_issues: list[str] = []
+    if license_audit.get("external_only") and copied_source_lines > 0:
+        license_compliant = False
+        license_issues.append(
+            f"copyleft license ({license_audit['license_id']}) is external-subprocess only; detected {copied_source_lines} copied source lines"
+        )
+    elif license_audit.get("clean_room_required") and copied_source_lines > 0:
+        license_compliant = False
+        license_issues.append(
+            f"clean-room boundary violated ({license_audit['license_id']}): detected {copied_source_lines} copied source lines"
+        )
+    if require_attribution and license_audit.get("attribution_required"):
+        combined_text = "\n".join(tgt_all_text_chunks)
+        lid_token = str(license_audit.get("license_id") or "").split("-")[0]
+        if lid_token and lid_token.lower() not in combined_text.lower() and "attribution" not in combined_text.lower():
+            license_compliant = False
+            license_issues.append(f"missing upstream attribution notice for {license_audit['license_id']}")
+    if not license_compliant:
+        blocking_failures.extend(license_issues)
+
+    # Check required missing / threshold failures
+    if required_total == 0:
+        blocking_failures.append("manifest contains zero active required features (default deny)")
+    if strict_required and required_missing > 0:
+        missing_names = [it["id"] for it in req_active if it["status"] == "missing"]
+        blocking_failures.append(f"{required_missing} required fine feature(s) missing: {', '.join(missing_names[:8])}")
+    if strict_required and required_partial > 0:
+        partial_names = [it["id"] for it in req_active if it["status"] == "partial"]
+        blocking_failures.append(f"{required_partial} required fine feature(s) only partial: {', '.join(partial_names[:8])}")
+    if completeness_bps < min_completeness_bps:
+        blocking_failures.append(
+            f"completeness {completeness_bps / 100:.2f}% below min_completeness {min_completeness_bps / 100:.2f}%"
+        )
+    if copied_source_lines > 0 and not any("copied source lines" in f for f in blocking_failures):
+        blocking_failures.append(f"clean-room overlap detected {copied_source_lines} copied source line(s)")
+
+    # Auto-emit gap-closing WorkOrders for missing/partial features
+    gap_items = [it for it in audited_items if it["status"] in {"missing", "partial"}]
+    gap_work_orders: list[dict[str, Any]] = []
+    if gap_items:
+        slug = re.sub(r"[^a-z0-9]+", "-", (feature or up_root.name).lower()).strip("-") or "teardown"
+        wo_id = f"WO-GAP-{re.sub(r'[^A-Z0-9]+', '', slug.upper())[:10] or 'FEAT'}"
+        criteria = [
+            f"Implement {it['id']} ({it['category']}, {it['status']}): {it.get('gap_reason') or 'missing in target'}."
+            for it in gap_items[:15]
+        ]
+        wo = WorkOrder(
+            id=wo_id,
+            title=f"Close {len(gap_items)} teardown completeness gap(s) for {feature or up_root.name}",
+            description=(
+                f"Close {missing_count} missing and {partial_count} partial fine features identified by "
+                f"rattle-teardown completeness gate against `{up_root.name}` ({license_audit['license_id']}).\n"
+                f"{LICENSE_AND_IP_RULE}"
+            ),
+            depends_on=[],
+            scope_files=list(target_files or [s[0] for s in tgt_sources[:5]] or [f"src/{slug}.py"]),
+            acceptance_criteria=criteria,
+            acceptance_cmd="python3 -m unittest discover -s tests -v",
+            proof_cmds=["python3 -m unittest discover -s tests -v"],
+            complexity=round(min(0.90, 0.35 + 0.03 * len(gap_items)), 2),
+            tags=["teardown", "completeness-gap", "clean-room"],
+            priority=10,
+        )
+        gap_work_orders.append(wo.to_dict())
+
+    elapsed_ms = round((time.perf_counter() - start) * 1000, 3)
+    receipt_payload = {
+        "mode": "completeness_gate",
+        "upstream_repo": str(up_root),
+        "target_repo": str(tgt_root),
+        "feature": feature,
+        "license_id": license_audit["license_id"],
+        "license_tier": license_audit["tier"],
+        "total_features": total_features,
+        "built_count": built_count,
+        "partial_count": partial_count,
+        "missing_count": missing_count,
+        "waived_count": waived_count,
+        "required_total": required_total,
+        "required_built": required_built,
+        "required_partial": required_partial,
+        "required_missing": required_missing,
+        "completeness_bps": completeness_bps,
+        "min_completeness_bps": min_completeness_bps,
+        "copied_source_lines": copied_source_lines,
+        "contract_passed": contract_passed,
+        "tests_passed": tests_passed,
+        "license_compliant": license_compliant,
+    }
+    receipt = build_teardown_receipt(receipt_payload, signing_key=signing_key)
+    receipt_ok, receipt_errs = verify_teardown_receipt(receipt, signing_key=signing_key)
+
+    eff_required_missing = required_missing + (required_partial if strict_required else 0)
+    gate_win = (
+        completeness_gate_is_win(
+            required_total=required_total,
+            required_built=required_built,
+            required_missing=eff_required_missing,
+            completeness_bps=completeness_bps,
+            min_completeness_bps=min_completeness_bps,
+            contract_passed=contract_passed,
+            tests_passed=tests_passed,
+            license_compliant=license_compliant,
+            copied_source_lines=copied_source_lines,
+            receipt_verified=receipt_ok,
+        )
+        and not blocking_failures
+    )
+
+    return {
+        "schema_version": "1.0",
+        "tool": "rattle-teardown",
+        "mode": "completeness_gate",
+        "verdict": "win" if gate_win else "rejected",
+        "passed": gate_win,
+        "upstream_repo": str(up_root),
+        "target_repo": str(tgt_root),
+        "feature": feature,
+        "summary": {
+            "total_features": total_features,
+            "active_features": active_total,
+            "built": built_count,
+            "partial": partial_count,
+            "missing": missing_count,
+            "waived": waived_count,
+            "waived_pct": waived_pct,
+            "required_total": required_total,
+            "required_built": required_built,
+            "required_partial": required_partial,
+            "required_missing": required_missing,
+            "completeness_bps": completeness_bps,
+            "completeness_pct": round(completeness_bps / 100.0, 2),
+            "strict_completeness_pct": round(strict_completeness_bps / 100.0, 2),
+            "required_completeness_pct": round(required_completeness_bps / 100.0, 2),
+            "min_completeness_bps": min_completeness_bps,
+            "copied_source_lines": copied_source_lines,
+            "analysis_ms": elapsed_ms,
+        },
+        "license_audit": license_audit,
+        "clean_room_overlap": overlap_report,
+        "checks": {
+            "contract_passed": contract_passed,
+            "contract_detail": contract_detail,
+            "tests_passed": tests_passed,
+            "assertions_count": assertions_count,
+            "negative_tests_count": negative_tests_count,
+            "license_compliant": license_compliant,
+            "license_issues": license_issues,
+            "receipt_verified": receipt_ok,
+            "receipt_errors": receipt_errs,
+        },
+        "blocking_failures": blocking_failures,
+        "items": audited_items,
+        "gap_work_orders": gap_work_orders,
+        "receipt": receipt,
+        "license_notice": LICENSE_AND_IP_RULE,
+    }
+
+
+def render_completeness_markdown(report: dict[str, Any]) -> str:
+    """Render a Teardown Completeness Gate report as a GitHub-flavored Markdown scorecard & gap table."""
+    s = report["summary"]
+    lic = report.get("license_audit") or {}
+    lines = [
+        f"# Teardown Completeness Gate: `{report.get('feature') or Path(report['upstream_repo']).name}`",
+        "",
+        f"- **Verdict:** `{report['verdict'].upper()}` (`passed={report['passed']}`)",
+        f"- **Upstream:** `{report['upstream_repo']}` (`{lic.get('license_id', 'UNKNOWN')}` / `{lic.get('tier', 'clean_room_only')}`)",
+        f"- **Target:** `{report['target_repo']}`",
+        f"- **Completeness:** `{s['completeness_pct']:.2f}%` weighted (`{s['strict_completeness_pct']:.2f}%` strict, threshold `{s['min_completeness_bps'] / 100:.2f}%`)",
+        f"- **Counts:** `{s['built']}` built, `{s['partial']}` partial, `{s['missing']}` missing, `{s['waived']}` waived (of `{s['total_features']}` total; required `{s['required_built']}/{s['required_total']}`)",
+        f"- **Clean-Room Copied Lines:** `{s['copied_source_lines']}`",
+        f"- **Receipt SHA-256:** `{(report.get('receipt') or {}).get('payload_sha256', '')[:24]}`",
+        "",
+    ]
+    if report.get("blocking_failures"):
+        lines.append("## Blocking Failures")
+        for bf in report["blocking_failures"]:
+            lines.append(f"- {bf}")
+        lines.append("")
+    lines.extend([
+        "## Fine-Feature Gap Table",
+        "",
+        "| ID | Category | Priority | Status | Upstream Ref | Target Ref | Notes |",
+        "|---|---|---|---|---|---|---|",
+    ])
+    order = {"missing": 0, "partial": 1, "waived": 2, "built": 3}
+    sorted_items = sorted(report.get("items") or [], key=lambda it: (order.get(it["status"], 9), it["priority"] != "required", it["id"]))
+    for it in sorted_items:
+        uref = it.get("upstream_ref") or {}
+        u_str = f"`{uref.get('file', '')}:{uref.get('line', '')}`" if uref.get("file") else "-"
+        tref = it.get("target_ref") or {}
+        t_str = f"`{tref.get('file', '')}:{tref.get('line', '')}`" if tref.get("file") else ("-" if not tref else str(tref))
+        note = str(it.get("gap_reason") or "").replace("|", "\\|")
+        lines.append(f"| `{it['id']}` | {it['category']} | {it['priority']} | **{it['status']}** | {u_str} | {t_str} | {note} |")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def scaffold_teardown(repo: Path) -> list[Path]:

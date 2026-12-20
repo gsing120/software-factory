@@ -8,12 +8,15 @@ from pathlib import Path
 from unittest import mock
 
 from software_factory.browse import (
+    BrowseSession,
     browse_target,
     demo_browse,
+    extract_accessibility_refs,
     extract_forms,
     extract_links,
     extract_page,
     fetch_page,
+    query_selector_all,
     rattle_browse_contract_text,
     rattle_browse_source_text,
     scaffold_browse,
@@ -111,6 +114,49 @@ class _TestHTTPHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
             self.end_headers()
+        elif self.path == "/session-start":
+            body = (
+                b"<html><head><title>Start</title></head><body>"
+                b"<a href='/session-next'>Go Next</a>"
+                b"<form action='/session-echo' method='post'>"
+                b"<input type='text' name='note'>"
+                b"<button type='submit'>Send</button>"
+                b"</form></body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Set-Cookie", "sid=abc123; Path=/")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/session-next":
+            cookie = self.headers.get("Cookie", "")
+            body = f"<html><head><title>Next</title></head><body><p>Cookie={cookie}</p></body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/redir-loop/"):
+            step = int(self.path.rsplit("/", 1)[-1])
+            self.send_response(302)
+            self.send_header("Location", f"/redir-loop/{step + 1}")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self) -> None:
+        if self.path == "/session-echo":
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            cookie = self.headers.get("Cookie", "")
+            body = f"<html><head><title>Echo</title></head><body><p>POST:{raw}|C:{cookie}</p></body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self.send_response(404)
             self.end_headers()
@@ -471,6 +517,133 @@ class BrowseContractScaffoldAndDemoTests(unittest.TestCase):
         # Repository itself passes Rattle contract guard with 0 findings
         repo_gate = check_rattle_contracts(Path("."))
         self.assertTrue(repo_gate.passed, repo_gate.output_tail)
+
+
+class BrowseSessionAndDomTests(unittest.TestCase):
+    def test_browse_session_cookies_history_follow_submit_and_max_redirects(self):
+        server = http.server.HTTPServer(("127.0.0.1", 0), _TestHTTPHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            sess = BrowseSession(allow_network=True, allow_private_hosts=True, max_redirects=3)
+            p1 = sess.goto(f"{base}/session-start")
+            self.assertEqual(p1["verdict"], "win")
+            self.assertEqual(p1["title"], "Start")
+
+            # Follow link by text -> cookie persisted!
+            p2 = sess.follow("Go Next")
+            self.assertEqual(p2["verdict"], "win")
+            self.assertIn("Cookie=sid=abc123", p2["text"])
+
+            # History back & forward
+            back_page = sess.back()
+            self.assertEqual(back_page["title"], "Start")
+            fwd_page = sess.forward()
+            self.assertEqual(fwd_page["title"], "Next")
+
+            # Go back and submit POST form with cookie preserved
+            sess.back()
+            p3 = sess.submit_form(0, {"note": "hello-factory"})
+            self.assertEqual(p3["verdict"], "win")
+            self.assertIn("POST:note=hello-factory", p3["text"])
+            self.assertIn("sid=abc123", p3["text"])
+
+            # Exceeding max_redirects is blocked
+            loop_res = sess.goto(f"{base}/redir-loop/0")
+            self.assertEqual(loop_res["verdict"], "rejected")
+            self.assertTrue(any("max_redirects" in r for r in loop_res["reasons"]))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_allowed_root_confinement_for_file_uri(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "sandbox"
+            outside = Path(tmp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            inside_f = root / "ok.html"
+            inside_f.write_text("<html><body>Inside</body></html>", encoding="utf-8")
+            outside_f = outside / "secret.html"
+            outside_f.write_text("<html><body>Outside</body></html>", encoding="utf-8")
+
+            sess = BrowseSession(allow_network=False, allowed_root=root)
+            ok_res = sess.goto(inside_f.as_uri())
+            self.assertEqual(ok_res["verdict"], "win")
+            self.assertIn("Inside", ok_res["text"])
+
+            bad_res = sess.goto(outside_f.as_uri())
+            self.assertEqual(bad_res["verdict"], "rejected")
+            self.assertTrue(any("allowed_root" in r for r in bad_res["reasons"]))
+
+    def test_query_selector_all_engine(self):
+        html = """
+        <div id="app" class="shell main">
+          <nav><ul class="menu"><li class="item active"><a href="/a" data-role="nav">Alpha</a></li>
+          <li class="item"><a href="/b" data-role="sub">Beta</a></li></ul></nav>
+          <section class="card"><p>Direct</p><div><p>Nested</p></div></section>
+        </div>
+        """
+        self.assertEqual(len(query_selector_all(html, "#app")), 1)
+        self.assertEqual(len(query_selector_all(html, "li.item")), 2)
+        self.assertEqual(len(query_selector_all(html, "li.item.active")), 1)
+        self.assertEqual(query_selector_all(html, "a[data-role=nav]")[0]["text"], "Alpha")
+        self.assertEqual(len(query_selector_all(html, "a[data-role]")), 2)
+        self.assertEqual([n["text"] for n in query_selector_all(html, "section.card p")], ["Direct", "Nested"])
+        self.assertEqual([n["text"] for n in query_selector_all(html, "section.card > p")], ["Direct"])
+
+    def test_accessibility_refs_images_and_json_ld(self):
+        html = """<!doctype html>
+        <html><head>
+          <script type="application/ld+json">{"@type": "Article", "name": "Rattle Spec"}</script>
+        </head><body>
+          <a href="/docs">Read Docs</a>
+          <a href="javascript:alert(1)">Bad Link</a>
+          <div style="display:none"><button>Hidden Trap</button></div>
+          <button id="go">Launch</button>
+          <input type="text" name="q" placeholder="Search...">
+          <select name="env"><option value="prod">Prod</option></select>
+          <img src="/logo.png" alt="Factory Logo">
+        </body></html>
+        """
+        a11y = extract_accessibility_refs(html)
+        refs = a11y["refs"]
+        self.assertEqual([r["ref"] for r in refs], ["@e1", "@e2", "@e3", "@e4"])
+        self.assertEqual([r["role"] for r in refs], ["link", "button", "textbox", "combobox"])
+        self.assertFalse(any("Hidden" in r["name"] or "Bad Link" in r["name"] for r in refs))
+        self.assertEqual(a11y["images"], [{"alt": "Factory Logo", "src": "/logo.png"}])
+
+        page = extract_page(html, allow_network=False)
+        self.assertEqual(page["json_ld"], [{"@type": "Article", "name": "Rattle Spec"}])
+
+    def test_stealth_stripping_pre_newlines_and_ordered_list(self):
+        html = (
+            "<html><body>"
+            "<div style='position:absolute; left:-9999px'>offscreen left injection</div>"
+            "<div style='clip:rect(0,0,0,0)'>clipped rect injection</div>"
+            "<div style='clip-path:inset(100%)'>clip path injection</div>"
+            "<span style='color:transparent'>transparent text injection</span>"
+            "<p>Hel\u200blo\u202e Wo\ufeffrld</p>"
+            "<pre><code>line1\nline2\nline3</code></pre>"
+            "<ol><li>First step</li><li>Second step</li></ol>"
+            "</body></html>"
+        )
+        res = extract_page(html, allow_network=False)
+        for hidden in ("offscreen left", "clipped rect", "clip path", "transparent text"):
+            self.assertNotIn(hidden, res["text"])
+        self.assertIn("Hello World", res["text"])
+        self.assertNotIn("\u200b", res["text"])
+        self.assertNotIn("\u202e", res["text"])
+        self.assertNotIn("\ufeff", res["text"])
+        self.assertIn("line1\nline2\nline3", res["text"])
+        self.assertIn("```\nline1\nline2\nline3\n```", res["markdown"])
+        self.assertIn("1. First step", res["text"])
+        self.assertIn("2. Second step", res["text"])
+        self.assertIn("1. First step", res["markdown"])
+        self.assertIn("2. Second step", res["markdown"])
 
 
 if __name__ == "__main__":

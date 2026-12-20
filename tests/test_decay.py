@@ -558,5 +558,161 @@ class DecayWorkflowAndDemoTests(unittest.TestCase):
         self.assertFalse(entry_is_stale(200, 200, pinned=False))
 
 
+class DecayFineFeaturesTests(unittest.TestCase):
+    def test_modulation_api_amplify_suppress_unpin_and_base_weight_reset(self) -> None:
+        ledger = AttentionLedger(half_life=6.0)
+        ledger.touch("topic/x", turn=0, weight=2.0)
+        self.assertAlmostEqual(ledger.entries["topic/x"].base_weight, 2.0)
+
+        # Touch without weight preserves existing base_weight
+        ledger.touch("topic/x", turn=1)
+        self.assertAlmostEqual(ledger.entries["topic/x"].base_weight, 2.0)
+
+        # Passing base_weight=1.0 explicitly resets base_weight cleanly
+        ledger.touch("topic/x", turn=2, base_weight=1.0)
+        self.assertAlmostEqual(ledger.entries["topic/x"].base_weight, 1.0)
+
+        # Amplify and suppress adjust base_weight and score predictably
+        score_base = ledger.score("topic/x", current_turn=2)
+        ledger.amplify("topic/x", factor=1.5)
+        self.assertAlmostEqual(ledger.entries["topic/x"].base_weight, 1.5)
+        self.assertAlmostEqual(ledger.score("topic/x", current_turn=2), score_base * 1.5, places=4)
+
+        ledger.suppress("topic/x", factor=0.25)
+        self.assertAlmostEqual(ledger.entries["topic/x"].base_weight, 0.375)
+        self.assertLess(ledger.score("topic/x", current_turn=2), score_base * 0.5)
+
+        # pin / unpin lifecycle
+        ledger.pin("topic/x")
+        self.assertTrue(ledger.entries["topic/x"].pinned)
+        self.assertFalse(ledger.is_stale("topic/x", current_turn=100, threshold=0.20))
+
+        ledger.unpin("topic/x")
+        self.assertFalse(ledger.entries["topic/x"].pinned)
+        self.assertTrue(ledger.is_stale("topic/x", current_turn=100, threshold=0.20))
+        self.assertEqual(ledger.evict_stale(current_turn=100, threshold=0.20), ["topic/x"])
+
+        with self.assertRaises(KeyError):
+            ledger.amplify("missing/key")
+        with self.assertRaises(KeyError):
+            ledger.suppress("missing/key")
+        with self.assertRaises(KeyError):
+            ledger.unpin("missing/key")
+        with self.assertRaises(ValueError):
+            ledger.touch("topic/y", turn=0)
+            ledger.amplify("topic/y", factor=0.0)
+
+    def test_entity_pathways_bounded_one_hop_spreading_activation(self) -> None:
+        ledger = AttentionLedger(half_life=6.0)
+        ledger.touch("node/a", turn=0)
+        ledger.touch("node/b", turn=0, pinned=False)
+        ledger.touch("node/c", turn=0, pinned=False)
+        ledger.touch("node/p", turn=0, pinned=True)
+
+        ledger.link("node/a", "node/b", weight=0.4)
+        ledger.link("node/b", "node/c", weight=0.4)
+        ledger.link("node/a", "node/p", weight=0.5)
+
+        score_b_before = ledger.score("node/b", current_turn=18)
+        score_c_before = ledger.score("node/c", current_turn=18)
+
+        # Touching node/a at turn 18 boosts 1-hop neighbor node/b, NOT 2-hop node/c
+        ledger.touch("node/a", turn=18)
+        score_b_after = ledger.score("node/b", current_turn=18)
+        score_c_after = ledger.score("node/c", current_turn=18)
+
+        self.assertGreater(score_b_after, score_b_before)
+        self.assertEqual(score_c_after, score_c_before)
+        # Pinned status must never be mutated by spreading activation
+        self.assertFalse(ledger.entries["node/b"].pinned)
+        self.assertTrue(ledger.entries["node/p"].pinned)
+
+        # Repeated touches stay strictly bounded
+        for t in range(19, 40):
+            ledger.touch("node/a", turn=t)
+        self.assertLessEqual(ledger.entries["node/b"].activation_boost, 1.0)
+
+        with self.assertRaises(ValueError):
+            ledger.link("node/a", "node/a", weight=0.4)
+        with self.assertRaises(ValueError):
+            ledger.link("node/a", "node/b", weight=1.5)
+
+    def test_per_key_and_namespace_custom_half_lives(self) -> None:
+        ledger = AttentionLedger(half_life=6.0)
+        ledger.set_namespace_half_life("sys/", 12.0)
+        ledger.set_namespace_half_life("sys/core/", 24.0)
+
+        ledger.touch("default/item", turn=0)
+        ledger.touch("sys/item", turn=0)
+        ledger.touch("sys/core/item", turn=0)
+        ledger.touch("sys/custom", turn=0, half_life=3.0)
+
+        self.assertEqual(ledger.effective_half_life("default/item"), 6.0)
+        self.assertEqual(ledger.effective_half_life("sys/item"), 12.0)
+        self.assertEqual(ledger.effective_half_life("sys/core/item"), 24.0)
+        self.assertEqual(ledger.effective_half_life("sys/custom"), 3.0)
+
+        # At turn 12: sys/item decayed by 1 half-life (0.5), default/item by 2 (0.25), sys/custom by 4 (0.0625)
+        base_t0 = ledger.score("sys/item", current_turn=0)
+        self.assertAlmostEqual(ledger.score("sys/item", current_turn=12), base_t0 * 0.5, places=5)
+        self.assertAlmostEqual(ledger.score("default/item", current_turn=12), base_t0 * 0.25, places=5)
+        self.assertAlmostEqual(ledger.score("sys/custom", current_turn=12), base_t0 * 0.0625, places=5)
+        self.assertGreater(
+            ledger.score("sys/core/item", current_turn=12),
+            ledger.score("sys/item", current_turn=12),
+        )
+
+    def test_wall_clock_decay_mode_and_now_ts(self) -> None:
+        with self.assertRaises(ValueError):
+            AttentionLedger(decay_mode="invalid")
+
+        ledger = AttentionLedger(decay_mode="wall_clock", half_life_seconds=60.0)
+        ledger.touch("wc/topic", turn=0, now_ts=1000.0)
+        s0 = ledger.score("wc/topic", now_ts=1000.0)
+        s60 = ledger.score("wc/topic", now_ts=1060.0)
+        s120 = ledger.score("wc/topic", now_ts=1120.0)
+
+        self.assertAlmostEqual(s60, s0 * 0.5, places=5)
+        self.assertAlmostEqual(s120, s0 * 0.25, places=5)
+        self.assertFalse(ledger.is_stale("wc/topic", threshold=0.20, now_ts=1060.0))
+        self.assertTrue(ledger.is_stale("wc/topic", threshold=0.20, now_ts=1600.0))
+        self.assertEqual(ledger.evict_stale(threshold=0.20, now_ts=1600.0), ["wc/topic"])
+
+    def test_atomic_persistence_and_wal_event_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ATTENTION_LEDGER_RELPATH
+            ledger = AttentionLedger(half_life=6.0)
+            ledger.set_namespace_half_life("arch/", 18.0)
+            ledger.touch("arch/a", turn=1, now_ts=100.0)
+            ledger.touch("arch/b", turn=1, now_ts=101.0)
+            ledger.link("arch/a", "arch/b", weight=0.5, now_ts=102.0)
+            ledger.amplify("arch/a", factor=2.0, now_ts=103.0)
+            ledger.suppress("arch/b", factor=0.5, now_ts=104.0)
+            ledger.pin("arch/a", now_ts=105.0)
+            ledger.unpin("arch/a", now_ts=106.0)
+            ledger.evict_stale(current_turn=100, threshold=0.20, now_ts=107.0)
+
+            ops = [ev["op"] for ev in ledger.events]
+            self.assertEqual(
+                ops,
+                ["touch", "touch", "link", "amplify", "suppress", "pin", "unpin", "evict", "evict"],
+            )
+            self.assertTrue(all("turn" in ev and "ts" in ev for ev in ledger.events))
+
+            with mock.patch("software_factory.decay.os.replace", wraps=os.replace) as replace_spy:
+                ledger.save(path)
+                self.assertEqual(replace_spy.call_count, 1)
+
+            # No leftover temp files in directory
+            siblings = [p.name for p in path.parent.iterdir()]
+            self.assertEqual(siblings, ["attention.json"])
+
+            reloaded = AttentionLedger.load(path)
+            self.assertEqual(reloaded.to_dict(), ledger.to_dict())
+            self.assertEqual(reloaded.namespace_half_lives, {"arch/": 18.0})
+            self.assertEqual(reloaded.links["arch/a"]["arch/b"], 0.5)
+            self.assertEqual(len(reloaded.events), len(ledger.events))
+
+
 if __name__ == "__main__":
     unittest.main()

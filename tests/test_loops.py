@@ -6,7 +6,9 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
+import software_factory.teardown as teardown_mod
 from software_factory.cli import main
 from software_factory.gates import check_rattle_contracts
 from software_factory.learning import promote_lessons
@@ -18,8 +20,10 @@ from software_factory.loops import (
     Criterion,
     FailurePacket,
     LoopBudget,
+    LoopGraph,
     LoopSpec,
     MakerAttempt,
+    StageNode,
     _sha256_json,
     default_checker,
     demo_loops,
@@ -30,6 +34,7 @@ from software_factory.loops import (
     rattle_loops_source_text,
     run_loop,
     run_loop_from_spec_file,
+    run_loop_graph,
     scaffold_loops,
     verify_hash_chain,
     verify_loop_receipt,
@@ -466,6 +471,303 @@ class RattleLoopsTests(unittest.TestCase):
         self.assertEqual(rt_path.read_text(encoding="utf-8"), rattle_loops_source_text())
         gate = check_rattle_contracts(repo_root)
         self.assertTrue(gate.passed, gate.output_tail)
+
+
+class RattleLoopsFineFeaturesTests(unittest.TestCase):
+    def test_ban_hygiene_runs_real_factory_bans_rules(self) -> None:
+        spec = LoopSpec(
+            loop_id="LOOP-BANS-01",
+            goal="Verify real bans.py rules inside ban_hygiene criterion",
+            maker=AgentConfig(name="maker", role="maker"),
+            checker=AgentConfig(name="checker", role="checker"),
+            completion_criteria=CompletionCriteriaContract(
+                contract_id="bans-v1",
+                summary="Must pass all builtin factory ban rules",
+                criteria=[
+                    Criterion(
+                        id="C_bans",
+                        description="Zero factory ban violations",
+                        kind="ban_hygiene",
+                    ),
+                ],
+            ),
+            budget=LoopBudget(max_iterations=2),
+        )
+
+        # Violation cases caught by real bans.py rules beyond basic placeholder/silent-except checks
+        bad_samples = [
+            ("AGENT-LINT-SUPPRESS", {"app.py": "x = 1  # type: " + "ignore\n"}),
+            ("AGENT-EXPLANATORY-COMMENT", {"app.py": "# Fix: workaround for caller\nx = 1\n"}),
+            ("AGENT-HARDCODED-HOME", {"app.py": 'PATH = "/Users' + '/alice/data"\n'}),
+            ("PY-SLEEP-IN-TESTS", {"test_app.py": "import time\ntime.sleep(0.1)\n"}),
+        ]
+        for expected_rule_id, artifacts in bad_samples:
+            verdict = default_checker(
+                spec,
+                MakerAttempt(iteration=1, summary="bad", artifacts=artifacts, claims_done=True),
+            )
+            self.assertFalse(verdict.approved, f"Expected {expected_rule_id} to fail ban_hygiene")
+            self.assertIn(expected_rule_id, verdict.results[0].failure_reason)
+
+        # Clean code passes
+        clean_verdict = default_checker(
+            spec,
+            MakerAttempt(
+                iteration=1,
+                summary="clean",
+                artifacts={"app.py": "def inc(x: int) -> int:\n    return x + 1\n"},
+                claims_done=True,
+            ),
+        )
+        self.assertTrue(clean_verdict.approved, clean_verdict.results[0].evidence)
+
+    def test_loop_graph_multi_stage_sop_and_rollback(self) -> None:
+        # 4-stage SOP DAG: planner -> implementer -> reviewer -> tester
+        # On visit 1, implementer omits negative check -> passes implementer & reviewer,
+        # fails tester -> rolls back to implementer with FailurePacket -> visit 2 succeeds!
+        implementer_seen_rollbacks: list[FailurePacket | None] = []
+
+        def _planner(spec: LoopSpec, iteration: int, fp: FailurePacket | None) -> MakerAttempt:
+            return MakerAttempt(
+                iteration=iteration,
+                summary="Architecture plan",
+                artifacts={"plan.md": "# Plan\n- Implement safe_div(a, b)\n- Reject b == 0\n"},
+                claims_done=True,
+                tokens_used=100,
+            )
+
+        def _implementer(
+            spec: LoopSpec,
+            iteration: int,
+            fp: FailurePacket | None,
+            ctx: dict,
+        ) -> MakerAttempt:
+            implementer_seen_rollbacks.append(fp)
+            if ctx["visit"] == 1:
+                code = "def safe_div(a, b):\n    return a / b\n"
+            else:
+                code = (
+                    "def safe_div(a, b):\n"
+                    "    if b == 0:\n"
+                    "        raise ValueError('zero divisor')\n"
+                    "    return a / b\n"
+                )
+            return MakerAttempt(
+                iteration=iteration,
+                summary=f"Implementation visit {ctx['visit']}",
+                artifacts={"calc.py": code},
+                claims_done=True,
+                tokens_used=150,
+            )
+
+        def _reviewer(spec: LoopSpec, iteration: int, fp: FailurePacket | None) -> MakerAttempt:
+            return MakerAttempt(
+                iteration=iteration,
+                summary="Review report",
+                artifacts={"review.md": "REVIEW_APPROVED: clean structure\n"},
+                claims_done=True,
+                tokens_used=100,
+            )
+
+        def _tester(spec: LoopSpec, iteration: int, fp: FailurePacket | None) -> MakerAttempt:
+            return MakerAttempt(
+                iteration=iteration,
+                summary="Execute acceptance tests",
+                artifacts={"test_report.txt": "tested\n"},
+                claims_done=True,
+                tokens_used=100,
+            )
+
+        nodes = [
+            StageNode(
+                id="planner",
+                role="planner",
+                maker=_planner,
+                criteria=[
+                    Criterion(id="P1", description="Plan mentions safe_div", kind="contains", artifact="plan.md", target="safe_div"),
+                ],
+                next_stage="implementer",
+                rollback_stage=None,
+                max_stage_iterations=1,
+            ),
+            StageNode(
+                id="implementer",
+                role="implementer",
+                maker=_implementer,
+                criteria=[
+                    Criterion(id="I1", description="safe_div(6, 2) == 3", kind="python_exec", artifact="calc.py", target="assert safe_div(6, 2) == 3"),
+                    Criterion(id="I2", description="Ban hygiene", kind="ban_hygiene", artifact="calc.py"),
+                ],
+                next_stage="reviewer",
+                rollback_stage="planner",
+                max_stage_iterations=1,
+            ),
+            StageNode(
+                id="reviewer",
+                role="reviewer",
+                maker=_reviewer,
+                criteria=[
+                    Criterion(id="R1", description="Review approved", kind="contains", artifact="review.md", target="REVIEW_APPROVED"),
+                ],
+                next_stage="tester",
+                rollback_stage="implementer",
+                max_stage_iterations=1,
+            ),
+            StageNode(
+                id="tester",
+                role="tester",
+                maker=_tester,
+                criteria=[
+                    Criterion(
+                        id="T1",
+                        description="safe_div(1, 0) raises ValueError",
+                        kind="python_exec",
+                        artifact="calc.py",
+                        target=(
+                            "ok = False\n"
+                            "try:\n    safe_div(1, 0)\nexcept ValueError:\n    ok = True\n"
+                            "assert ok\n"
+                        ),
+                    ),
+                ],
+                next_stage=None,
+                rollback_stage="implementer",
+                max_stage_iterations=1,
+            ),
+        ]
+
+        res = run_loop_graph(nodes, entry_stage="planner", max_total_iterations=12)
+        self.assertTrue(res["done"], res)
+        self.assertEqual(res["verdict"], "win")
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(res["final_stage"], "tester")
+        self.assertEqual(res["rollback_count"], 1)
+        self.assertEqual(res["rollbacks"][0]["from"], "tester")
+        self.assertEqual(res["rollbacks"][0]["to"], "implementer")
+        self.assertEqual(res["rollbacks"][0]["failed_criteria_ids"], ["T1"])
+        # Implementer received None on visit 1 and tester's FailurePacket on visit 2
+        self.assertEqual(len(implementer_seen_rollbacks), 2)
+        self.assertIsNone(implementer_seen_rollbacks[0])
+        self.assertIsNotNone(implementer_seen_rollbacks[1])
+        assert implementer_seen_rollbacks[1] is not None
+        self.assertEqual(implementer_seen_rollbacks[1].failed_criteria[0]["criterion_id"], "T1")
+        # 1 (planner) + 1 (impl v1) + 1 (rev v1) + 1 (test v1 fail) + 1 (impl v2) + 1 (rev v2) + 1 (test v2 pass) = 7
+        self.assertEqual(res["total_iterations"], 7)
+
+        # Budget cap stops an infinite rollback cycle
+        stuck_nodes = [
+            StageNode(
+                id="impl",
+                role="implementer",
+                maker=lambda s, i, fp: MakerAttempt(iteration=i, summary="impl", artifacts={"a.txt": "bad"}, claims_done=True),
+                criteria=[Criterion(id="C1", description="has a", kind="contains", artifact="a.txt", target="bad")],
+                next_stage="test",
+                rollback_stage=None,
+                max_stage_iterations=1,
+            ),
+            StageNode(
+                id="test",
+                role="tester",
+                maker=lambda s, i, fp: MakerAttempt(iteration=i, summary="test", artifacts={}, claims_done=True),
+                criteria=[Criterion(id="C2", description="must be good", kind="contains", artifact="a.txt", target="good")],
+                next_stage=None,
+                rollback_stage="impl",
+                max_stage_iterations=1,
+            ),
+        ]
+        capped = LoopGraph(stuck_nodes, entry_stage="impl").run(max_total_iterations=4)
+        self.assertFalse(capped["done"])
+        self.assertEqual(capped["verdict"], "rejected")
+        self.assertEqual(capped["status"], "incomplete_max_total_iterations")
+        self.assertEqual(capped["total_iterations"], 4)
+
+        # Invalid graph rejected under default deny
+        bad_graph = run_loop_graph(nodes, entry_stage="nonexistent", max_total_iterations=5)
+        self.assertFalse(bad_graph["done"])
+        self.assertEqual(bad_graph["status"], "rejected_invalid_graph")
+
+    def test_teardown_completeness_criterion_delegates_lazily(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            up = Path(tmp) / "upstream"
+            tgt = Path(tmp) / "target"
+            up.mkdir()
+            tgt.mkdir()
+
+            spec = LoopSpec(
+                loop_id="LOOP-TEARDOWN-01",
+                goal="Enforce teardown completeness gate",
+                maker=AgentConfig(name="maker", role="maker"),
+                checker=AgentConfig(name="checker", role="checker"),
+                completion_criteria=CompletionCriteriaContract(
+                    contract_id="teardown-v1",
+                    summary="Completeness >= 9000 bps",
+                    criteria=[
+                        Criterion(
+                            id="C_td",
+                            description="Teardown completeness >= 9000 bps",
+                            kind="teardown_completeness",
+                            config={
+                                "upstream_repo": str(up),
+                                "target_repo": str(tgt),
+                                "min_completeness_bps": 9000,
+                            },
+                        ),
+                    ],
+                ),
+                budget=LoopBudget(max_iterations=2),
+            )
+
+            # Passing audit delegates lazily and approves loop
+            def _pass_audit(upstream_repo: Path, target_repo: Path, min_completeness_bps: int = 9000) -> dict:
+                self.assertEqual(upstream_repo, up)
+                self.assertEqual(target_repo, tgt)
+                self.assertEqual(min_completeness_bps, 9000)
+                return {"verdict": "win", "completeness_bps": 9600}
+
+            with mock.patch.object(teardown_mod, "audit_teardown_completeness", _pass_audit, create=True):
+                res_pass = run_loop(
+                    spec,
+                    lambda s, i, fp: MakerAttempt(iteration=i, summary="rebuilt", artifacts={"ok.txt": "1"}, claims_done=True),
+                )
+                self.assertTrue(res_pass["done"], res_pass)
+                self.assertEqual(res_pass["verdict"], "win")
+
+            # Failing audit (< min_completeness_bps) rejects loop
+            def _fail_audit(upstream_repo: Path, target_repo: Path, min_completeness_bps: int = 9000) -> dict:
+                return {"verdict": "rejected", "completeness_bps": 6200, "missing_items": ["route:/health"]}
+
+            with mock.patch.object(teardown_mod, "audit_teardown_completeness", _fail_audit, create=True):
+                res_fail = run_loop(
+                    spec,
+                    lambda s, i, fp: MakerAttempt(iteration=i, summary="partial", artifacts={"ok.txt": "1"}, claims_done=True),
+                )
+                self.assertFalse(res_fail["done"])
+                self.assertEqual(res_fail["verdict"], "rejected")
+                ev = res_fail["iterations"][0]["checker_verdict"]["results"][0]["failure_reason"]
+                self.assertIn("6200bps", ev)
+                self.assertIn("route:/health", ev)
+
+            # Missing repo config rejected under default deny
+            missing_spec = LoopSpec(
+                loop_id="LOOP-TEARDOWN-02",
+                goal="Missing config rejected",
+                maker=AgentConfig(name="maker", role="maker"),
+                checker=AgentConfig(name="checker", role="checker"),
+                completion_criteria=CompletionCriteriaContract(
+                    contract_id="teardown-v2",
+                    summary="Missing repos",
+                    criteria=[
+                        Criterion(id="C_td_bad", description="Missing repos", kind="teardown_completeness", config={}),
+                    ],
+                ),
+                budget=LoopBudget(max_iterations=1),
+            )
+            res_missing = run_loop(
+                missing_spec,
+                lambda s, i, fp: MakerAttempt(iteration=i, summary="x", artifacts={}, claims_done=True),
+            )
+            self.assertFalse(res_missing["done"])
+            self.assertEqual(res_missing["verdict"], "rejected")
 
 
 if __name__ == "__main__":

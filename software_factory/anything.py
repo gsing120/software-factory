@@ -18,10 +18,13 @@ Zero third-party dependencies (Python 3.11+ standard library only).
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import hashlib
 import hmac
+import importlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -29,6 +32,7 @@ import re
 import sys
 import tempfile
 import time
+import unittest
 from pathlib import Path
 from typing import Any, Callable
 
@@ -612,6 +616,25 @@ def _rejected_recording(
     return result
 
 
+class _CaptureStream(io.StringIO):
+    """Nested-call-safe stdio capture stream that forwards to outer captures only."""
+
+    def __init__(self, parent: Any) -> None:
+        super().__init__()
+        self._parent = parent if isinstance(parent, _CaptureStream) else None
+
+    def write(self, data: str) -> int:
+        written = super().write(data)
+        if self._parent is not None:
+            self._parent.write(data)
+        return written
+
+    def flush(self) -> None:
+        super().flush()
+        if self._parent is not None:
+            self._parent.flush()
+
+
 def record_module(
     module_path: Path,
     *,
@@ -713,11 +736,21 @@ def record_module(
             )
             slot_idx = len(traces)
             traces.append({})
+            prev_out = sys.stdout
+            prev_err = sys.stderr
+            out_cap = _CaptureStream(prev_out)
+            err_cap = _CaptureStream(prev_err)
+            sys.stdout = out_cap
+            sys.stderr = err_cap
             t0 = time.perf_counter()
             try:
                 ret_val = orig_fn(*args, **kwargs)
             except Exception as exc:
                 duration_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+                captured_out = out_cap.getvalue()
+                captured_err = err_cap.getvalue()
+                sys.stdout = prev_out
+                sys.stderr = prev_err
                 exc_type = type(exc).__name__
                 output_sha256 = _sha256_json(
                     {
@@ -735,12 +768,21 @@ def record_module(
                     "return_value": None,
                     "exception_type": exc_type,
                     "exception_message": str(exc),
+                    "stdout": captured_out,
+                    "stderr": captured_err,
                     "duration_ms": duration_ms,
                     "input_sha256": input_sha256,
                     "output_sha256": output_sha256,
                 }
                 raise
+            finally:
+                if sys.stdout is out_cap:
+                    sys.stdout = prev_out
+                if sys.stderr is err_cap:
+                    sys.stderr = prev_err
             duration_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+            captured_out = out_cap.getvalue()
+            captured_err = err_cap.getvalue()
             snap_ret = _to_json_safe(ret_val)
             output_sha256 = _sha256_json(
                 {
@@ -758,6 +800,8 @@ def record_module(
                 "return_value": snap_ret,
                 "exception_type": None,
                 "exception_message": "",
+                "stdout": captured_out,
+                "stderr": captured_err,
                 "duration_ms": duration_ms,
                 "input_sha256": input_sha256,
                 "output_sha256": output_sha256,
@@ -886,6 +930,210 @@ def record_module(
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
     return result
+
+
+def record_from_unittest(
+    module_path: Path,
+    test_module_path_or_dir: Path,
+    *,
+    pattern: str = "test*.py",
+    import_name: str = "",
+    require_tests_pass: bool = True,
+    out_path: Path | None = None,
+    receipt_key: str | None = None,
+) -> dict[str, Any]:
+    """Run unittest discovery against an instrumented module to record real behavior traces."""
+    target = Path(module_path).resolve()
+    test_target = Path(test_module_path_or_dir).resolve()
+    if not test_target.exists():
+        return _rejected_recording(
+            target,
+            [f"unittest target not found: {test_target}"],
+            out_path=out_path,
+            receipt_key=receipt_key,
+        )
+
+    unittest_summary: dict[str, Any] = {
+        "tests_run": 0,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "was_successful": False,
+        "test_target": str(test_target),
+    }
+
+    def _run_suite(mod: Any) -> None:
+        alias_names: list[str] = []
+        primary_name = import_name.strip() or target.stem
+        alias_names.append(primary_name)
+        if not import_name.strip() and (target.parent / "__init__.py").is_file():
+            pkg_alias = f"{target.parent.name}.{target.stem}"
+            if pkg_alias not in alias_names:
+                alias_names.append(pkg_alias)
+
+        saved_modules: dict[str, Any] = {}
+        pre_modules = set(sys.modules.keys())
+        orig_sys_path = list(sys.path)
+        search_dirs: list[str] = [str(target.parent)]
+        if (target.parent / "__init__.py").is_file():
+            search_dirs.append(str(target.parent.parent))
+        test_dir = test_target if test_target.is_dir() else test_target.parent
+        if str(test_dir) not in search_dirs:
+            search_dirs.append(str(test_dir))
+
+        try:
+            for sdir in reversed(search_dirs):
+                if sdir not in sys.path:
+                    sys.path.insert(0, sdir)
+            for name in alias_names:
+                if name in sys.modules:
+                    saved_modules[name] = sys.modules[name]
+                sys.modules[name] = mod
+
+            loader = unittest.TestLoader()
+            if test_target.is_file():
+                suite = loader.discover(
+                    start_dir=str(test_target.parent),
+                    pattern=test_target.name,
+                )
+            else:
+                suite = loader.discover(
+                    start_dir=str(test_target),
+                    pattern=pattern,
+                )
+
+            runner_buf = io.StringIO()
+            runner = unittest.TextTestRunner(stream=runner_buf, verbosity=0)
+            result = runner.run(suite)
+            unittest_summary.update(
+                {
+                    "tests_run": int(result.testsRun),
+                    "failures": len(result.failures),
+                    "errors": len(result.errors),
+                    "skipped": len(result.skipped),
+                    "was_successful": bool(result.wasSuccessful()),
+                }
+            )
+            if require_tests_pass and not result.wasSuccessful():
+                raise RuntimeError(
+                    f"unittest discovery failed: {len(result.failures)} failure(s), {len(result.errors)} error(s)"
+                )
+        finally:
+            sys.path[:] = orig_sys_path
+            for mod_name in list(sys.modules.keys()):
+                if mod_name not in pre_modules and mod_name not in alias_names:
+                    mod_obj = sys.modules.get(mod_name)
+                    mod_file = getattr(mod_obj, "__file__", None)
+                    if isinstance(mod_file, str):
+                        try:
+                            resolved_mf = Path(mod_file).resolve()
+                            if resolved_mf == test_target or test_dir in resolved_mf.parents:
+                                sys.modules.pop(mod_name, None)
+                        except OSError:
+                            sys.modules.pop(mod_name, None)
+            for name in alias_names:
+                if name in saved_modules:
+                    sys.modules[name] = saved_modules[name]
+                else:
+                    sys.modules.pop(name, None)
+            importlib.invalidate_caches()
+
+    recording = record_module(
+        target,
+        workload_fn=_run_suite,
+        out_path=out_path,
+        receipt_key=receipt_key,
+    )
+    recording["unittest_summary"] = unittest_summary
+    if out_path is not None:
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(recording, indent=2, sort_keys=True), encoding="utf-8")
+    return recording
+
+
+def analyze_worth_it(recording: dict[str, Any]) -> dict[str, Any]:
+    """Aggregate trace timings and call counts to rank functions by migration ROI / speedup ceiling."""
+    if not isinstance(recording, dict):
+        raise ValueError("recording must be a dictionary")
+    traces = list(recording.get("traces") or [])
+    functions = dict(recording.get("functions") or {})
+
+    durations_by_fn: dict[str, list[float]] = {name: [] for name in functions}
+    for trace in traces:
+        fn_name = str(trace.get("function") or "")
+        if not fn_name:
+            continue
+        dur = max(0.0, float(trace.get("duration_ms", 0.0)))
+        durations_by_fn.setdefault(fn_name, []).append(dur)
+
+    module_total_ms = sum(sum(vals) for vals in durations_by_fn.values())
+    ranked: list[dict[str, Any]] = []
+
+    for fn_name, durs in durations_by_fn.items():
+        call_count = len(durs)
+        total_ms = sum(durs)
+        avg_ms = (total_ms / call_count) if call_count > 0 else 0.0
+        if call_count > 0:
+            sorted_durs = sorted(durs)
+            p95_idx = min(call_count - 1, max(0, math.ceil(0.95 * call_count) - 1))
+            p95_ms = sorted_durs[p95_idx]
+            max_ms = sorted_durs[-1]
+        else:
+            p95_ms = 0.0
+            max_ms = 0.0
+
+        share = (total_ms / module_total_ms) if module_total_ms > 0.0 else 0.0
+        share_pct = round(share * 100.0, 2)
+        speedup_ceiling = round(1.0 / max(1.0 - share, 0.01), 2) if share > 0.0 else 1.0
+        meta = functions.get(fn_name, {})
+        depends_on = list(meta.get("depends_on") or [])
+        is_leaf = len(depends_on) == 0
+        roi_score = round(total_ms * (1.0 + 0.1 * math.log1p(call_count)), 4)
+
+        if share_pct >= 25.0:
+            recommendation = "high"
+        elif share_pct >= 5.0:
+            recommendation = "medium"
+        else:
+            recommendation = "low"
+
+        worth_it = call_count > 0 and (share_pct >= 10.0 or total_ms >= 1.0)
+        ranked.append(
+            {
+                "name": fn_name,
+                "call_count": call_count,
+                "total_duration_ms": round(total_ms, 4),
+                "avg_duration_ms": round(avg_ms, 4),
+                "p95_duration_ms": round(p95_ms, 4),
+                "max_duration_ms": round(max_ms, 4),
+                "share_of_total_time_pct": share_pct,
+                "amdahl_speedup_ceiling": speedup_ceiling,
+                "roi_score": roi_score,
+                "depends_on": depends_on,
+                "is_leaf": is_leaf,
+                "worth_it": worth_it,
+                "recommendation": recommendation,
+            }
+        )
+
+    ranked.sort(
+        key=lambda item: (
+            -item["roi_score"],
+            -item["total_duration_ms"],
+            -item["call_count"],
+            item["name"],
+        )
+    )
+    return {
+        "tool": "rattle-anything",
+        "module_name": str(recording.get("module_name") or ""),
+        "total_calls": len(traces),
+        "total_duration_ms": round(module_total_ms, 4),
+        "ranked_functions": ranked,
+        "hotspots": [item["name"] for item in ranked if item["worth_it"]],
+        "top_candidate": ranked[0]["name"] if ranked else None,
+    }
 
 
 def load_recording(
@@ -1221,6 +1469,7 @@ def verify_piece_differential(
     candidate_code: str = "",
     candidate_file: Path | None = None,
     float_tol: float = DEFAULT_FLOAT_TOL,
+    verify_stdio: bool = False,
     receipt_key: str | None = None,
 ) -> dict[str, Any]:
     """Replay every recorded trace for ``piece_name`` against a candidate implementation."""
@@ -1301,12 +1550,32 @@ def verify_piece_differential(
         replay_args = copy.deepcopy(trace.get("args") or [])
         replay_kwargs = copy.deepcopy(trace.get("kwargs") or {})
         expected_returned = bool(trace.get("returned"))
+        expected_stdout = str(trace.get("stdout", ""))
+        expected_stderr = str(trace.get("stderr", ""))
+
+        def _invoke_candidate() -> tuple[bool, Any, Exception | None, str, str]:
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                try:
+                    val = fn_obj(*replay_args, **replay_kwargs)
+                    return True, val, None, out_buf.getvalue(), err_buf.getvalue()
+                except Exception as exc:
+                    return False, None, exc, out_buf.getvalue(), err_buf.getvalue()
 
         if expected_returned:
             expected_val = trace.get("return_value")
-            try:
-                actual_raw = fn_obj(*replay_args, **replay_kwargs)
-            except Exception as exc:
+            if verify_stdio:
+                ok_ret, actual_raw, raised_exc, act_out, act_err = _invoke_candidate()
+            else:
+                act_out, act_err = "", ""
+                try:
+                    actual_raw = fn_obj(*replay_args, **replay_kwargs)
+                    ok_ret, raised_exc = True, None
+                except Exception as exc:
+                    ok_ret, actual_raw, raised_exc = False, None, exc
+
+            if not ok_ret and raised_exc is not None:
                 mismatches.append(
                     {
                         "call_id": call_id,
@@ -1315,17 +1584,19 @@ def verify_piece_differential(
                         "expected": {"returned": True, "return_value": expected_val},
                         "actual": {
                             "returned": False,
-                            "exception_type": type(exc).__name__,
-                            "exception_message": str(exc),
+                            "exception_type": type(raised_exc).__name__,
+                            "exception_message": str(raised_exc),
                         },
-                        "reason": f"expected return value but raised {type(exc).__name__}: {exc}",
+                        "reason": f"expected return value but raised {type(raised_exc).__name__}: {raised_exc}",
                     }
                 )
                 continue
             actual_safe = _to_json_safe(actual_raw)
-            if _values_equal(expected_val, actual_safe, float_tol=float_tol):
+            val_ok = _values_equal(expected_val, actual_safe, float_tol=float_tol)
+            stdio_ok = (not verify_stdio) or (act_out == expected_stdout and act_err == expected_stderr)
+            if val_ok and stdio_ok:
                 traces_matched += 1
-            else:
+            elif not val_ok:
                 mismatches.append(
                     {
                         "call_id": call_id,
@@ -1336,15 +1607,46 @@ def verify_piece_differential(
                         "reason": "return value mismatch",
                     }
                 )
+            else:
+                mismatches.append(
+                    {
+                        "call_id": call_id,
+                        "args": trace.get("args") or [],
+                        "kwargs": trace.get("kwargs") or {},
+                        "expected": {
+                            "returned": True,
+                            "return_value": expected_val,
+                            "stdout": expected_stdout,
+                            "stderr": expected_stderr,
+                        },
+                        "actual": {
+                            "returned": True,
+                            "return_value": actual_safe,
+                            "stdout": act_out,
+                            "stderr": act_err,
+                        },
+                        "reason": "stdout/stderr side-effect mismatch",
+                    }
+                )
         else:
             expected_exc = str(trace.get("exception_type") or "")
-            try:
-                actual_raw = fn_obj(*replay_args, **replay_kwargs)
-            except Exception as exc:
-                actual_exc = type(exc).__name__
-                if actual_exc == expected_exc:
+            if verify_stdio:
+                ok_ret, actual_raw, raised_exc, act_out, act_err = _invoke_candidate()
+            else:
+                act_out, act_err = "", ""
+                try:
+                    actual_raw = fn_obj(*replay_args, **replay_kwargs)
+                    ok_ret, raised_exc = True, None
+                except Exception as exc:
+                    ok_ret, actual_raw, raised_exc = False, None, exc
+
+            if not ok_ret and raised_exc is not None:
+                actual_exc = type(raised_exc).__name__
+                exc_ok = actual_exc == expected_exc
+                stdio_ok = (not verify_stdio) or (act_out == expected_stdout and act_err == expected_stderr)
+                if exc_ok and stdio_ok:
                     traces_matched += 1
-                else:
+                elif not exc_ok:
                     mismatches.append(
                         {
                             "call_id": call_id,
@@ -1357,9 +1659,31 @@ def verify_piece_differential(
                             "actual": {
                                 "returned": False,
                                 "exception_type": actual_exc,
-                                "exception_message": str(exc),
+                                "exception_message": str(raised_exc),
                             },
                             "reason": f"expected exception {expected_exc} but raised {actual_exc}",
+                        }
+                    )
+                else:
+                    mismatches.append(
+                        {
+                            "call_id": call_id,
+                            "args": trace.get("args") or [],
+                            "kwargs": trace.get("kwargs") or {},
+                            "expected": {
+                                "returned": False,
+                                "exception_type": expected_exc,
+                                "stdout": expected_stdout,
+                                "stderr": expected_stderr,
+                            },
+                            "actual": {
+                                "returned": False,
+                                "exception_type": actual_exc,
+                                "exception_message": str(raised_exc),
+                                "stdout": act_out,
+                                "stderr": act_err,
+                            },
+                            "reason": "stdout/stderr side-effect mismatch",
                         }
                     )
             else:
@@ -1442,6 +1766,7 @@ def _finalize_piece_result(
     return {
         "tool": "rattle-anything",
         "piece_name": piece_name,
+        "status": "migrated" if is_win else "rejected",
         "verdict": "win" if is_win else "rejected",
         "counted": is_win,
         "traces_total": traces_total,
@@ -1465,6 +1790,8 @@ class MigrationSession:
         *,
         state_path: Path | None = None,
         float_tol: float = DEFAULT_FLOAT_TOL,
+        verify_stdio: bool = False,
+        enforce_order: bool = True,
         receipt_key: str | None = None,
     ) -> None:
         if not isinstance(recording, dict) or recording.get("verdict") != "win":
@@ -1482,6 +1809,8 @@ class MigrationSession:
         self.recording = recording
         self.state_path = Path(state_path) if state_path is not None else None
         self.float_tol = float_tol
+        self.verify_stdio = bool(verify_stdio)
+        self.enforce_order = bool(enforce_order)
         self.receipt_key = receipt_key
         self.module_name = str(recording.get("module_name") or "target-module")
         self.source_recording_sha256 = str(recording["receipt"]["payload_sha256"])
@@ -1536,6 +1865,8 @@ class MigrationSession:
         *,
         candidate_code: str = "",
         candidate_file: Path | None = None,
+        enforce_order: bool | None = None,
+        verify_stdio: bool | None = None,
     ) -> dict[str, Any]:
         """Differentially verify a candidate for ``piece_name`` and update session state."""
         if piece_name not in self.pieces:
@@ -1550,6 +1881,37 @@ class MigrationSession:
                 receipt_key=self.receipt_key,
             )
 
+        entry = self.pieces[piece_name]
+        should_enforce = self.enforce_order if enforce_order is None else bool(enforce_order)
+        if should_enforce:
+            missing_callees = [
+                dep
+                for dep in entry.get("depends_on") or []
+                if dep in self.pieces and self.pieces[dep]["status"] != "migrated"
+            ]
+            if missing_callees:
+                reason = (
+                    f"leaf-first order violation: cannot migrate '{piece_name}' before "
+                    f"unmigrated callee(s): {', '.join(missing_callees)}"
+                )
+                result = _finalize_piece_result(
+                    piece_name=piece_name,
+                    source_rec_sha=self.source_recording_sha256,
+                    traces_total=int(entry.get("traces_total", 0)),
+                    traces_matched=0,
+                    mismatches=[],
+                    reasons=[reason],
+                    t_start=time.perf_counter(),
+                    receipt_key=self.receipt_key,
+                )
+                result["missing_dependencies"] = missing_callees
+                entry["attempts"] = int(entry["attempts"]) + 1
+                entry["rejected_attempts"] = int(entry["rejected_attempts"]) + 1
+                entry["last_verdict"] = "rejected"
+                self._save_state()
+                return result
+
+        check_stdio = self.verify_stdio if verify_stdio is None else bool(verify_stdio)
         result = verify_piece_differential(
             self.recording,
             piece_name,
@@ -1557,9 +1919,9 @@ class MigrationSession:
             candidate_code=candidate_code,
             candidate_file=candidate_file,
             float_tol=self.float_tol,
+            verify_stdio=check_stdio,
             receipt_key=self.receipt_key,
         )
-        entry = self.pieces[piece_name]
         entry["attempts"] = int(entry["attempts"]) + 1
         entry["last_verdict"] = result["verdict"]
         entry["traces_total"] = int(result["traces_total"])

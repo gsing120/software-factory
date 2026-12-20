@@ -388,6 +388,123 @@ def run_gate(
         )
 
 
+def check_teardown_completeness(
+    upstream_repo: Path | str,
+    target_repo: Path | str,
+    *,
+    feature: str = "",
+    target_files: list[str] | None = None,
+    mapping: dict[str, Any] | None = None,
+    min_completeness_bps: int = 8500,
+    strict_required: bool = True,
+    signing_key: str = "",
+) -> GateResult:
+    """Run the hard-blocking Rattle Teardown Completeness Gate and return a GateResult."""
+    from .teardown import audit_teardown_completeness
+
+    start = time.monotonic()
+    rep = audit_teardown_completeness(
+        upstream_repo,
+        target_repo,
+        feature=feature,
+        target_files=target_files,
+        mapping=mapping,
+        min_completeness_bps=min_completeness_bps,
+        strict_required=strict_required,
+        signing_key=signing_key,
+    )
+    duration = time.monotonic() - start
+    s = rep["summary"]
+    passed = bool(rep["passed"])
+    lines = [
+        f"teardown_completeness verdict={rep['verdict']} completeness={s['completeness_pct']:.2f}% "
+        f"built={s['built']} partial={s['partial']} missing={s['missing']} waived={s['waived']} "
+        f"copied_lines={s['copied_source_lines']}",
+    ]
+    lines.extend(rep.get("blocking_failures") or [])
+    msg = "\n".join(lines)[:MAX_OUTPUT_TAIL_CHARS]
+    return GateResult(
+        name="teardown_completeness",
+        command="sf-teardown-gate",
+        exit_code=0 if passed else 1,
+        passed=passed,
+        duration_s=duration,
+        output_tail=msg,
+        output_sha256=_sha256_bytes(msg.encode("utf-8")),
+    )
+
+
+def check_teardown_completeness_receipt(
+    receipt_path: Path,
+    *,
+    signing_key: str = "",
+) -> GateResult:
+    """Verify an emitted .factory/teardown-completeness-receipt.json artifact offline."""
+    from .teardown import verify_teardown_receipt
+
+    start = time.monotonic()
+    try:
+        data = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
+        receipt = data.get("receipt") if isinstance(data.get("receipt"), dict) else data
+        ok_sig, errs = verify_teardown_receipt(receipt, signing_key=signing_key)
+        payload = receipt.get("payload") or {}
+        verdict_ok = (
+            data.get("verdict") == "win"
+            if "verdict" in data
+            else (
+                int(payload.get("required_missing", 1)) == 0
+                and int(payload.get("copied_source_lines", 1)) == 0
+                and int(payload.get("completeness_bps", 0)) >= int(payload.get("min_completeness_bps", 8500))
+                and bool(payload.get("license_compliant", False))
+            )
+        )
+        passed = ok_sig and verdict_ok
+        msg = (
+            f"teardown_completeness_receipt passed={passed} completeness_bps={payload.get('completeness_bps')} "
+            f"missing={payload.get('missing_count')} copied={payload.get('copied_source_lines')}"
+            + (f" errors={'; '.join(errs)}" if errs else "")
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        passed = False
+        msg = f"teardown_completeness_receipt unreadable: {exc}"
+    return GateResult(
+        name="teardown_completeness",
+        command="sf-teardown-gate-verify",
+        exit_code=0 if passed else 1,
+        passed=passed,
+        duration_s=time.monotonic() - start,
+        output_tail=msg,
+        output_sha256=_sha256_bytes(msg.encode("utf-8")),
+    )
+
+
+def check_shield_gate(
+    worktree_path: Path,
+    *,
+    diff_text: str = "",
+    fail_under: int = 80,
+) -> GateResult:
+    """Run Rattle Shield security scan as a deterministic factory gate."""
+    from .shield import scan_diff_text, scan_repo
+
+    start = time.monotonic()
+    rep = scan_diff_text(diff_text, repo_root=worktree_path) if diff_text.strip() else scan_repo(worktree_path, fail_under=fail_under)
+    passed = rep.get("verdict") == "win"
+    msg = (
+        f"rattle_shield verdict={rep.get('verdict')} score={rep.get('score')} "
+        f"findings={len(rep.get('findings') or [])}"
+    )
+    return GateResult(
+        name="rattle_shield",
+        command="sf-shield-scan",
+        exit_code=0 if passed else 1,
+        passed=passed,
+        duration_s=time.monotonic() - start,
+        output_tail=msg,
+        output_sha256=_sha256_bytes(msg.encode("utf-8")),
+    )
+
+
 def run_all_gates(
     worktree_path: Path,
     gate_config: GateConfig,
@@ -484,17 +601,35 @@ def run_all_gates(
     fastlane_receipt = Path(worktree_path) / ".factory" / "fastlane-receipt.json"
     if gate_config.fastlane_guard and fastlane_receipt.is_file():
         try:
-            verdict = str(json.loads(fastlane_receipt.read_text(encoding="utf-8")).get("verdict", ""))
-        except (OSError, json.JSONDecodeError):
+            fl_data = json.loads(fastlane_receipt.read_text(encoding="utf-8"))
+            verdict = str(fl_data.get("verdict") or (fl_data.get("payload") or {}).get("verdict") or "")
+            sig_ok = True
+            sig_err = ""
+            if "payload_sha256" in fl_data and isinstance(fl_data.get("payload"), dict):
+                from .fastlane import verify_fastlane_receipt
+                sig_ok, sig_errs = verify_fastlane_receipt(fl_data)
+                if not sig_ok:
+                    sig_err = "; ".join(sig_errs)
+        except (OSError, json.JSONDecodeError, ImportError):
             verdict = "unreadable"
-        passed = verdict == "win"
-        msg = f"Rattle Fastlane verdict: {verdict or 'missing'}"
+            sig_ok = False
+            sig_err = "unreadable receipt"
+        passed = verdict == "win" and sig_ok
+        msg = f"Rattle Fastlane verdict: {verdict or 'missing'}" + (f" ({sig_err})" if sig_err else "")
         results.append(GateResult(
             name="rattle_fastlane", command="sf-fast-verify", exit_code=0 if passed else 1,
             passed=passed, duration_s=0.0, output_tail=msg,
             output_sha256=_sha256_bytes(msg.encode("utf-8")),
         ))
         if not passed:
+            return False, results
+
+    # Teardown completeness gate: if .factory/teardown-completeness-receipt.json exists, it must be a verified win.
+    td_receipt_path = Path(worktree_path) / ".factory" / "teardown-completeness-receipt.json"
+    if td_receipt_path.is_file():
+        td_res = check_teardown_completeness_receipt(td_receipt_path)
+        results.append(td_res)
+        if not td_res.passed:
             return False, results
 
     commands: list[tuple[str, str]] = []

@@ -54,3 +54,52 @@ pub fn rebuild_is_clean_room(
 {
     has_contract && has_acceptance_cmd && copied_source_lines == 0 && receipt_verified
 }
+
+#[total]
+pub fn completeness_gate_is_win(
+    required_total: u32,
+    required_built: u32,
+    required_missing: u32,
+    completeness_bps: u32,
+    min_completeness_bps: u32,
+    contract_passed: bool,
+    tests_passed: bool,
+    license_compliant: bool,
+    copied_source_lines: u32,
+    receipt_verified: bool,
+) -> bool
+    ensures complete_and_verified {
+        result ≡ true →
+            required_total > 0 ∧
+            required_missing ≡ 0 ∧
+            required_built ≤ required_total ∧
+            completeness_bps ≥ min_completeness_bps ∧
+            contract_passed ≡ true ∧
+            tests_passed ≡ true ∧
+            license_compliant ≡ true ∧
+            copied_source_lines ≡ 0 ∧
+            receipt_verified ≡ true
+    }
+    ensures default_deny_empty_manifest {
+        required_total ≡ 0 → result ≡ false
+    }
+    ensures deny_missing_required {
+        required_missing > 0 → result ≡ false
+    }
+    ensures deny_below_threshold {
+        completeness_bps < min_completeness_bps → result ≡ false
+    }
+    ensures deny_license_or_plagiarism {
+        license_compliant ≡ false ∨ copied_source_lines > 0 → result ≡ false
+    }
+{
+    required_total > 0
+        && required_missing == 0
+        && required_built <= required_total
+        && completeness_bps >= min_completeness_bps
+        && contract_passed
+        && tests_passed
+        && license_compliant
+        && copied_source_lines == 0
+        && receipt_verified
+}

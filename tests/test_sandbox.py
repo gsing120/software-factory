@@ -18,6 +18,7 @@ from software_factory.runners import RunnerResult
 from software_factory.sandbox import (
     EffectsContract,
     ResourceLimits,
+    SandboxPolicy,
     SandboxedCommandRunner,
     SandboxedRunnerResult,
     WarmSandboxPool,
@@ -536,6 +537,145 @@ class TestReceiptsWarmPoolAndRunner(unittest.TestCase):
             "contract_guard_passed",
         ):
             self.assertTrue(demo["isolation_proofs"][key], f"demo isolation check failed: {key}")
+
+
+class TestAuditHardeningAndWarmModuleIsolation(unittest.TestCase):
+    def test_audit_hook_blocks_subprocess_and_exec_when_disallowed(self) -> None:
+        self.assertIs(SandboxPolicy, EffectsContract)
+        # Default under network='none' blocks subprocess/exec in cold sandbox
+        for snippet in (
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'print(1)'])",
+            "import os; os.system('true')",
+            "import os; os.posix_spawn('/bin/true', ['true'], os.environ)",
+            "import os; os.execv('/bin/true', ['true'])",
+        ):
+            res = run_in_sandbox(
+                [sys.executable, "-c", snippet],
+                effects=SandboxPolicy(filesystem="none", network="none"),
+            )
+            self.assertEqual(res["verdict"], "rejected", f"Expected rejection for: {snippet}")
+            self.assertTrue(
+                any(v["category"] == "process" for v in res["effects_violations"]),
+                f"Expected process violation for {snippet}, got: {res['effects_violations']}",
+            )
+
+        # Explicit allow_subprocess=False blocks even when network='allow'
+        res_explicit_deny = run_in_sandbox(
+            [sys.executable, "-c", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'pass'])"],
+            effects=SandboxPolicy(filesystem="none", network="allow", allow_subprocess=False),
+        )
+        self.assertEqual(res_explicit_deny["verdict"], "rejected")
+        self.assertTrue(any(v["category"] == "process" for v in res_explicit_deny["effects_violations"]))
+
+        # Explicit allow_subprocess=True permits subprocess execution
+        res_allow = run_in_sandbox(
+            [
+                sys.executable,
+                "-c",
+                "import subprocess, sys; p = subprocess.run([sys.executable, '-c', 'print(42)'], capture_output=True, text=True); print(p.stdout.strip())",
+            ],
+            effects=SandboxPolicy(filesystem="none", network="none", allow_subprocess=True),
+        )
+        self.assertEqual(res_allow["verdict"], "win", res_allow)
+        self.assertEqual(res_allow["stdout"].strip(), "42")
+
+        # WarmSandboxPool enforces subprocess/exec blocking as well
+        with WarmSandboxPool(
+            effects=SandboxPolicy(filesystem="workspace", network="none"),
+        ) as pool:
+            for snippet in (
+                "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'print(1)'])",
+                "import os; os.system('true')",
+                "import os; os.posix_spawn('/bin/true', ['true'], os.environ)",
+                "import os; os.execv('/bin/true', ['true'])",
+            ):
+                wres = pool.run_python(snippet)
+                self.assertEqual(wres["verdict"], "rejected", f"Warm pool failed to block: {snippet}")
+                self.assertTrue(
+                    any(v["category"] == "process" for v in wres["effects_violations"]),
+                    wres,
+                )
+
+    def test_restrict_reads_blocks_sensitive_and_outside_host_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf-sbx-rread-") as tmp:
+            root = Path(tmp).resolve()
+            repo = _create_git_repo(root)
+            outside_secret = root / "host_secret.txt"
+            outside_secret.write_text("top-secret-host-data\n", encoding="utf-8")
+            fake_ssh = root / ".ssh"
+            fake_ssh.mkdir()
+            ssh_key = fake_ssh / "id_rsa"
+            ssh_key.write_text("PRIVATE-KEY-DATA\n", encoding="utf-8")
+
+            policy = SandboxPolicy(filesystem="none", network="none", restrict_reads=True)
+
+            # Reading inside workspace + stdlib imports succeeds
+            ok_res = run_in_sandbox(
+                [sys.executable, "-c", "import json, pathlib; print(json.dumps(pathlib.Path('hello.txt').read_text().strip()))"],
+                repo=repo,
+                effects=policy,
+            )
+            self.assertEqual(ok_res["verdict"], "win", ok_res)
+            self.assertEqual(json.loads(ok_res["stdout"]), "hello baseline")
+
+            # Sensitive paths and host paths outside sandbox root are blocked
+            for forbidden in ("/etc/shadow", str(ssh_key), str(outside_secret)):
+                bad = run_in_sandbox(
+                    [sys.executable, "-c", f"open({forbidden!r}, 'r').read()"],
+                    repo=repo,
+                    effects=policy,
+                )
+                self.assertEqual(bad["verdict"], "rejected", f"Expected read denial for {forbidden}")
+                self.assertTrue(
+                    any(v["category"] == "filesystem" for v in bad["effects_violations"]),
+                    bad,
+                )
+
+            # WarmSandboxPool also enforces restrict_reads
+            with WarmSandboxPool(effects=SandboxPolicy(filesystem="workspace", network="none", restrict_reads=True)) as pool:
+                w_ok = pool.run_python(
+                    "import pathlib; print(pathlib.Path('data.txt').read_text().strip())",
+                    seed_files={"data.txt": "inside-ok"},
+                )
+                self.assertEqual(w_ok["verdict"], "win", w_ok)
+                self.assertEqual(w_ok["stdout"].strip(), "inside-ok")
+
+                for forbidden in ("/etc/shadow", str(ssh_key), str(outside_secret)):
+                    w_bad = pool.run_python(f"open({forbidden!r}, 'r').read()")
+                    self.assertEqual(w_bad["verdict"], "rejected", f"Warm pool failed to block read: {forbidden}")
+                    self.assertTrue(
+                        any(v["category"] == "filesystem" for v in w_bad["effects_violations"]),
+                        w_bad,
+                    )
+
+    def test_warm_sandbox_pool_module_isolation_prevents_state_leak(self) -> None:
+        with WarmSandboxPool(
+            effects=SandboxPolicy(filesystem="workspace", network="none"),
+        ) as pool:
+            # Task 1 imports a local module and mutates its global state
+            r1 = pool.run_python(
+                "import temp_state_mod; temp_state_mod.VALUE = 'MUTATED'; print(temp_state_mod.VALUE)",
+                seed_files={"temp_state_mod.py": "VALUE = 'task1'\n"},
+            )
+            self.assertEqual(r1["verdict"], "win", r1)
+            self.assertEqual(r1["stdout"].strip(), "MUTATED")
+
+            # Task 2 has no temp_state_mod.py; it MUST NOT see Task 1's cached sys.modules entry
+            r2 = pool.run_python(
+                "import sys\nprint('temp_state_mod' in sys.modules)\n"
+                "try:\n    import temp_state_mod\n    print('LEAKED:' + temp_state_mod.VALUE)\n"
+                "except ModuleNotFoundError:\n    print('ISOLATED')\n"
+            )
+            self.assertEqual(r2["verdict"], "win", r2)
+            self.assertEqual(r2["stdout"].strip().splitlines(), ["False", "ISOLATED"])
+
+            # Task 3 seeds its own temp_state_mod.py and sees fresh Task 3 state
+            r3 = pool.run_python(
+                "import temp_state_mod; print(temp_state_mod.VALUE)",
+                seed_files={"temp_state_mod.py": "VALUE = 'task3-fresh'\n"},
+            )
+            self.assertEqual(r3["verdict"], "win", r3)
+            self.assertEqual(r3["stdout"].strip(), "task3-fresh")
 
 
 if __name__ == "__main__":

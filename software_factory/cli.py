@@ -343,7 +343,17 @@ def _cmd_model(args: argparse.Namespace) -> int:
     exported = None
     if args.out and check["verdict"] == "win":
         out = Path(args.out)
-        exported = str(export_obj(mesh, out) if out.suffix.lower() == ".obj" else export_stl(mesh, out))
+        ext = out.suffix.lower()
+        if ext == ".obj":
+            exported = str(export_obj(mesh, out))
+        elif ext == ".glb":
+            from .mesh import MaterialSpec, MeshPart, export_glb
+            exported = str(export_glb([MeshPart(name="mesh", mesh=mesh, material=MaterialSpec())], out))
+        elif ext == ".3mf":
+            from .mesh import export_3mf
+            exported = str(export_3mf(mesh, out))
+        else:
+            exported = str(export_stl(mesh, out))
     result = {"pipe": args.pipe, **check, "exported": exported}
     if args.json:
         print(json.dumps(result, indent=2))
@@ -994,7 +1004,19 @@ def _cmd_browse(args: argparse.Namespace) -> int:
 
 
 def _cmd_shield(args: argparse.Namespace) -> int:
-    from .shield import demo_shield, scaffold_shield, scan_path
+    from .shield import demo_shield, scaffold_shield, scan_path, verify_shield_receipt
+
+    if args.shield_cmd == "verify":
+        p = Path(args.receipt).resolve()
+        data = json.loads(p.read_text(encoding="utf-8"))
+        receipt = data.get("receipt") if isinstance(data.get("receipt"), dict) else data
+        ok, errs = verify_shield_receipt(receipt, signing_key=getattr(args, "signing_key", ""))
+        out_obj = {"receipt": str(p), "verified": ok, "errors": errs}
+        if args.json:
+            print(json.dumps(out_obj, indent=2))
+        else:
+            print(f"Rattle Shield verify: verified={ok}" + (f" errors={'; '.join(errs)}" if errs else ""))
+        return 0 if ok else 1
 
     if args.shield_cmd == "plan":
         written = scaffold_shield(Path(args.repo))
@@ -1087,12 +1109,56 @@ def _cmd_scene(args: argparse.Namespace) -> int:
 def _cmd_teardown(args: argparse.Namespace) -> int:
     from .teardown import (
         analyze_feature,
+        audit_teardown_completeness,
         build_rebuild_work_order,
         demo_teardown,
         extract_contract,
         inventory_repo,
+        render_completeness_markdown,
         scaffold_teardown,
     )
+
+    if args.teardown_cmd == "gate":
+        mapping = None
+        if getattr(args, "mapping", ""):
+            mapping = json.loads(Path(args.mapping).resolve().read_text(encoding="utf-8"))
+        target_files = list(getattr(args, "target_file", None) or []) or None
+        report = audit_teardown_completeness(
+            Path(args.upstream).resolve(),
+            Path(args.target).resolve(),
+            feature=getattr(args, "feature", ""),
+            target_files=target_files,
+            mapping=mapping,
+            contract_path=getattr(args, "contract", "") or None,
+            rt_path=getattr(args, "rt", "") or None,
+            test_path=getattr(args, "test_file", "") or None,
+            min_completeness_bps=int(round(float(args.min_completeness) * 100)),
+            strict_required=not bool(getattr(args, "allow_partial_required", False)),
+            signing_key=getattr(args, "signing_key", ""),
+        )
+        if getattr(args, "out_json", ""):
+            oj = Path(args.out_json).resolve()
+            oj.parent.mkdir(parents=True, exist_ok=True)
+            oj.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if getattr(args, "out_md", ""):
+            om = Path(args.out_md).resolve()
+            om.parent.mkdir(parents=True, exist_ok=True)
+            om.write_text(render_completeness_markdown(report), encoding="utf-8")
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            s = report["summary"]
+            lic = report["license_audit"]
+            print(
+                f"Rattle Teardown completeness gate: verdict={report['verdict']} | "
+                f"completeness={s['completeness_pct']:.2f}% (min {s['min_completeness_bps']/100:.2f}%) | "
+                f"built={s['built']} partial={s['partial']} missing={s['missing']} waived={s['waived']} | "
+                f"license={lic['license_id']}({lic['tier']}) | copied_lines={s['copied_source_lines']} | "
+                f"receipt={report['receipt']['payload_sha256'][:16]}..."
+            )
+            for bf in report["blocking_failures"]:
+                print(f"  BLOCKED: {bf}")
+        return 0 if report["passed"] else 1
 
     if args.teardown_cmd == "plan":
         written = scaffold_teardown(Path(args.repo))
@@ -1300,9 +1366,10 @@ def _cmd_decay(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, indent=2))
     else:
+        evicted_n = result.get("evicted_count", len(result.get("evicted_keys") or []))
         print(
             f"Rattle Decay prune (dry_run={result['dry_run']}): "
-            f"evicted={len(result['evicted'])} remaining={result['remaining_count']}"
+            f"evicted={evicted_n} remaining={result['remaining_count']}"
         )
     return 0
 
@@ -1484,8 +1551,9 @@ def _cmd_anything(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, indent=2))
     else:
+        piece_label = result.get("piece_name") or result.get("piece") or args.piece
         print(
-            f"Rattle Anything verify [{result['piece']}]: verdict={result['verdict']} "
+            f"Rattle Anything verify [{piece_label}]: verdict={result['verdict']} "
             f"counted={result['counted']} matched={result['traces_matched']}/{result['traces_total']} "
             f"mismatches={result['mismatches_count']} "
             f"receipt={result['receipt']['payload_sha256'][:16]}..."
@@ -2554,6 +2622,10 @@ def build_parser() -> argparse.ArgumentParser:
     ps_plan.add_argument("--json", action="store_true")
     ps_demo = shield_sub.add_parser("demo", help="Vulnerable vs root-cause-fixed 5-class security proof demo")
     ps_demo.add_argument("--json", action="store_true")
+    ps_verify = shield_sub.add_parser("verify", help="Verify a Rattle Shield receipt offline")
+    ps_verify.add_argument("receipt", help="Path to shield receipt JSON file")
+    ps_verify.add_argument("--signing-key", default="")
+    ps_verify.add_argument("--json", action="store_true")
     p_shield.set_defaults(func=_cmd_shield)
 
     p_scene = sub.add_parser("scene", help="Rattle Scene: 7 one-sentence-to-3D skills with animated offline SVG/HTML + mesh stats")
@@ -2612,6 +2684,22 @@ def build_parser() -> argparse.ArgumentParser:
     ptd_plan = td_sub.add_parser("plan", help="Scaffold Rattle teardown contract + .rt verdict core")
     ptd_plan.add_argument("--repo", default=".")
     ptd_plan.add_argument("--json", action="store_true")
+
+    ptd_gate = td_sub.add_parser("gate", help="Hard-blocking teardown completeness gate comparing upstream repo vs rebuilt target")
+    ptd_gate.add_argument("upstream", help="Upstream repository directory")
+    ptd_gate.add_argument("--target", required=True, help="Rebuilt target repository directory")
+    ptd_gate.add_argument("--feature", default="", help="Optional single feature name to scope manifest")
+    ptd_gate.add_argument("--target-file", action="append", default=[], help="Optional target source file(s) relative to --target")
+    ptd_gate.add_argument("--mapping", default="", help="Optional JSON mapping/waivers file")
+    ptd_gate.add_argument("--contract", default="", help="Optional Rattle contract markdown path")
+    ptd_gate.add_argument("--rt", default="", help="Optional Rattle .rt file path")
+    ptd_gate.add_argument("--test-file", default="", help="Optional unit test file path")
+    ptd_gate.add_argument("--min-completeness", type=float, default=85.0, help="Minimum weighted completeness percent (default 85.0)")
+    ptd_gate.add_argument("--allow-partial-required", action="store_true", help="Do not fail strictly on partial required features")
+    ptd_gate.add_argument("--signing-key", default="")
+    ptd_gate.add_argument("--out-json", default="", help="Write machine-readable JSON gate report")
+    ptd_gate.add_argument("--out-md", default="", help="Write Markdown gap scorecard")
+    ptd_gate.add_argument("--json", action="store_true")
     p_teardown.set_defaults(func=_cmd_teardown)
 
     p_decay = sub.add_parser("decay", help="Rattle Decay: Caudal attention-decay context-pollution brake")

@@ -17,12 +17,14 @@ Attribution (Apache-2.0):
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import hmac
 import json
 import math
 import os
 import shutil
+import struct
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
@@ -89,8 +91,12 @@ CAMERA_FRAME: dict[str, Any] = {
     "intrinsics_convention": "pixels with origin at top-left",
 }
 
-VALID_BACKGROUND_COLORS: frozenset[str] = frozenset({"random", "black", "white", "gray"})
+VALID_TRAINING_BACKGROUNDS: tuple[str, ...] = ("black", "random")
+VALID_RENDER_BACKGROUNDS: tuple[str, ...] = ("black", "white", "gray")
+VALID_BACKGROUND_COLORS: frozenset[str] = frozenset(VALID_TRAINING_BACKGROUNDS) | frozenset(VALID_RENDER_BACKGROUNDS)
+VALID_SH_DEGREES: frozenset[int] = frozenset({0, 1, 2, 3})
 VALID_COMPUTE_DTYPES: frozenset[str] = frozenset({"bfloat16", "float32"})
+VALID_4DGS_DTYPES: frozenset[str] = frozenset({"float16", "bfloat16", "float32"})
 DATASET_METADATA_FIELDS: frozenset[str] = frozenset({"fps", "frames", "source_identity"})
 
 RECON_FIXED_DEFAULTS: dict[str, Any] = {
@@ -1085,32 +1091,143 @@ def validate_reconstruction_recipe(
     if values.get("prune_until") is None:
         values["prune_until"] = steps_safe
 
-    for int_field in (
-        "steps", "batch_size", "seed", "loader_workers", "save_every", "log_every",
-        "carve_chunk", "sh_degree", "densify_from", "densify_every",
-        "opacity_reset_every", "sh_every", "lr_steps", "perceptual_start_step",
-        "densify_until", "prune_until",
+    def _is_strict_int(val: object) -> bool:
+        return not isinstance(val, bool) and isinstance(val, int)
+
+    def _is_finite_num(val: object) -> bool:
+        return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+    # Strictly positive integer fields (> 0)
+    for pos_int_field in (
+        "steps",
+        "batch_size",
+        "densify_every",
+        "opacity_reset_every",
+        "sh_every",
+        "lr_steps",
+        "save_every",
+        "log_every",
+        "carve_chunk",
     ):
-        v = values.get(int_field)
-        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            errors.append(f"{int_field} must be a non-negative integer, got {v!r}")
+        v = values.get(pos_int_field)
+        if not _is_strict_int(v) or int(v) <= 0:
+            errors.append(f"{pos_int_field} must be a positive integer, got {v!r}")
 
-    for pos_field in ("batch_size", "image_scale", "voxel_size", "space_scale", "near", "far"):
-        v = values.get(pos_field)
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) <= 0.0:
-            errors.append(f"{pos_field} must be strictly positive, got {v!r}")
+    # Non-negative integer fields (>= 0)
+    for nonneg_int_field in (
+        "seed",
+        "loader_workers",
+        "densify_from",
+        "densify_until",
+        "prune_until",
+        "perceptual_start_step",
+    ):
+        v = values.get(nonneg_int_field)
+        if not _is_strict_int(v) or int(v) < 0:
+            errors.append(f"{nonneg_int_field} must be a non-negative integer, got {v!r}")
 
-    if isinstance(values.get("near"), (int, float)) and isinstance(values.get("far"), (int, float)):
+    # sh_degree in {0, 1, 2, 3}
+    sh_deg = values.get("sh_degree")
+    if not _is_strict_int(sh_deg) or sh_deg not in VALID_SH_DEGREES:
+        errors.append(f"sh_degree must be an integer in {sorted(VALID_SH_DEGREES)}, got {sh_deg!r}")
+
+    # Half-open unit intervals (0, 1]
+    for unit_hi_field in ("point_fraction", "image_scale"):
+        v = values.get(unit_hi_field)
+        if not _is_finite_num(v) or not (0.0 < float(v) <= 1.0):
+            errors.append(f"{unit_hi_field} must be finite and in (0, 1], got {v!r}")
+
+    # Strictly open unit intervals (0, 1)
+    for open_unit_field in ("marginal_threshold", "initial_opacity"):
+        v = values.get(open_unit_field)
+        if not _is_finite_num(v) or not (0.0 < float(v) < 1.0):
+            errors.append(f"{open_unit_field} must be finite and in (0, 1), got {v!r}")
+
+    # Strictly positive finite floats (> 0)
+    for pos_float_field in (
+        "voxel_size",
+        "space_scale",
+        "initial_scale",
+        "initial_span",
+        "near",
+        "far",
+        "opacity_reset_radius",
+        "max_scene_scale",
+    ):
+        v = values.get(pos_float_field)
+        if not _is_finite_num(v) or float(v) <= 0.0:
+            errors.append(f"{pos_float_field} must be finite and strictly positive, got {v!r}")
+
+    if _is_finite_num(values.get("near")) and _is_finite_num(values.get("far")):
         if float(values["near"]) >= float(values["far"]):
             errors.append(f"near ({values['near']}) must be strictly less than far ({values['far']})")
 
-    for weight_field in ("l1_weight", "ssim_weight", "mask_weight", "perceptual_weight"):
-        v = values.get(weight_field)
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0:
-            errors.append(f"{weight_field} must be finite and non-negative, got {v!r}")
+    # Non-negative finite learning rates, weights & thresholds (>= 0)
+    for nonneg_float_field in (
+        "l1_weight",
+        "ssim_weight",
+        "mask_weight",
+        "perceptual_weight",
+        "sh_gradient_threshold",
+        "gradient_threshold",
+        "size_threshold",
+        "min_gradient",
+        "xyz_lr",
+        "xyz_lr_final",
+        "time_lr",
+        "scale_lr",
+        "rotation_lr",
+        "opacity_lr",
+        "dc_lr",
+        "sh_lr",
+    ):
+        v = values.get(nonneg_float_field)
+        if not _is_finite_num(v) or float(v) < 0.0:
+            errors.append(f"{nonneg_float_field} must be finite and non-negative, got {v!r}")
 
-    if values.get("background_color") not in VALID_BACKGROUND_COLORS:
-        errors.append(f"background_color must be one of {sorted(VALID_BACKGROUND_COLORS)}, got {values.get('background_color')!r}")
+    # Bounded non-negative opacity/ratio thresholds
+    for opacity_thresh_field in ("min_opacity", "discard_opacity"):
+        v = values.get(opacity_thresh_field)
+        if not _is_finite_num(v) or not (0.0 <= float(v) < 1.0):
+            errors.append(f"{opacity_thresh_field} must be finite and in [0, 1), got {v!r}")
+
+    vdr = values.get("view_dependent_ratio")
+    if not _is_finite_num(vdr) or not (0.0 <= float(vdr) <= 1.0):
+        errors.append(f"view_dependent_ratio must be finite and in [0, 1], got {vdr!r}")
+
+    # min_screen_radius may be negative (default -1e-6) but must be finite numeric
+    msr = values.get("min_screen_radius")
+    if not _is_finite_num(msr):
+        errors.append(f"min_screen_radius must be a finite number, got {msr!r}")
+
+    # Boolean / string fields
+    if not isinstance(values.get("perceptual_include_rgb"), bool):
+        errors.append(
+            f"perceptual_include_rgb must be a boolean, got {values.get('perceptual_include_rgb')!r}"
+        )
+    if not isinstance(values.get("perceptual_weights"), str):
+        errors.append(
+            f"perceptual_weights must be a string, got {values.get('perceptual_weights')!r}"
+        )
+
+    # checkpoint_steps: sequence of positive integers
+    ckpt_steps = values.get("checkpoint_steps")
+    if isinstance(ckpt_steps, (str, bytes)) or not isinstance(ckpt_steps, (list, tuple)):
+        errors.append(f"checkpoint_steps must be a list/tuple of positive integers, got {ckpt_steps!r}")
+    else:
+        bad_ckpts = [s for s in ckpt_steps if not _is_strict_int(s) or int(s) <= 0]
+        if bad_ckpts:
+            errors.append(f"checkpoint_steps entries must be positive integers, got {bad_ckpts!r}")
+        else:
+            values["checkpoint_steps"] = [int(s) for s in ckpt_steps]
+
+    # Training background must be black or random (white/gray are render-only)
+    if values.get("background_color") not in VALID_TRAINING_BACKGROUNDS:
+        errors.append(
+            f"background_color must be one of {list(VALID_TRAINING_BACKGROUNDS)} for training "
+            f"(render-only backgrounds {list(VALID_RENDER_BACKGROUNDS)} are rejected during training), "
+            f"got {values.get('background_color')!r}"
+        )
     if values.get("perceptual_compute_dtype") not in VALID_COMPUTE_DTYPES:
         errors.append(
             f"perceptual_compute_dtype must be one of {sorted(VALID_COMPUTE_DTYPES)}, got {values.get('perceptual_compute_dtype')!r}"
@@ -1550,3 +1667,1700 @@ def demo_multiview(*, out_dir: Path | None = None, signing_key: str = "") -> dic
     if cleanup_tmp:
         shutil.rmtree(work_dir, ignore_errors=True)
     return result
+
+
+
+# ---------------------------------------------------------------------------
+# 4. TCR Hamiltonian-Cycle Camera Router (Clean-Room 2D Grid Routing)
+# ---------------------------------------------------------------------------
+
+
+def _grid_hamiltonian_cycle(rows: int, cols: int) -> list[tuple[int, int]]:
+    """Construct a snake Hamiltonian cycle on a 2D ``rows x cols`` grid.
+
+    For ``rows == 1`` or ``cols == 1`` returns the 1D path. For ``rows >= 2`` and
+    ``cols >= 2``, ``rows * cols`` must be even:
+    - When ``rows`` is even (including odd yaw ``cols`` / even layers ``rows``),
+      snakes horizontally across rows with col 0 as the return spine.
+    - When ``rows`` is odd and ``cols`` is even, transposes the even-row cycle so
+      every consecutive pair (including wraparound) has grid Manhattan distance 1.
+    """
+    if rows <= 0 or cols <= 0:
+        raise MultiviewContractError(f"Grid dimensions must be positive, got ({rows}, {cols})")
+    if rows == 1:
+        return [(0, c) for c in range(cols)]
+    if cols == 1:
+        return [(r, 0) for r in range(rows)]
+    if (rows * cols) % 2 != 0:
+        raise MultiviewContractError(
+            f"2D grid ({rows}x{cols}) has odd cell count and admits no Hamiltonian cycle"
+        )
+    if rows % 2 == 0:
+        cycle: list[tuple[int, int]] = [(0, c) for c in range(cols)]
+        for r in range(1, rows - 1):
+            if r % 2 == 1:
+                cycle.extend((r, c) for c in range(cols - 1, 0, -1))
+            else:
+                cycle.extend((r, c) for c in range(1, cols))
+        # Last row (odd index) walks right-to-left all the way to col 0
+        cycle.extend((rows - 1, c) for c in range(cols - 1, -1, -1))
+        # Return spine up col 0 to close back to (0, 0)
+        cycle.extend((r, 0) for r in range(rows - 2, 0, -1))
+        return cycle
+    # Odd rows, even cols: transpose the even-row solution
+    transposed = _grid_hamiltonian_cycle(cols, rows)
+    return [(c, r) for (r, c) in transposed]
+
+
+def denoising_camera_order(view_plan: CaptureViewPlan) -> tuple[int, ...]:
+    """Return a Hamiltonian-cycle camera ordering over the 2D pitch x yaw view grid.
+
+    Layers are ordered monotonically by pitch so consecutive cameras in the cycle
+    are always neighbors in pitch or yaw (including across odd-yaw / even-layer
+    transposed grids).
+    """
+    if not isinstance(view_plan, CaptureViewPlan):
+        raise MultiviewContractError(f"Expected CaptureViewPlan, got {type(view_plan).__name__}")
+    sorted_layers = sorted(range(view_plan.num_layers), key=lambda idx: view_plan.layer_pitches[idx])
+    vpl = view_plan.views_per_layer
+    grid_cycle = _grid_hamiltonian_cycle(view_plan.num_layers, vpl)
+    return tuple(sorted_layers[r] * vpl + c for (r, c) in grid_cycle)
+
+
+def cyclic_groups(
+    order: Sequence[int],
+    group_size: int = VIEWS_PER_GROUP,
+    shift: int = 0,
+) -> tuple[tuple[int, ...], ...]:
+    """Rotate ``order`` cyclically by ``shift`` and partition into disjoint groups of ``group_size``."""
+    gsize = _strict_int("group_size", group_size)
+    sh = _strict_int("shift", shift)
+    if gsize <= 0:
+        raise MultiviewContractError(f"group_size must be positive, got {gsize}")
+    if isinstance(order, (str, bytes)) or not isinstance(order, Sequence) or not order:
+        raise MultiviewContractError("order must be a non-empty sequence of camera IDs")
+    seq = tuple(_strict_int("camera_id", cid) for cid in order)
+    n = len(seq)
+    if n % gsize != 0:
+        raise MultiviewContractError(f"order length ({n}) must be divisible by group_size ({gsize})")
+    offset = sh % n
+    rotated = seq[offset:] + seq[:offset]
+    return tuple(rotated[i : i + gsize] for i in range(0, n, gsize))
+
+
+def routing_steps(
+    view_plan: CaptureViewPlan,
+    schedule: DenoisingSchedule = SCHEDULE_BASE24,
+) -> tuple[tuple[tuple[int, ...], ...], ...]:
+    """Build per-denoising-step TCR camera routing groups for ``view_plan`` and ``schedule``.
+
+    Applies ``schedule.tcr_stride`` cyclic shifts per step. When
+    ``schedule.freeze_tcr_after_one_cycle`` is True, once ``step * tcr_stride``
+    completes one full group cycle (``>= VIEWS_PER_GROUP``), routing freezes back
+    to the canonical unshifted grouping (``shift = 0``).
+    """
+    if not isinstance(view_plan, CaptureViewPlan):
+        raise MultiviewContractError(f"Expected CaptureViewPlan, got {type(view_plan).__name__}")
+    if not isinstance(schedule, DenoisingSchedule):
+        raise MultiviewContractError(f"Expected DenoisingSchedule, got {type(schedule).__name__}")
+    order = denoising_camera_order(view_plan)
+    n = len(order)
+    steps: list[tuple[tuple[int, ...], ...]] = []
+    for step_idx in range(schedule.num_inference_steps):
+        if not view_plan.enable_tcr or view_plan.num_groups <= 1:
+            shift = 0
+        else:
+            raw_shift = step_idx * schedule.tcr_stride
+            if schedule.freeze_tcr_after_one_cycle and raw_shift >= VIEWS_PER_GROUP:
+                shift = 0
+            else:
+                shift = raw_shift % n
+        steps.append(cyclic_groups(order, group_size=VIEWS_PER_GROUP, shift=shift))
+    return tuple(steps)
+
+
+def validate_routes(
+    routes: Sequence[Sequence[Sequence[int]]],
+    num_views: int,
+) -> tuple[bool, list[str]]:
+    """Verify that every routing step forms an exact disjoint partition of ``[0..num_views-1]``."""
+    errors: list[str] = []
+    if isinstance(num_views, bool) or not isinstance(num_views, int) or num_views <= 0:
+        return False, [f"num_views must be a positive integer, got {num_views!r}"]
+    if isinstance(routes, (str, bytes)) or not isinstance(routes, Sequence) or not routes:
+        return False, ["routes must be a non-empty sequence of steps"]
+
+    expected = set(range(num_views))
+    for step_idx, groups in enumerate(routes):
+        if isinstance(groups, (str, bytes)) or not isinstance(groups, Sequence) or not groups:
+            errors.append(f"step {step_idx}: groups must be a non-empty sequence")
+            continue
+        seen: set[int] = set()
+        step_valid = True
+        for grp_idx, grp in enumerate(groups):
+            if isinstance(grp, (str, bytes)) or not isinstance(grp, Sequence) or not grp:
+                errors.append(f"step {step_idx} group {grp_idx}: group must be non-empty")
+                step_valid = False
+                continue
+            for cid in grp:
+                if isinstance(cid, bool) or not isinstance(cid, int):
+                    errors.append(f"step {step_idx} group {grp_idx}: non-integer camera_id {cid!r}")
+                    step_valid = False
+                    continue
+                if cid in seen:
+                    errors.append(f"step {step_idx}: duplicate camera_id {cid} across groups")
+                    step_valid = False
+                seen.add(cid)
+        if step_valid and seen != expected:
+            missing = sorted(expected - seen)
+            extra = sorted(seen - expected)
+            errors.append(
+                f"step {step_idx}: partition mismatch (missing={missing}, extra={extra})"
+            )
+    return len(errors) == 0, errors
+
+
+# ---------------------------------------------------------------------------
+# 5. Deterministic Cropping, Intrinsics Transform & Reference Path Normalization
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Crop:
+    """Pixel-aligned deterministic image crop box ``[left, left+width) x [top, top+height)``."""
+
+    left: int
+    top: int
+    width: int
+    height: int
+
+    def __post_init__(self) -> None:
+        left = _strict_int("left", self.left)
+        top = _strict_int("top", self.top)
+        width = _strict_int("width", self.width)
+        height = _strict_int("height", self.height)
+        if left < 0 or top < 0:
+            raise MultiviewContractError(f"Crop origin must be non-negative, got ({left}, {top})")
+        if width <= 0 or height <= 0:
+            raise MultiviewContractError(f"Crop dimensions must be positive, got ({width}, {height})")
+
+    @property
+    def right(self) -> int:
+        return self.left + self.width
+
+    @property
+    def bottom(self) -> int:
+        return self.top + self.height
+
+    @property
+    def aspect(self) -> float:
+        return self.width / self.height
+
+    def to_dict(self) -> dict[str, int]:
+        return {"left": self.left, "top": self.top, "width": self.width, "height": self.height}
+
+
+def center_crop(w: int, h: int, target_aspect: float) -> Crop:
+    """Compute a centered crop of ``(w, h)`` matching ``target_aspect = width / height``."""
+    wi = _strict_int("w", w)
+    hi = _strict_int("h", h)
+    if wi <= 0 or hi <= 0:
+        raise MultiviewContractError(f"Image dimensions must be positive, got ({wi}, {hi})")
+    if isinstance(target_aspect, bool) or not isinstance(target_aspect, (int, float)) or not math.isfinite(float(target_aspect)) or float(target_aspect) <= 0.0:
+        raise MultiviewContractError(f"target_aspect must be positive and finite, got {target_aspect!r}")
+    ta = float(target_aspect)
+    src_aspect = wi / hi
+    if src_aspect > ta:
+        crop_h = hi
+        crop_w = max(1, min(wi, int(round(hi * ta))))
+    else:
+        crop_w = wi
+        crop_h = max(1, min(hi, int(round(wi / ta))))
+    left = (wi - crop_w) // 2
+    top = (hi - crop_h) // 2
+    return Crop(left=left, top=top, width=crop_w, height=crop_h)
+
+
+def mask_bounds(
+    mask_grid: Sequence[Sequence[float | int | bool]],
+    threshold: float = 0.5,
+) -> tuple[int, int, int, int] | None:
+    """Return half-open foreground bounding box ``(x0, y0, x1, y1)`` from a 2D mask grid, or ``None`` if empty."""
+    if not mask_grid:
+        raise MultiviewContractError("mask_grid must be non-empty")
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(float(threshold)):
+        raise MultiviewContractError(f"threshold must be finite, got {threshold!r}")
+    th = float(threshold)
+    width = len(mask_grid[0])
+    if width <= 0:
+        raise MultiviewContractError("mask_grid rows must be non-empty")
+    min_x, min_y = width, len(mask_grid)
+    max_x, max_y = -1, -1
+    for y, row in enumerate(mask_grid):
+        if len(row) != width:
+            raise MultiviewContractError(f"mask_grid row {y} length {len(row)} != {width}")
+        for x, val in enumerate(row):
+            if float(val) >= th:
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    if max_x < 0:
+        return None
+    return (min_x, min_y, max_x + 1, max_y + 1)
+
+
+def expand_bounds(
+    bounds: tuple[float, float, float, float],
+    image_width: int,
+    image_height: int,
+    *,
+    margin_ratio: float = 0.1,
+    margin_top: float | None = None,
+    margin_bottom: float | None = None,
+    margin_left: float | None = None,
+    margin_right: float | None = None,
+) -> tuple[float, float, float, float]:
+    """Expand half-open ``(x0, y0, x1, y1)`` bounds by fractional margins and clamp to image frame."""
+    wi = _strict_int("image_width", image_width)
+    hi = _strict_int("image_height", image_height)
+    if wi <= 0 or hi <= 0:
+        raise MultiviewContractError(f"Image dimensions must be positive, got ({wi}, {hi})")
+    if len(bounds) != 4:
+        raise MultiviewContractError(f"bounds must have 4 elements (x0, y0, x1, y1), got {bounds!r}")
+    x0, y0, x1, y1 = (float(v) for v in bounds)
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)) or x1 <= x0 or y1 <= y0:
+        raise MultiviewContractError(f"bounds must satisfy x0 < x1 and y0 < y1, got {bounds!r}")
+    ml = margin_ratio if margin_left is None else margin_left
+    mr = margin_ratio if margin_right is None else margin_right
+    mt = margin_ratio if margin_top is None else margin_top
+    mb = margin_ratio if margin_bottom is None else margin_bottom
+    for name, val in (("margin_left", ml), ("margin_right", mr), ("margin_top", mt), ("margin_bottom", mb)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0.0:
+            raise MultiviewContractError(f"{name} must be finite and non-negative, got {val!r}")
+    bw = x1 - x0
+    bh = y1 - y0
+    nx0 = max(0.0, x0 - bw * float(ml))
+    ny0 = max(0.0, y0 - bh * float(mt))
+    nx1 = min(float(wi), x1 + bw * float(mr))
+    ny1 = min(float(hi), y1 + bh * float(mb))
+    return (nx0, ny0, nx1, ny1)
+
+
+def crop_from_bounds(
+    bounds: tuple[float, float, float, float],
+    image_width: int,
+    image_height: int,
+    *,
+    target_aspect: float | None = None,
+) -> Crop:
+    """Convert half-open ``(x0, y0, x1, y1)`` bounds into a valid integer ``Crop``, optionally matching ``target_aspect``."""
+    wi = _strict_int("image_width", image_width)
+    hi = _strict_int("image_height", image_height)
+    if wi <= 0 or hi <= 0:
+        raise MultiviewContractError(f"Image dimensions must be positive, got ({wi}, {hi})")
+    if len(bounds) != 4:
+        raise MultiviewContractError(f"bounds must have 4 elements, got {bounds!r}")
+    x0, y0, x1, y1 = (float(v) for v in bounds)
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)) or x1 <= x0 or y1 <= y0:
+        raise MultiviewContractError(f"Invalid bounds {bounds!r}")
+
+    if target_aspect is None:
+        left = max(0, min(wi - 1, int(math.floor(x0))))
+        top = max(0, min(hi - 1, int(math.floor(y0))))
+        right = max(left + 1, min(wi, int(math.ceil(x1))))
+        bottom = max(top + 1, min(hi, int(math.ceil(y1))))
+        return Crop(left=left, top=top, width=right - left, height=bottom - top)
+
+    if isinstance(target_aspect, bool) or not isinstance(target_aspect, (int, float)) or not math.isfinite(float(target_aspect)) or float(target_aspect) <= 0.0:
+        raise MultiviewContractError(f"target_aspect must be positive and finite, got {target_aspect!r}")
+    ta = float(target_aspect)
+    cx = 0.5 * (x0 + x1)
+    cy = 0.5 * (y0 + y1)
+    bw = x1 - x0
+    bh = y1 - y0
+    if bw / bh < ta:
+        w = bh * ta
+        h = bh
+    else:
+        w = bw
+        h = bw / ta
+    if w > wi or h > hi:
+        scale = min(wi / w, hi / h)
+        w *= scale
+        h *= scale
+    crop_w = max(1, min(wi, int(round(w))))
+    crop_h = max(1, min(hi, int(round(h))))
+    left = max(0, min(wi - crop_w, int(round(cx - 0.5 * crop_w))))
+    top = max(0, min(hi - crop_h, int(round(cy - 0.5 * crop_h))))
+    return Crop(left=left, top=top, width=crop_w, height=crop_h)
+
+
+def transform_intrinsics(
+    K: Sequence[Sequence[float]],
+    crop: Crop,
+    dst_w: int,
+    dst_h: int,
+) -> tuple[tuple[float, float, float], ...]:
+    """Update 3x3 OpenCV intrinsics ``K`` under pixel ``crop`` followed by resize to ``(dst_w, dst_h)``."""
+    if not isinstance(crop, Crop):
+        raise MultiviewContractError(f"Expected Crop instance, got {type(crop).__name__}")
+    dw = _strict_int("dst_w", dst_w)
+    dh = _strict_int("dst_h", dst_h)
+    if dw <= 0 or dh <= 0:
+        raise MultiviewContractError(f"Destination dimensions must be positive, got ({dw}, {dh})")
+    if len(K) != 3 or any(len(row) != 3 for row in K):
+        raise MultiviewContractError("K must be a 3x3 matrix")
+    Kf = tuple(tuple(float(v) for v in row) for row in K)
+    if not all(math.isfinite(v) for row in Kf for v in row):
+        raise MultiviewContractError("K contains non-finite values")
+    if Kf[0][0] <= 0.0 or Kf[1][1] <= 0.0:
+        raise MultiviewContractError("Focal lengths fx and fy in K must be positive")
+
+    sx = float(dw) / float(crop.width)
+    sy = float(dh) / float(crop.height)
+    return (
+        (Kf[0][0] * sx, Kf[0][1] * sx, (Kf[0][2] - float(crop.left)) * sx),
+        (0.0, Kf[1][1] * sy, (Kf[1][2] - float(crop.top)) * sy),
+        (0.0, 0.0, 1.0),
+    )
+
+
+def normalize_reference_paths(
+    source_path: Path | str,
+    reference_paths: Sequence[Path | str] | None = None,
+    *,
+    must_exist: bool = False,
+) -> tuple[Path, ...]:
+    """Validate and resolve up to 4 unique external reference paths not duplicating ``source_path``."""
+    if not isinstance(source_path, (str, Path)) or not str(source_path).strip():
+        raise MultiviewContractError("source_path must be a non-empty path")
+    src_resolved = Path(source_path).expanduser().resolve()
+    if must_exist and not src_resolved.is_file():
+        raise MultiviewContractError(f"source_path does not exist: {src_resolved}")
+    if reference_paths is None:
+        return ()
+    if isinstance(reference_paths, (str, bytes, Path)) or not isinstance(reference_paths, Sequence):
+        raise MultiviewContractError("reference_paths must be a sequence of paths")
+    if len(reference_paths) > MAX_EXTERNAL_REFERENCES:
+        raise MultiviewContractError(
+            f"At most {MAX_EXTERNAL_REFERENCES} reference paths allowed, got {len(reference_paths)}"
+        )
+    resolved: list[Path] = []
+    seen: set[Path] = {src_resolved}
+    for raw in reference_paths:
+        if not isinstance(raw, (str, Path)) or not str(raw).strip():
+            raise MultiviewContractError(f"Invalid reference path: {raw!r}")
+        p = Path(raw).expanduser().resolve()
+        if p == src_resolved:
+            raise MultiviewContractError(f"Reference path duplicates source_path: {p}")
+        if p in seen:
+            raise MultiviewContractError(f"Duplicate reference path: {p}")
+        if must_exist and not p.is_file():
+            raise MultiviewContractError(f"Reference path does not exist: {p}")
+        seen.add(p)
+        resolved.append(p)
+    return tuple(resolved)
+
+
+# ---------------------------------------------------------------------------
+# 6. Source-Aware Clip Framing Solver
+# ---------------------------------------------------------------------------
+
+
+def _points_fit_orbit_frame(
+    points_3d: Sequence[Vec],
+    focal_normalized: float,
+    aspect: float,
+    target_height: float,
+    radius: float,
+    height_ratio: float,
+    width_ratio: float,
+) -> bool:
+    """Check whether all 3D points stay inside ``(height_ratio, width_ratio)`` across all 360-deg orbit azimuths."""
+    half_h = 0.5 * height_ratio
+    half_w = 0.5 * width_ratio
+    f_over_aspect = focal_normalized / aspect
+    r2 = radius * radius
+    for px, py, pz in points_3d:
+        rho = math.hypot(px, py)
+        if radius <= rho + 1e-6:
+            return False
+        # Worst-case vertical extent occurs when point is closest to camera (depth = radius - rho)
+        v_half = focal_normalized * abs(pz - target_height) / (radius - rho)
+        if v_half > half_h:
+            return False
+        # Exact worst-case horizontal angular tangent to circle of radius rho from distance radius
+        h_half = f_over_aspect * rho / math.sqrt(r2 - rho * rho)
+        if h_half > half_w:
+            return False
+    return True
+
+
+def solve_radius(
+    points_3d: Sequence[Vec],
+    focal_normalized: float,
+    image_w: int,
+    image_h: int,
+    target_height: float,
+    height_ratio: float = 0.80,
+    width_ratio: float = 0.90,
+    *,
+    min_radius: float = DEFAULT_FRAMING.min_radius,
+    max_radius: float = DEFAULT_FRAMING.max_radius,
+    iterations: int = 24,
+) -> float:
+    """Solve tightest orbit radius in ``[1.5, 8.0]m`` via 24-iteration binary search."""
+    if not points_3d:
+        raise MultiviewContractError("points_3d must be non-empty")
+    wi = _strict_int("image_w", image_w)
+    hi = _strict_int("image_h", image_h)
+    if wi <= 0 or hi <= 0:
+        raise MultiviewContractError(f"Image dimensions must be positive, got ({wi}, {hi})")
+    if not math.isfinite(focal_normalized) or focal_normalized <= 0.0:
+        raise MultiviewContractError(f"focal_normalized must be positive and finite, got {focal_normalized!r}")
+    if not math.isfinite(target_height):
+        raise MultiviewContractError(f"target_height must be finite, got {target_height!r}")
+    if not (0.0 < height_ratio <= 1.0) or not (0.0 < width_ratio <= 1.0):
+        raise MultiviewContractError("height_ratio and width_ratio must lie in (0, 1]")
+    if min_radius <= 0.0 or min_radius >= max_radius:
+        raise MultiviewContractError(f"Invalid radius bracket [{min_radius}, {max_radius}]")
+
+    aspect = wi / hi
+    pts = [(float(p[0]), float(p[1]), float(p[2])) for p in points_3d]
+    if _points_fit_orbit_frame(pts, focal_normalized, aspect, target_height, min_radius, height_ratio, width_ratio):
+        return float(min_radius)
+    if not _points_fit_orbit_frame(pts, focal_normalized, aspect, target_height, max_radius, height_ratio, width_ratio):
+        return float(max_radius)
+
+    lo = float(min_radius)
+    hi_r = float(max_radius)
+    for _ in range(iterations):
+        mid = 0.5 * (lo + hi_r)
+        if _points_fit_orbit_frame(pts, focal_normalized, aspect, target_height, mid, height_ratio, width_ratio):
+            hi_r = mid
+        else:
+            lo = mid
+    return hi_r
+
+
+def solve_clip_framing(
+    frames_points_3d: Sequence[Sequence[Vec]],
+    image_w: int,
+    image_h: int,
+    target_ratio: float = 0.80,
+    *,
+    width_ratio: float = 0.90,
+    min_radius: float = DEFAULT_FRAMING.min_radius,
+    max_radius: float = DEFAULT_FRAMING.max_radius,
+    min_focal_normalized: float = DEFAULT_FRAMING.reference_focal_normalized,
+    max_focal_normalized: float = DEFAULT_FRAMING.max_focal_normalized,
+    iterations: int = 24,
+) -> dict[str, Any]:
+    """Solve clip-wide ``target_height``, ``radius``, and ``focal_normalized`` in ``[1.3, 4.0]``."""
+    if not frames_points_3d:
+        raise MultiviewContractError("frames_points_3d must contain at least one frame")
+    all_pts: list[Vec] = []
+    for frame in frames_points_3d:
+        for p in frame:
+            if len(p) != 3 or not all(math.isfinite(float(c)) for c in p):
+                raise MultiviewContractError(f"Invalid 3D point in clip framing: {p!r}")
+            all_pts.append((float(p[0]), float(p[1]), float(p[2])))
+    if not all_pts:
+        raise MultiviewContractError("frames_points_3d contains zero 3D points")
+
+    wi = _strict_int("image_w", image_w)
+    hi = _strict_int("image_h", image_h)
+    if wi <= 0 or hi <= 0:
+        raise MultiviewContractError(f"Image dimensions must be positive, got ({wi}, {hi})")
+    if not (0.0 < target_ratio <= 1.0) or not (0.0 < width_ratio <= 1.0):
+        raise MultiviewContractError("target_ratio and width_ratio must lie in (0, 1]")
+    if min_focal_normalized <= 0.0 or min_focal_normalized > max_focal_normalized:
+        raise MultiviewContractError(
+            f"Invalid focal bracket [{min_focal_normalized}, {max_focal_normalized}]"
+        )
+
+    z_min = min(p[2] for p in all_pts)
+    z_max = max(p[2] for p in all_pts)
+    target_height = 0.5 * (z_min + z_max)
+    max_radial = max(math.hypot(p[0], p[1]) for p in all_pts)
+    aspect = wi / hi
+
+    focal_norm = float(min_focal_normalized)
+    radius = solve_radius(
+        all_pts,
+        focal_norm,
+        wi,
+        hi,
+        target_height,
+        height_ratio=target_ratio,
+        width_ratio=width_ratio,
+        min_radius=min_radius,
+        max_radius=max_radius,
+        iterations=iterations,
+    )
+
+    # If subject already fits easily at min_radius with base focal length, zoom focal_normalized
+    # via binary search in [min_focal_normalized, max_focal_normalized] to reach target framing.
+    if radius <= min_radius + 1e-6 and _points_fit_orbit_frame(
+        all_pts, focal_norm, aspect, target_height, min_radius, target_ratio, width_ratio
+    ):
+        if _points_fit_orbit_frame(
+            all_pts, max_focal_normalized, aspect, target_height, min_radius, target_ratio, width_ratio
+        ):
+            focal_norm = float(max_focal_normalized)
+        else:
+            f_lo = float(min_focal_normalized)
+            f_hi = float(max_focal_normalized)
+            for _ in range(iterations):
+                f_mid = 0.5 * (f_lo + f_hi)
+                if _points_fit_orbit_frame(
+                    all_pts, f_mid, aspect, target_height, min_radius, target_ratio, width_ratio
+                ):
+                    f_lo = f_mid
+                else:
+                    f_hi = f_mid
+            focal_norm = f_lo
+
+    fits = _points_fit_orbit_frame(
+        all_pts, focal_norm, aspect, target_height, radius, target_ratio, width_ratio
+    )
+    return {
+        "target_height": target_height,
+        "radius": radius,
+        "focal_normalized": focal_norm,
+        "z_min": z_min,
+        "z_max": z_max,
+        "max_radial_extent": max_radial,
+        "fits_frame": fits,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Coordinate Conversions, Visual-Hull Center, Colored Hull, Binary PLY & Nerfstudio Export
+# ---------------------------------------------------------------------------
+
+_YUP_TO_ZUP_4X4: tuple[tuple[float, float, float, float], ...] = (
+    (1.0, 0.0, 0.0, 0.0),
+    (0.0, 0.0, -1.0, 0.0),
+    (0.0, 1.0, 0.0, 0.0),
+    (0.0, 0.0, 0.0, 1.0),
+)
+
+
+def opencv_to_opengl_matrix() -> tuple[tuple[float, float, float, float], ...]:
+    """Return the 4x4 orthogonal flip matrix mapping OpenCV (+X right, +Y down, +Z fwd) to OpenGL (+X right, +Y up, -Z fwd)."""
+    return (
+        (1.0, 0.0, 0.0, 0.0),
+        (0.0, -1.0, 0.0, 0.0),
+        (0.0, 0.0, -1.0, 0.0),
+        (0.0, 0.0, 0.0, 1.0),
+    )
+
+
+def camera_to_nerfstudio(
+    cam: CaptureCamera,
+    y_up_input: bool = False,
+) -> dict[str, Any]:
+    """Convert an OpenCV ``CaptureCamera`` into a Nerfstudio OpenGL Z-up camera record."""
+    if not isinstance(cam, CaptureCamera):
+        raise MultiviewContractError(f"Expected CaptureCamera, got {type(cam).__name__}")
+    c2w_gl = _mat4_mul(cam.camera_to_world, opencv_to_opengl_matrix())
+    if y_up_input:
+        c2w_gl = _mat4_mul(_YUP_TO_ZUP_4X4, c2w_gl)
+    return {
+        "camera_id": cam.camera_id,
+        "camera_model": "OPENCV",
+        "w": cam.image_width,
+        "h": cam.image_height,
+        "fl_x": float(cam.K[0][0]),
+        "fl_y": float(cam.K[1][1]),
+        "cx": float(cam.K[0][2]),
+        "cy": float(cam.K[1][2]),
+        "transform_matrix": [[float(v) for v in row] for row in c2w_gl],
+    }
+
+
+def points_to_nerfstudio(
+    pts: Sequence[Vec],
+    y_up_input: bool = False,
+) -> list[tuple[float, float, float]]:
+    """Convert 3D world points into Nerfstudio Z-up coordinates (identity if already Z-up)."""
+    out: list[tuple[float, float, float]] = []
+    for p in pts:
+        if len(p) != 3:
+            raise MultiviewContractError(f"Expected 3D point, got {p!r}")
+        x, y, z = float(p[0]), float(p[1]), float(p[2])
+        if y_up_input:
+            out.append((x, -z, y))
+        else:
+            out.append((x, y, z))
+    return out
+
+
+def _solve_linear_3x3(
+    A: Sequence[Sequence[float]],
+    b: Sequence[float],
+) -> tuple[float, float, float]:
+    """Solve 3x3 linear system ``A x = b`` via Gaussian elimination with partial pivoting."""
+    m = [
+        [float(A[0][0]), float(A[0][1]), float(A[0][2]), float(b[0])],
+        [float(A[1][0]), float(A[1][1]), float(A[1][2]), float(b[1])],
+        [float(A[2][0]), float(A[2][1]), float(A[2][2]), float(b[2])],
+    ]
+    for col in range(3):
+        pivot = max(range(col, 3), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) < 1e-10:
+            raise MultiviewContractError("Singular 3x3 system (degenerate or parallel camera rays)")
+        if pivot != col:
+            m[col], m[pivot] = m[pivot], m[col]
+        piv_val = m[col][col]
+        for r in range(col + 1, 3):
+            factor = m[r][col] / piv_val
+            for c in range(col, 4):
+                m[r][c] -= factor * m[col][c]
+    x = [0.0, 0.0, 0.0]
+    for r in range(2, -1, -1):
+        s = m[r][3] - sum(m[r][c] * x[c] for c in range(r + 1, 3))
+        x[r] = s / m[r][r]
+    return (x[0], x[1], x[2])
+
+
+def visual_hull_center(cameras: Sequence[CaptureCamera]) -> tuple[float, float, float]:
+    """Closed-form least-squares 3D intersection of camera optical axes: ``sum(I - d d^T) x = sum((I - d d^T) c)``."""
+    if len(cameras) < 2:
+        raise MultiviewContractError("visual_hull_center requires at least 2 cameras")
+    A = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    b = [0.0, 0.0, 0.0]
+    for cam in cameras:
+        c2w = cam.camera_to_world
+        c = (float(c2w[0][3]), float(c2w[1][3]), float(c2w[2][3]))
+        # OpenCV optical axis is +Z column of camera_to_world
+        d = _v_norm((float(c2w[0][2]), float(c2w[1][2]), float(c2w[2][2])))
+        for r in range(3):
+            for col in range(3):
+                p_rc = (1.0 if r == col else 0.0) - d[r] * d[col]
+                A[r][col] += p_rc
+                b[r] += p_rc * c[col]
+    return _solve_linear_3x3(A, b)
+
+
+def carve_colored_visual_hull(
+    dataset_dir: Path | str,
+    cameras: Sequence[CaptureCamera] | None = None,
+    frame_index: int = 0,
+    voxel_size: float = 0.08,
+    bounds: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+) -> dict[str, Any]:
+    """Carve full all-view visual hull XYZ points and averaged multi-view RGB colors from a dataset."""
+    root = Path(dataset_dir).resolve()
+    if voxel_size <= 0.0 or not math.isfinite(voxel_size):
+        raise MultiviewContractError(f"voxel_size must be positive and finite, got {voxel_size!r}")
+    meta_path = root / "metadata.json"
+    if not meta_path.is_file():
+        raise MultiviewContractError(f"Missing metadata.json in {root}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    frames = meta.get("frames") or []
+    fidx = _strict_int("frame_index", frame_index)
+    if not (0 <= fidx < len(frames)):
+        raise MultiviewContractError(f"frame_index {fidx} out of range for {len(frames)} frames")
+    frame_stem = str(frames[fidx])
+
+    if cameras is None:
+        cam_payload = json.loads((root / "cameras.json").read_text(encoding="utf-8"))
+        ok, errs, parsed = validate_cameras_contract(cam_payload)
+        if not ok:
+            raise MultiviewContractError("Invalid cameras.json: " + "; ".join(errs))
+        cam_list = parsed
+    else:
+        cam_list = list(cameras)
+    if not cam_list:
+        raise MultiviewContractError("carve_colored_visual_hull requires at least one camera")
+
+    if bounds is None:
+        if len(cam_list) >= 2:
+            try:
+                cx, cy, cz = visual_hull_center(cam_list)
+            except MultiviewContractError:
+                cx, cy, cz = (0.0, 0.0, 0.95)
+        else:
+            cx, cy, cz = (0.0, 0.0, 0.95)
+        bounds = ((cx - 0.85, cy - 0.85, max(0.0, cz - 1.05)), (cx + 0.85, cy + 0.85, cz + 1.05))
+
+    lo, hi = bounds
+    axes: list[list[float]] = []
+    for a, b in zip(lo, hi):
+        if a >= b:
+            raise MultiviewContractError(f"Invalid carving bounds: {bounds!r}")
+        n = max(1, int(math.floor((b - a) / voxel_size)))
+        axes.append([a + (i + 0.5) * voxel_size for i in range(n)])
+
+    cam_data: list[tuple[float, float, float, float, tuple[float, float, float, float], tuple[float, float, float, float], tuple[float, float, float, float], int, int, bytearray, bytes]] = []
+    for cam in cam_list:
+        cname = f"{cam.camera_id:02d}"
+        mw, mh, mask_rgba = decode_png_rgba((root / "fmasks" / cname / f"{frame_stem}.png").read_bytes())
+        iw, ih, img_rgba = decode_png_rgba((root / "images" / cname / f"{frame_stem}.png").read_bytes())
+        if (mw, mh) != (cam.image_width, cam.image_height) or (iw, ih) != (cam.image_width, cam.image_height):
+            raise MultiviewContractError(
+                f"Image/mask dimensions mismatch for camera {cname}: img=({iw}x{ih}) mask=({mw}x{mh}) cam=({cam.image_width}x{cam.image_height})"
+            )
+        mask_bin = bytearray(mw * mh)
+        for idx in range(mw * mh):
+            if mask_rgba[idx * 4] > 127:
+                mask_bin[idx] = 1
+        cam_data.append((
+            cam.K[0][0], cam.K[1][1], cam.K[0][2], cam.K[1][2],
+            cam.world_to_camera[0], cam.world_to_camera[1], cam.world_to_camera[2],
+            mw, mh, mask_bin, img_rgba,
+        ))
+
+    points_xyz: list[tuple[float, float, float]] = []
+    colors_rgb: list[tuple[int, int, int]] = []
+    xs, ys, zs = axes
+    n_cams = len(cam_data)
+    for x in xs:
+        for y in ys:
+            for z in zs:
+                r_sum = 0
+                g_sum = 0
+                b_sum = 0
+                inside_all = True
+                for fx, fy, cx, cy, r0, r1, r2, mw, mh, mask_bin, img_rgba in cam_data:
+                    zc = r2[0] * x + r2[1] * y + r2[2] * z + r2[3]
+                    if zc <= 1e-8:
+                        inside_all = False
+                        break
+                    inv_z = 1.0 / zc
+                    xc = r0[0] * x + r0[1] * y + r0[2] * z + r0[3]
+                    yc = r1[0] * x + r1[1] * y + r1[2] * z + r1[3]
+                    u = int(round(fx * xc * inv_z + cx))
+                    v = int(round(fy * yc * inv_z + cy))
+                    if u < 0 or u >= mw or v < 0 or v >= mh:
+                        inside_all = False
+                        break
+                    pix = v * mw + u
+                    if not mask_bin[pix]:
+                        inside_all = False
+                        break
+                    off = pix * 4
+                    r_sum += img_rgba[off]
+                    g_sum += img_rgba[off + 1]
+                    b_sum += img_rgba[off + 2]
+                if inside_all:
+                    points_xyz.append((round(x, 6), round(y, 6), round(z, 6)))
+                    colors_rgb.append((
+                        min(255, max(0, int(round(r_sum / n_cams)))),
+                        min(255, max(0, int(round(g_sum / n_cams)))),
+                        min(255, max(0, int(round(b_sum / n_cams)))),
+                    ))
+
+    return {
+        "ok": len(points_xyz) > 0,
+        "points_xyz": points_xyz,
+        "colors_rgb": colors_rgb,
+        "points_count": len(points_xyz),
+        "frame_index": fidx,
+        "frame_stem": frame_stem,
+        "voxel_size": voxel_size,
+        "bounds": [list(lo), list(hi)],
+    }
+
+
+def write_sparse_point_cloud_ply(
+    path: Path | str,
+    points_xyz: Sequence[Vec],
+    colors_rgb: Sequence[tuple[int, int, int]],
+) -> Path:
+    """Write a standard binary little-endian PLY point cloud (``<fffBBB`` per vertex) atomically."""
+    if len(points_xyz) != len(colors_rgb):
+        raise MultiviewContractError(
+            f"points_xyz ({len(points_xyz)}) and colors_rgb ({len(colors_rgb)}) length mismatch"
+        )
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        f"element vertex {len(points_xyz)}\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        "property uchar red\n"
+        "property uchar green\n"
+        "property uchar blue\n"
+        "end_header\n"
+    ).encode("ascii")
+
+    payload = bytearray(header)
+    for pt, col in zip(points_xyz, colors_rgb):
+        x, y, z = float(pt[0]), float(pt[1]), float(pt[2])
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            raise MultiviewContractError(f"Non-finite vertex coordinate: {pt!r}")
+        r, g, b = int(col[0]), int(col[1]), int(col[2])
+        if not (0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255):
+            raise MultiviewContractError(f"RGB color out of [0, 255]: {col!r}")
+        payload.extend(struct.pack("<fffBBB", x, y, z, r, g, b))
+
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    tmp.write_bytes(bytes(payload))
+    os.replace(tmp, dst)
+    return dst
+
+
+def export_nerfstudio(
+    dataset_dir: Path | str,
+    out_dir: Path | str,
+    frame_index: int = 0,
+    voxel_size: float = 0.08,
+    *,
+    overwrite: bool = True,
+    bounds: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    y_up_input: bool = False,
+) -> dict[str, Any]:
+    """Export a calibrated multi-view dataset frame to Nerfstudio format (``transforms.json``, RGBA images, ``sparse_pcd.ply``)."""
+    src = Path(dataset_dir).resolve()
+    ds = validate_training_dataset(src)
+    if not ds["ok"]:
+        raise MultiviewContractError("Cannot export invalid dataset: " + "; ".join(ds["errors"]))
+    cameras: list[CaptureCamera] = ds["cameras"]
+    frames_stems: list[str] = ds["frames"]
+    fidx = _strict_int("frame_index", frame_index)
+    if not (0 <= fidx < len(frames_stems)):
+        raise MultiviewContractError(f"frame_index {fidx} out of range for {len(frames_stems)} frames")
+    frame_stem = frames_stems[fidx]
+
+    hull = carve_colored_visual_hull(
+        src, cameras=cameras, frame_index=fidx, voxel_size=voxel_size, bounds=bounds
+    )
+    ns_points = points_to_nerfstudio(hull["points_xyz"], y_up_input=y_up_input)
+
+    dst = Path(out_dir).resolve()
+    with staging_directory(dst, overwrite=overwrite) as stage:
+        img_out_dir = stage / "images"
+        img_out_dir.mkdir(parents=True, exist_ok=True)
+        ns_frames: list[dict[str, Any]] = []
+        for cam in cameras:
+            cname = f"{cam.camera_id:02d}"
+            iw, ih, img_rgba = decode_png_rgba((src / "images" / cname / f"{frame_stem}.png").read_bytes())
+            _, _, mask_rgba = decode_png_rgba((src / "fmasks" / cname / f"{frame_stem}.png").read_bytes())
+            rgba_masked = bytearray(iw * ih * 4)
+            for idx in range(iw * ih):
+                off = idx * 4
+                alpha = mask_rgba[off]
+                if alpha > 0:
+                    rgba_masked[off] = img_rgba[off]
+                    rgba_masked[off + 1] = img_rgba[off + 1]
+                    rgba_masked[off + 2] = img_rgba[off + 2]
+                    rgba_masked[off + 3] = alpha
+                else:
+                    rgba_masked[off] = 0
+                    rgba_masked[off + 1] = 0
+                    rgba_masked[off + 2] = 0
+                    rgba_masked[off + 3] = 0
+            rel_img = f"images/cam_{cname}.png"
+            (stage / rel_img).write_bytes(encode_png_rgba(iw, ih, bytes(rgba_masked)))
+            frame_entry = camera_to_nerfstudio(cam, y_up_input=y_up_input)
+            frame_entry["file_path"] = rel_img
+            ns_frames.append(frame_entry)
+
+        write_sparse_point_cloud_ply(stage / "sparse_pcd.ply", ns_points, hull["colors_rgb"])
+        first = ns_frames[0]
+        transforms_payload: dict[str, Any] = {
+            "camera_model": "OPENCV",
+            "w": first["w"],
+            "h": first["h"],
+            "fl_x": first["fl_x"],
+            "fl_y": first["fl_y"],
+            "cx": first["cx"],
+            "cy": first["cy"],
+            "ply_file_path": "sparse_pcd.ply",
+            "frames": ns_frames,
+        }
+        write_json_atomic(stage / "transforms.json", transforms_payload)
+
+    return {
+        "out_dir": str(dst),
+        "transforms_path": str(dst / "transforms.json"),
+        "ply_path": str(dst / "sparse_pcd.ply"),
+        "camera_count": len(cameras),
+        "points_count": hull["points_count"],
+        "frame_index": fidx,
+        "frame_stem": frame_stem,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. 4D Gaussian Math Core, 4dgs-render/1 Schema Validator & Pure-Stdlib SSIM/L1
+# ---------------------------------------------------------------------------
+
+
+def _quat_normalize(q: Sequence[float], name: str = "quaternion") -> tuple[float, float, float, float]:
+    if len(q) != 4:
+        raise MultiviewContractError(f"{name} must have 4 components, got {len(q)}")
+    vals = tuple(float(v) for v in q)
+    if not all(math.isfinite(v) for v in vals):
+        raise MultiviewContractError(f"{name} contains non-finite entries")
+    norm = math.sqrt(sum(v * v for v in vals))
+    if norm <= 1e-12:
+        raise MultiviewContractError(f"{name} has near-zero norm")
+    inv = 1.0 / norm
+    return (vals[0] * inv, vals[1] * inv, vals[2] * inv, vals[3] * inv)
+
+
+def rotation4(
+    q_left: Sequence[float],
+    q_right: Sequence[float],
+) -> tuple[tuple[float, float, float, float], ...]:
+    """Build a proper SO(4) 4x4 orthogonal rotation matrix from a pair of unit quaternions ``(q_left, q_right)``."""
+    a, b, c, d = _quat_normalize(q_left, "q_left")
+    p, q, r, s = _quat_normalize(q_right, "q_right")
+    L = (
+        (a, -b, -c, -d),
+        (b, a, -d, c),
+        (c, d, a, -b),
+        (d, -c, b, a),
+    )
+    R = (
+        (p, -q, -r, -s),
+        (q, p, s, -r),
+        (r, -s, p, q),
+        (s, r, -q, p),
+    )
+    return _mat4_mul(L, R)
+
+
+def covariance4(
+    q_left: Sequence[float],
+    q_right: Sequence[float],
+    scale4: Sequence[float],
+) -> tuple[tuple[float, float, float, float], ...]:
+    """Build a symmetric positive-definite 4x4 Gaussian covariance ``R diag(s^2) R^T`` from SO(4) rotor and 4D scales."""
+    if len(scale4) != 4:
+        raise MultiviewContractError(f"scale4 must have 4 entries, got {len(scale4)}")
+    sc = tuple(float(v) for v in scale4)
+    if any(not math.isfinite(v) or v <= 0.0 for v in sc):
+        raise MultiviewContractError(f"scale4 entries must be finite and strictly positive, got {scale4!r}")
+    R = rotation4(q_left, q_right)
+    RS = tuple(tuple(R[i][j] * sc[j] for j in range(4)) for i in range(4))
+    return tuple(
+        tuple(sum(RS[i][k] * RS[j][k] for k in range(4)) for j in range(4))
+        for i in range(4)
+    )
+
+
+def evaluate_conditional_4d(
+    mean4: Sequence[float],
+    cov4: Sequence[Sequence[float]],
+    t: float,
+) -> dict[str, Any]:
+    """Condition a 4D Gaussian ``N(mean4, cov4)`` at time ``t`` via exact Schur complement."""
+    if len(mean4) != 4 or not all(math.isfinite(float(v)) for v in mean4):
+        raise MultiviewContractError(f"mean4 must be 4 finite floats, got {mean4!r}")
+    if len(cov4) != 4 or any(len(row) != 4 for row in cov4):
+        raise MultiviewContractError("cov4 must be a 4x4 matrix")
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(float(t)):
+        raise MultiviewContractError(f"t must be finite, got {t!r}")
+    mu = tuple(float(v) for v in mean4)
+    S = tuple(tuple(float(v) for v in row) for row in cov4)
+    if not all(math.isfinite(v) for row in S for v in row):
+        raise MultiviewContractError("cov4 contains non-finite values")
+    sigma_t2 = S[3][3]
+    if sigma_t2 <= 1e-12:
+        raise MultiviewContractError(f"Temporal variance cov4[3][3] must be positive, got {sigma_t2!r}")
+
+    s_xt = (S[0][3], S[1][3], S[2][3])
+    vel = (s_xt[0] / sigma_t2, s_xt[1] / sigma_t2, s_xt[2] / sigma_t2)
+    dt = float(t) - mu[3]
+    mean3 = (mu[0] + vel[0] * dt, mu[1] + vel[1] * dt, mu[2] + vel[2] * dt)
+    cov3 = tuple(
+        tuple(S[i][j] - vel[i] * vel[j] * sigma_t2 for j in range(3))
+        for i in range(3)
+    )
+    marginal_weight = math.exp(-0.5 * (dt * dt) / sigma_t2)
+    return {
+        "mean3": mean3,
+        "velocity": vel,
+        "cov3": cov3,
+        "marginal_weight": marginal_weight,
+        "sigma_t": math.sqrt(sigma_t2),
+        "dt": dt,
+    }
+
+
+_SH_C0: float = 0.28209479177387814
+_SH_C1: float = 0.4886025119029199
+_SH_C2: tuple[float, ...] = (
+    1.0925484305920792,
+    -1.0925484305920792,
+    0.31539156525252005,
+    -1.0925484305920792,
+    0.5462742152960396,
+)
+_SH_C3: tuple[float, ...] = (
+    -0.5900435899266435,
+    2.890611442640554,
+    -0.4570457994644658,
+    0.3731763325901154,
+    -0.4570457994644658,
+    1.445305721320277,
+    -0.5900435899266435,
+)
+
+
+def sh_color(
+    sh_coeffs: Sequence[Sequence[float]],
+    view_dir: Vec,
+    degree: int = 3,
+    *,
+    offset: float = 0.5,
+    clamp: bool = True,
+) -> tuple[float, float, float]:
+    """Evaluate real spherical harmonics RGB color for degrees 0..3 (up to 16 basis functions)."""
+    deg = _strict_int("degree", degree)
+    if deg not in VALID_SH_DEGREES:
+        raise MultiviewContractError(f"degree must be in {sorted(VALID_SH_DEGREES)}, got {deg}")
+    num_bases = (deg + 1) * (deg + 1)
+    if len(sh_coeffs) < num_bases:
+        raise MultiviewContractError(
+            f"sh_coeffs needs at least {num_bases} RGB coefficients for degree {deg}, got {len(sh_coeffs)}"
+        )
+    x, y, z = _v_norm((float(view_dir[0]), float(view_dir[1]), float(view_dir[2])))
+    basis: list[float] = [_SH_C0]
+    if deg >= 1:
+        basis.extend((-_SH_C1 * y, _SH_C1 * z, -_SH_C1 * x))
+    if deg >= 2:
+        xx, yy, zz = x * x, y * y, z * z
+        xy, yz, xz = x * y, y * z, x * z
+        basis.extend((
+            _SH_C2[0] * xy,
+            _SH_C2[1] * yz,
+            _SH_C2[2] * (2.0 * zz - xx - yy),
+            _SH_C2[3] * xz,
+            _SH_C2[4] * (xx - yy),
+        ))
+    if deg >= 3:
+        xx, yy, zz = x * x, y * y, z * z
+        xy = x * y
+        basis.extend((
+            _SH_C3[0] * y * (3.0 * xx - yy),
+            _SH_C3[1] * xy * z,
+            _SH_C3[2] * y * (4.0 * zz - xx - yy),
+            _SH_C3[3] * z * (2.0 * zz - 3.0 * xx - 3.0 * yy),
+            _SH_C3[4] * x * (4.0 * zz - xx - yy),
+            _SH_C3[5] * z * (xx - yy),
+            _SH_C3[6] * x * (xx - 3.0 * yy),
+        ))
+
+    rgb = [float(offset), float(offset), float(offset)]
+    for k in range(num_bases):
+        coeff = sh_coeffs[k]
+        if len(coeff) != 3:
+            raise MultiviewContractError(f"sh_coeffs[{k}] must have 3 RGB channels, got {len(coeff)}")
+        bk = basis[k]
+        rgb[0] += bk * float(coeff[0])
+        rgb[1] += bk * float(coeff[1])
+        rgb[2] += bk * float(coeff[2])
+    if clamp:
+        rgb = [min(1.0, max(0.0, c)) for c in rgb]
+    return (rgb[0], rgb[1], rgb[2])
+
+
+def validate_4dgs_render_schema(payload: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """Validate standalone ``4dgs-render/1`` checkpoint/export schema fields, dtypes, and shapes."""
+    errors: list[str] = []
+    if not isinstance(payload, Mapping):
+        return False, ["4dgs-render payload must be a mapping"]
+
+    fmt = payload.get("format")
+    if fmt != "4dgs-render/1":
+        errors.append(f"Expected format='4dgs-render/1', got {fmt!r}")
+
+    sh_deg = payload.get("sh_degree")
+    if isinstance(sh_deg, bool) or not isinstance(sh_deg, int) or sh_deg not in VALID_SH_DEGREES:
+        errors.append(f"sh_degree must be an integer in {sorted(VALID_SH_DEGREES)}, got {sh_deg!r}")
+        sh_deg_safe = 0
+    else:
+        sh_deg_safe = sh_deg
+
+    if "marginal_threshold" in payload:
+        mt = payload["marginal_threshold"]
+        if isinstance(mt, bool) or not isinstance(mt, (int, float)) or not math.isfinite(float(mt)) or not (0.0 < float(mt) < 1.0):
+            errors.append(f"marginal_threshold must be in (0, 1), got {mt!r}")
+
+    if "time_range" in payload:
+        tr = payload["time_range"]
+        if (
+            not isinstance(tr, (list, tuple))
+            or len(tr) != 2
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in tr)
+            or float(tr[0]) >= float(tr[1])
+        ):
+            errors.append(f"time_range must be [t_min, t_max] with t_min < t_max, got {tr!r}")
+
+    if "fps" in payload:
+        fps_v = payload["fps"]
+        try:
+            if isinstance(fps_v, bool):
+                raise ValueError("bool")
+            if Fraction(str(fps_v)) <= 0:
+                errors.append(f"fps must be positive, got {fps_v!r}")
+        except Exception:
+            errors.append(f"invalid fps: {fps_v!r}")
+
+    tensors = payload.get("tensors")
+    if not isinstance(tensors, Mapping) or not tensors:
+        errors.append("tensors must be a non-empty mapping of tensor descriptors")
+        return False, errors
+
+    declared_n = payload.get("num_gaussians")
+    expected_n: int | None = None
+    if declared_n is not None:
+        if isinstance(declared_n, bool) or not isinstance(declared_n, int) or declared_n <= 0:
+            errors.append(f"num_gaussians must be a positive integer, got {declared_n!r}")
+        else:
+            expected_n = declared_n
+
+    rest_bases = (sh_deg_safe + 1) * (sh_deg_safe + 1) - 1
+    required_specs: dict[str, tuple[tuple[int, ...], ...]] = {
+        "xyz": ((3,),),
+        "time": ((1,), ()),
+        "scale": ((4,),),
+        "rot_left": ((4,),),
+        "rot_right": ((4,),),
+        "opacity": ((1,), ()),
+        "sh_dc": ((1, 3), (3,)),
+    }
+    if rest_bases > 0:
+        required_specs["sh_rest"] = ((rest_bases, 3), (rest_bases * 3,))
+
+    for field_name, allowed_tails in required_specs.items():
+        if field_name not in tensors:
+            errors.append(f"missing required tensor: {field_name!r}")
+            continue
+        desc = tensors[field_name]
+        if not isinstance(desc, Mapping):
+            errors.append(f"tensor {field_name!r} descriptor must be a mapping")
+            continue
+        dtype = desc.get("dtype")
+        if dtype not in VALID_4DGS_DTYPES:
+            errors.append(f"tensor {field_name!r}: invalid dtype {dtype!r} (expected one of {sorted(VALID_4DGS_DTYPES)})")
+        shape = desc.get("shape")
+        if (
+            not isinstance(shape, (list, tuple))
+            or not shape
+            or any(isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in shape)
+        ):
+            errors.append(f"tensor {field_name!r}: invalid shape {shape!r}")
+            continue
+        n_dim = int(shape[0])
+        if expected_n is None:
+            expected_n = n_dim
+        elif n_dim != expected_n:
+            errors.append(f"tensor {field_name!r}: leading dim {n_dim} != expected num_gaussians {expected_n}")
+        tail = tuple(int(d) for d in shape[1:])
+        if tail not in allowed_tails:
+            errors.append(
+                f"tensor {field_name!r}: trailing shape {tail} not in allowed {list(allowed_tails)}"
+            )
+
+    return len(errors) == 0, errors
+
+
+def _decode_image_rgb_planes(
+    img: bytes | bytearray | Sequence[float],
+    width: int,
+    height: int,
+) -> tuple[list[float], list[float], list[float]]:
+    n_pix = width * height
+    if isinstance(img, (bytes, bytearray)):
+        if len(img) == n_pix * 4:
+            stride = 4
+        elif len(img) == n_pix * 3:
+            stride = 3
+        else:
+            raise MultiviewContractError(
+                f"Byte image length {len(img)} does not match {width}x{height} RGB or RGBA"
+            )
+        inv255 = 1.0 / 255.0
+        r = [img[i * stride] * inv255 for i in range(n_pix)]
+        g = [img[i * stride + 1] * inv255 for i in range(n_pix)]
+        b = [img[i * stride + 2] * inv255 for i in range(n_pix)]
+        return r, g, b
+    if len(img) == n_pix * 4:
+        stride = 4
+    elif len(img) == n_pix * 3:
+        stride = 3
+    else:
+        raise MultiviewContractError(
+            f"Sequence image length {len(img)} does not match {width}x{height} RGB or RGBA"
+        )
+    r = [float(img[i * stride]) for i in range(n_pix)]
+    g = [float(img[i * stride + 1]) for i in range(n_pix)]
+    b = [float(img[i * stride + 2]) for i in range(n_pix)]
+    return r, g, b
+
+
+def _gaussian_blur_2d_separable(
+    plane: Sequence[float],
+    width: int,
+    height: int,
+    kernel: Sequence[float],
+) -> list[float]:
+    half = len(kernel) // 2
+    # Horizontal pass
+    tmp = [0.0] * (width * height)
+    for y in range(height):
+        row_off = y * width
+        for x in range(width):
+            acc = 0.0
+            for k_idx, w_k in enumerate(kernel):
+                sx = x + k_idx - half
+                if sx < 0:
+                    sx = 0
+                elif sx >= width:
+                    sx = width - 1
+                acc += w_k * plane[row_off + sx]
+            tmp[row_off + x] = acc
+    # Vertical pass
+    out = [0.0] * (width * height)
+    for y in range(height):
+        row_off = y * width
+        for x in range(width):
+            acc = 0.0
+            for k_idx, w_k in enumerate(kernel):
+                sy = y + k_idx - half
+                if sy < 0:
+                    sy = 0
+                elif sy >= height:
+                    sy = height - 1
+                acc += w_k * tmp[sy * width + x]
+            out[row_off + x] = acc
+    return out
+
+
+def compute_ssim_l1_loss(
+    img_a: bytes | bytearray | Sequence[float],
+    img_b: bytes | bytearray | Sequence[float],
+    width: int,
+    height: int,
+    *,
+    l1_weight: float = 0.8,
+    ssim_weight: float = 0.2,
+    window_size: int = 11,
+    sigma: float = 1.5,
+) -> dict[str, Any]:
+    """Pure-stdlib 11x11 Gaussian-windowed SSIM + L1 photometric evaluator over RGB/RGBA images."""
+    wi = _strict_int("width", width)
+    hi = _strict_int("height", height)
+    ws = _strict_int("window_size", window_size)
+    if wi <= 0 or hi <= 0:
+        raise MultiviewContractError(f"Image dimensions must be positive, got ({wi}, {hi})")
+    if ws <= 0 or ws % 2 == 0:
+        raise MultiviewContractError(f"window_size must be a positive odd integer, got {ws}")
+    if not math.isfinite(sigma) or sigma <= 0.0:
+        raise MultiviewContractError(f"sigma must be positive and finite, got {sigma!r}")
+
+    planes_a = _decode_image_rgb_planes(img_a, wi, hi)
+    planes_b = _decode_image_rgb_planes(img_b, wi, hi)
+    n_pix = wi * hi
+
+    # Separable 1D Gaussian kernel (equivalent to exact 2D window_size x window_size Gaussian)
+    half = ws // 2
+    raw_k = [math.exp(-0.5 * ((i - half) / sigma) ** 2) for i in range(ws)]
+    k_sum = sum(raw_k)
+    kernel = [v / k_sum for v in raw_k]
+
+    c1 = 0.01 * 0.01
+    c2 = 0.03 * 0.03
+    l1_acc = 0.0
+    mse_acc = 0.0
+    ssim_acc = 0.0
+
+    for ch in range(3):
+        pa = planes_a[ch]
+        pb = planes_b[ch]
+        for i in range(n_pix):
+            diff = pa[i] - pb[i]
+            l1_acc += abs(diff)
+            mse_acc += diff * diff
+        mu_a = _gaussian_blur_2d_separable(pa, wi, hi, kernel)
+        mu_b = _gaussian_blur_2d_separable(pb, wi, hi, kernel)
+        pa2 = [v * v for v in pa]
+        pb2 = [v * v for v in pb]
+        pab = [pa[i] * pb[i] for i in range(n_pix)]
+        mu_a2 = _gaussian_blur_2d_separable(pa2, wi, hi, kernel)
+        mu_b2 = _gaussian_blur_2d_separable(pb2, wi, hi, kernel)
+        mu_ab = _gaussian_blur_2d_separable(pab, wi, hi, kernel)
+        for i in range(n_pix):
+            ma = mu_a[i]
+            mb = mu_b[i]
+            ma2 = ma * ma
+            mb2 = mb * mb
+            sig_a2 = max(0.0, mu_a2[i] - ma2)
+            sig_b2 = max(0.0, mu_b2[i] - mb2)
+            sig_ab = mu_ab[i] - ma * mb
+            num = (2.0 * ma * mb + c1) * (2.0 * sig_ab + c2)
+            den = (ma2 + mb2 + c1) * (sig_a2 + sig_b2 + c2)
+            ssim_acc += num / den
+
+    denom = float(n_pix * 3)
+    l1 = l1_acc / denom
+    mse = mse_acc / denom
+    ssim = ssim_acc / denom
+    ssim_loss = 1.0 - ssim
+    total_loss = l1_weight * l1 + ssim_weight * ssim_loss
+    psnr = float("inf") if mse <= 1e-15 else -10.0 * math.log10(mse)
+    return {
+        "l1": l1,
+        "ssim": ssim,
+        "ssim_loss": ssim_loss,
+        "loss": total_loss,
+        "psnr": psnr,
+        "width": wi,
+        "height": hi,
+        "window_size": ws,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 9. Periodic Cubic B-Spline Orbit Trajectory, Viewer Orbit Camera, Lock & SHA-256
+# ---------------------------------------------------------------------------
+
+
+def _rotmat_to_quat(R: Sequence[Sequence[float]]) -> tuple[float, float, float, float]:
+    """Convert a 3x3 SO(3) rotation matrix to a unit quaternion ``(w, x, y, z)`` via Shepperd's method."""
+    r00, r01, r02 = R[0][0], R[0][1], R[0][2]
+    r10, r11, r12 = R[1][0], R[1][1], R[1][2]
+    r20, r21, r22 = R[2][0], R[2][1], R[2][2]
+    tr = r00 + r11 + r22
+    if tr > 0.0:
+        s = 2.0 * math.sqrt(tr + 1.0)
+        w = 0.25 * s
+        x = (r21 - r12) / s
+        y = (r02 - r20) / s
+        z = (r10 - r01) / s
+    elif r00 >= r11 and r00 >= r22:
+        s = 2.0 * math.sqrt(1.0 + r00 - r11 - r22)
+        w = (r21 - r12) / s
+        x = 0.25 * s
+        y = (r01 + r10) / s
+        z = (r02 + r20) / s
+    elif r11 >= r22:
+        s = 2.0 * math.sqrt(1.0 + r11 - r00 - r22)
+        w = (r02 - r20) / s
+        x = (r01 + r10) / s
+        y = 0.25 * s
+        z = (r12 + r21) / s
+    else:
+        s = 2.0 * math.sqrt(1.0 + r22 - r00 - r11)
+        w = (r10 - r01) / s
+        x = (r02 + r20) / s
+        y = (r12 + r21) / s
+        z = 0.25 * s
+    return _quat_normalize((w, x, y, z))
+
+
+def _quat_to_rotmat(q: Sequence[float]) -> tuple[tuple[float, float, float], ...]:
+    """Convert a unit quaternion ``(w, x, y, z)`` to a 3x3 SO(3) rotation matrix."""
+    w, x, y, z = _quat_normalize(q)
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    return (
+        (1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)),
+        (2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)),
+        (2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)),
+    )
+
+
+def _quat_dot(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+
+
+def _cubic_bspline_weights(t: float) -> tuple[float, float, float, float]:
+    t2 = t * t
+    t3 = t2 * t
+    omt = 1.0 - t
+    return (
+        (omt * omt * omt) / 6.0,
+        (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+        (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+        t3 / 6.0,
+    )
+
+
+def build_orbit_trajectory(
+    cameras: Sequence[CaptureCamera],
+    num_steps: int = 36,
+    mode: str = "orbit360",
+) -> list[CaptureCamera]:
+    """Generate a smooth periodic cubic B-spline orbit trajectory (``orbit360`` or ``orbit180``) with hemisphere-aligned quaternion interpolation."""
+    n_steps = _strict_int("num_steps", num_steps)
+    if n_steps <= 0:
+        raise MultiviewContractError(f"num_steps must be positive, got {n_steps}")
+    if mode not in ("orbit360", "orbit180"):
+        raise MultiviewContractError(f"mode must be 'orbit360' or 'orbit180', got {mode!r}")
+    if len(cameras) < 3:
+        raise MultiviewContractError("build_orbit_trajectory requires at least 3 cameras")
+
+    # Sort ring cameras monotonically by yaw around mean center, starting at the frontal-most camera
+    cx = sum(c.position[0] for c in cameras) / len(cameras)
+    cy = sum(c.position[1] for c in cameras) / len(cameras)
+    cz = sum(c.position[2] for c in cameras) / len(cameras)
+    ordered = sorted(
+        cameras,
+        key=lambda c: (math.atan2(c.position[0] - cx, -(c.position[1] - cy)) + 1e-9) % (2.0 * math.pi),
+    )
+    front_idx = min(
+        range(len(ordered)),
+        key=lambda i: abs(math.atan2(ordered[i].position[0] - cx, -(ordered[i].position[1] - cy))),
+    )
+    ordered = ordered[front_idx:] + ordered[:front_idx]
+    m = len(ordered)
+    positions = [c.position for c in ordered]
+    quats: list[tuple[float, float, float, float]] = [
+        _rotmat_to_quat(tuple(row[:3] for row in c.camera_to_world[:3]))
+        for c in ordered
+    ]
+    # Global consecutive hemisphere alignment along the ring
+    for i in range(1, m):
+        if _quat_dot(quats[i - 1], quats[i]) < 0.0:
+            q = quats[i]
+            quats[i] = (-q[0], -q[1], -q[2], -q[3])
+
+    ref = ordered[0]
+    trajectory: list[CaptureCamera] = []
+    for k in range(n_steps):
+        if mode == "orbit360":
+            u = (k / float(n_steps)) * m
+        else:
+            frac = 0.5 if n_steps == 1 else k / float(n_steps - 1)
+            # 180-deg sweep from -90 deg to +90 deg centered at frontal control point 0
+            u = ((-0.25 + 0.5 * frac) * m) % m
+
+        base_i = int(math.floor(u)) % m
+        frac_t = u - math.floor(u)
+        w0, w1, w2, w3 = _cubic_bspline_weights(frac_t)
+        idxs = ((base_i - 1) % m, base_i, (base_i + 1) % m, (base_i + 2) % m)
+
+        p0, p1, p2, p3 = (positions[i] for i in idxs)
+        pos = (
+            w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + w3 * p3[0],
+            w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + w3 * p3[1],
+            w0 * p0[2] + w1 * p1[2] + w2 * p2[2] + w3 * p3[2],
+        )
+
+        # Local hemisphere alignment on the 4-point B-spline stencil to guarantee C2 wraparound
+        q_ref = quats[idxs[1]]
+        aligned_q: list[tuple[float, float, float, float]] = []
+        for idx in idxs:
+            qi = quats[idx]
+            if _quat_dot(q_ref, qi) < 0.0:
+                qi = (-qi[0], -qi[1], -qi[2], -qi[3])
+            aligned_q.append(qi)
+        q_interp = _quat_normalize((
+            w0 * aligned_q[0][0] + w1 * aligned_q[1][0] + w2 * aligned_q[2][0] + w3 * aligned_q[3][0],
+            w0 * aligned_q[0][1] + w1 * aligned_q[1][1] + w2 * aligned_q[2][1] + w3 * aligned_q[3][1],
+            w0 * aligned_q[0][2] + w1 * aligned_q[1][2] + w2 * aligned_q[2][2] + w3 * aligned_q[3][2],
+            w0 * aligned_q[0][3] + w1 * aligned_q[1][3] + w2 * aligned_q[2][3] + w3 * aligned_q[3][3],
+        ))
+        R = _quat_to_rotmat(q_interp)
+        c2w = (
+            (R[0][0], R[0][1], R[0][2], pos[0]),
+            (R[1][0], R[1][1], R[1][2], pos[1]),
+            (R[2][0], R[2][1], R[2][2], pos[2]),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        w2c = _se3_invert(c2w)
+        dx, dy, dz = pos[0] - cx, pos[1] - cy, pos[2] - cz
+        horiz = math.hypot(dx, dy)
+        yaw_deg = math.degrees(math.atan2(dx, -dy)) % 360.0
+        az_deg = math.degrees(math.atan2(dy, dx)) % 360.0
+        pitch_deg = math.degrees(math.atan2(dz, max(horiz, 1e-9)))
+        trajectory.append(
+            CaptureCamera(
+                camera_id=k,
+                layer_index=0,
+                yaw_degrees=yaw_deg,
+                azimuth_degrees=az_deg,
+                pitch_degrees=pitch_deg,
+                position=pos,
+                K=ref.K,
+                world_to_camera=w2c,
+                camera_to_world=c2w,
+                image_width=ref.image_width,
+                image_height=ref.image_height,
+            )
+        )
+    return trajectory
+
+
+def viewer_orbit_camera(
+    center: Vec,
+    radius: float,
+    yaw_deg: float,
+    pitch_deg: float,
+    world_up: Vec = (0.0, 0.0, 1.0),
+    *,
+    image_width: int = 128,
+    image_height: int = 192,
+    focal_normalized: float = DEFAULT_FRAMING.reference_focal_normalized,
+) -> CaptureCamera:
+    """Build an OpenCV interactive viewer orbit camera around ``center`` at spherical ``(radius, yaw_deg, pitch_deg)``."""
+    if not math.isfinite(radius) or radius <= 0.0:
+        raise MultiviewContractError(f"radius must be positive and finite, got {radius!r}")
+    if not math.isfinite(yaw_deg) or not math.isfinite(pitch_deg):
+        raise MultiviewContractError("yaw_deg and pitch_deg must be finite")
+    if not (-89.9 <= pitch_deg <= 89.9):
+        raise MultiviewContractError(f"pitch_deg must lie in [-89.9, 89.9], got {pitch_deg!r}")
+
+    up_w = _v_norm((float(world_up[0]), float(world_up[1]), float(world_up[2])))
+    # Choose horizontal reference front direction orthogonal to world_up (matches -Y front for Z-up)
+    seed_front: Vec = (0.0, -1.0, 0.0) if abs(up_w[2]) > 0.9 else (0.0, 0.0, 1.0)
+    proj = _v_dot(seed_front, up_w)
+    front_ref = _v_norm((
+        seed_front[0] - proj * up_w[0],
+        seed_front[1] - proj * up_w[1],
+        seed_front[2] - proj * up_w[2],
+    ))
+    right_ref = _v_norm(_v_cross(up_w, front_ref))
+
+    yaw_r = math.radians(yaw_deg)
+    pitch_r = math.radians(pitch_deg)
+    cos_p = math.cos(pitch_r)
+    sin_p = math.sin(pitch_r)
+    cos_y = math.cos(yaw_r)
+    sin_y = math.sin(yaw_r)
+
+    offset = (
+        radius * (cos_p * (cos_y * front_ref[0] + sin_y * right_ref[0]) + sin_p * up_w[0]),
+        radius * (cos_p * (cos_y * front_ref[1] + sin_y * right_ref[1]) + sin_p * up_w[1]),
+        radius * (cos_p * (cos_y * front_ref[2] + sin_y * right_ref[2]) + sin_p * up_w[2]),
+    )
+    ctr = (float(center[0]), float(center[1]), float(center[2]))
+    pos = (ctr[0] + offset[0], ctr[1] + offset[1], ctr[2] + offset[2])
+
+    forward = _v_norm(_v_sub(ctr, pos))
+    right = _v_norm(_v_cross(forward, up_w))
+    cam_up = _v_norm(_v_cross(right, forward))
+    down = (-cam_up[0], -cam_up[1], -cam_up[2])
+    t = (-_v_dot(right, pos), -_v_dot(down, pos), -_v_dot(forward, pos))
+    w2c = (
+        (right[0], right[1], right[2], t[0]),
+        (down[0], down[1], down[2], t[1]),
+        (forward[0], forward[1], forward[2], t[2]),
+        (0.0, 0.0, 0.0, 1.0),
+    )
+    c2w = _se3_invert(w2c)
+    K = compute_reference_intrinsics(image_height, image_width, focal_normalized=focal_normalized)
+    az_deg = (-90.0 + yaw_deg) % 360.0
+    return CaptureCamera(
+        camera_id=0,
+        layer_index=0,
+        yaw_degrees=float(yaw_deg),
+        azimuth_degrees=float(az_deg),
+        pitch_degrees=float(pitch_deg),
+        position=pos,
+        K=K,
+        world_to_camera=w2c,
+        camera_to_world=c2w,
+        image_width=image_width,
+        image_height=image_height,
+    )
+
+
+def initial_viewer_pose(cameras: Sequence[CaptureCamera]) -> dict[str, Any]:
+    """Derive an initial interactive orbit viewer pose ``(center, radius, yaw_deg, pitch_deg)`` from a camera rig."""
+    if not cameras:
+        raise MultiviewContractError("initial_viewer_pose requires at least one camera")
+    if len(cameras) >= 2:
+        try:
+            center = visual_hull_center(cameras)
+        except MultiviewContractError:
+            c0 = cameras[0]
+            d0 = (c0.camera_to_world[0][2], c0.camera_to_world[1][2], c0.camera_to_world[2][2])
+            center = (
+                c0.position[0] + DEFAULT_FRAMING.reference_radius * d0[0],
+                c0.position[1] + DEFAULT_FRAMING.reference_radius * d0[1],
+                c0.position[2] + DEFAULT_FRAMING.reference_radius * d0[2],
+            )
+    else:
+        c0 = cameras[0]
+        d0 = (c0.camera_to_world[0][2], c0.camera_to_world[1][2], c0.camera_to_world[2][2])
+        center = (
+            c0.position[0] + DEFAULT_FRAMING.reference_radius * d0[0],
+            c0.position[1] + DEFAULT_FRAMING.reference_radius * d0[1],
+            c0.position[2] + DEFAULT_FRAMING.reference_radius * d0[2],
+        )
+
+    radii = [
+        math.sqrt(
+            (c.position[0] - center[0]) ** 2
+            + (c.position[1] - center[1]) ** 2
+            + (c.position[2] - center[2]) ** 2
+        )
+        for c in cameras
+    ]
+    radius = sum(radii) / len(radii)
+    ref_cam = min(cameras, key=lambda c: abs(((c.yaw_degrees + 180.0) % 360.0) - 180.0))
+    off = _v_sub(ref_cam.position, center)
+    dist = max(math.sqrt(_v_dot(off, off)), 1e-9)
+    pitch_deg = math.degrees(math.asin(max(-1.0, min(1.0, off[2] / dist))))
+    yaw_deg = math.degrees(math.atan2(off[0], -off[1]))
+    cam = viewer_orbit_camera(
+        center,
+        radius,
+        yaw_deg,
+        pitch_deg,
+        image_width=ref_cam.image_width,
+        image_height=ref_cam.image_height,
+    )
+    return {
+        "center": center,
+        "radius": radius,
+        "yaw_deg": yaw_deg,
+        "pitch_deg": pitch_deg,
+        "world_up": (0.0, 0.0, 1.0),
+        "camera": cam,
+    }
+
+
+@contextmanager
+def lock_output(output_dir: Path | str, *, blocking: bool = True) -> Iterator[Path]:
+    """Acquire an exclusive crash-safe advisory lock (``fcntl.flock`` + ``os.O_NOFOLLOW``) for ``output_dir``."""
+    dst = Path(output_dir).resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = dst.parent / f".{dst.name}.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        op = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, op)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def sha256_file(path: Path | str, *, chunk_size: int = 1024 * 1024) -> str:
+    """Compute streaming chunked SHA-256 hex digest of a file without loading it all into memory."""
+    cs = _strict_int("chunk_size", chunk_size)
+    if cs <= 0:
+        raise MultiviewContractError(f"chunk_size must be positive, got {cs}")
+    p = Path(path)
+    digest = hashlib.sha256()
+    with p.open("rb") as fh:
+        while True:
+            chunk = fh.read(cs)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()

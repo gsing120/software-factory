@@ -132,6 +132,16 @@ def _tool_shield_scan(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _tool_shield_verify(args: dict[str, Any]) -> dict[str, Any]:
+    from .shield import verify_shield_receipt
+
+    raw = args["receipt"]
+    data = json.loads(Path(str(raw)).resolve().read_text(encoding="utf-8")) if isinstance(raw, str) else dict(raw)
+    receipt = data.get("receipt") if isinstance(data.get("receipt"), dict) else data
+    ok, errs = verify_shield_receipt(receipt, signing_key=str(args.get("signing_key") or ""))
+    return {"tool": "rattle-shield", "verified": ok, "errors": errs}
+
+
 def _tool_scene_render(args: dict[str, Any]) -> dict[str, Any]:
     from .scene import render_scene
 
@@ -172,6 +182,45 @@ def _tool_teardown_inventory(args: dict[str, Any]) -> dict[str, Any]:
         repo,
         max_features=int(args.get("max_features") or 120),
         include_vendor=bool(args.get("include_vendor", False)),
+    )
+
+
+def _tool_teardown_contract(args: dict[str, Any]) -> dict[str, Any]:
+    from .teardown import analyze_feature, extract_contract
+
+    repo = Path(str(args.get("repo") or ".")).resolve()
+    fmap = analyze_feature(repo, str(args["feature"]))
+    return extract_contract(fmap, target_project=str(args.get("target_project") or ""))
+
+
+def _tool_teardown_rebuild(args: dict[str, Any]) -> dict[str, Any]:
+    from .teardown import analyze_feature, build_rebuild_work_order
+
+    repo = Path(str(args.get("repo") or ".")).resolve()
+    fmap = analyze_feature(repo, str(args["feature"]))
+    return build_rebuild_work_order(
+        fmap,
+        target_module=str(args.get("target_module") or ""),
+        target_test=str(args.get("target_test") or ""),
+        order_id=str(args.get("order_id") or ""),
+    )
+
+
+def _tool_teardown_completeness_gate(args: dict[str, Any]) -> dict[str, Any]:
+    from .teardown import audit_teardown_completeness
+
+    upstream = Path(str(args["upstream"])).resolve()
+    target = Path(str(args["target"])).resolve()
+    min_bps = int(round(float(args.get("min_completeness", 85.0)) * 100))
+    return audit_teardown_completeness(
+        upstream,
+        target,
+        feature=str(args.get("feature") or ""),
+        target_files=list(args.get("target_files") or []) or None,
+        mapping=dict(args.get("mapping") or {}) or None,
+        min_completeness_bps=min_bps,
+        strict_required=bool(args.get("strict_required", True)),
+        signing_key=str(args.get("signing_key") or ""),
     )
 
 
@@ -393,6 +442,23 @@ def _tool_loops_demo(args: dict[str, Any]) -> dict[str, Any]:
         max_tokens=int(args.get("max_tokens") or 12_000),
         max_seconds=float(args.get("max_seconds") or 30.0),
     )
+
+
+def _tool_loops_run(args: dict[str, Any]) -> dict[str, Any]:
+    from .loops import run_loop_from_spec_file
+
+    spec_path = Path(str(args["spec_path"])).resolve()
+    return run_loop_from_spec_file(spec_path, signing_key=str(args.get("signing_key") or ""))
+
+
+def _tool_loops_verify(args: dict[str, Any]) -> dict[str, Any]:
+    from .loops import verify_loop_receipt
+
+    raw = args["receipt"]
+    data = json.loads(Path(str(raw)).resolve().read_text(encoding="utf-8")) if isinstance(raw, str) else dict(raw)
+    receipt = data.get("receipt") if isinstance(data.get("receipt"), dict) else data
+    ok, errs = verify_loop_receipt(receipt, signing_key=str(args.get("signing_key") or ""))
+    return {"tool": "rattle-loops", "verified": ok, "errors": errs}
 
 
 def _resolve_human_camera(camera: str, dna: Any) -> str:
@@ -806,6 +872,14 @@ TOOLS: dict[str, dict[str, Any]] = {
             "fail_under": {"type": "integer", "default": 80}}},
         "handler": _tool_shield_scan,
     },
+    "shield_verify": {
+        "description": "Verify a Rattle Shield SHA-256/HMAC receipt offline.",
+        "inputSchema": {"type": "object", "properties": {
+            "receipt": {"type": ["object", "string"]},
+            "signing_key": {"type": "string", "default": ""}},
+            "required": ["receipt"]},
+        "handler": _tool_shield_verify,
+    },
     "scene_render": {
         "description": "Rattle Scene one-sentence-to-3D generator across 7 skills (teardown, anatomy, factory-skill, machine, tinycharts, seecode, anima) with animated offline SVG, watertight 3D mesh stats, and SHA-256 receipt.",
         "inputSchema": {"type": "object", "properties": {
@@ -831,6 +905,40 @@ TOOLS: dict[str, dict[str, Any]] = {
             "max_features": {"type": "integer", "default": 120},
             "include_vendor": {"type": "boolean", "default": False}}},
         "handler": _tool_teardown_inventory,
+    },
+    "teardown_contract": {
+        "description": "Extract a clean-room Rattle contract (.md + .rt) draft from an analyzed repository feature.",
+        "inputSchema": {"type": "object", "properties": {
+            "feature": {"type": "string"},
+            "repo": {"type": "string", "default": "."},
+            "target_project": {"type": "string", "default": ""}},
+            "required": ["feature"]},
+        "handler": _tool_teardown_contract,
+    },
+    "teardown_rebuild": {
+        "description": "Emit a clean-room factory WorkOrder JSON payload from an analyzed repository feature.",
+        "inputSchema": {"type": "object", "properties": {
+            "feature": {"type": "string"},
+            "repo": {"type": "string", "default": "."},
+            "target_module": {"type": "string", "default": ""},
+            "target_test": {"type": "string", "default": ""},
+            "order_id": {"type": "string", "default": ""}},
+            "required": ["feature"]},
+        "handler": _tool_teardown_rebuild,
+    },
+    "teardown_completeness_gate": {
+        "description": "Hard-blocking Rattle Teardown Completeness Gate: compares upstream fine-feature manifest against rebuilt target, checks license firewall & clean-room shingle overlap, scores built/partial/missing/waived, and emits signed receipt + gap WorkOrders.",
+        "inputSchema": {"type": "object", "properties": {
+            "upstream": {"type": "string"},
+            "target": {"type": "string"},
+            "feature": {"type": "string", "default": ""},
+            "target_files": {"type": "array", "items": {"type": "string"}},
+            "mapping": {"type": "object"},
+            "min_completeness": {"type": "number", "default": 85.0},
+            "strict_required": {"type": "boolean", "default": True},
+            "signing_key": {"type": "string", "default": ""}},
+            "required": ["upstream", "target"]},
+        "handler": _tool_teardown_completeness_gate,
     },
     "human_head_morph": {
         "description": "Rattle Head Morph (clean-room stdlib, inspired by Google GNM, Apache-2.0): inspect/apply 26 parametric head morph sliders, 20-class semantic expression & identity sampling/blending, Mari UDIM 1001-1007 mapping, and 68-channel OpenXR blendshapes.",
@@ -936,6 +1044,22 @@ TOOLS: dict[str, dict[str, Any]] = {
             "max_tokens": {"type": "integer", "default": 12000},
             "max_seconds": {"type": "number", "default": 30.0}}},
         "handler": _tool_loops_demo,
+    },
+    "loops_run": {
+        "description": "Run a verified Rattle Loops maker-checker loop from a JSON spec file.",
+        "inputSchema": {"type": "object", "properties": {
+            "spec_path": {"type": "string"},
+            "signing_key": {"type": "string", "default": ""}},
+            "required": ["spec_path"]},
+        "handler": _tool_loops_run,
+    },
+    "loops_verify": {
+        "description": "Verify a Rattle Loops hash-chained SHA-256/HMAC receipt offline.",
+        "inputSchema": {"type": "object", "properties": {
+            "receipt": {"type": ["object", "string"]},
+            "signing_key": {"type": "string", "default": ""}},
+            "required": ["receipt"]},
+        "handler": _tool_loops_verify,
     },
     "human_create": {
         "description": "Photoreal Human Factory: compile a single natural-language sentence into an 84-parameter HumanDNA, seamless subdivided rig (65 bones, 52 ARKit/FACS blendshapes), 5 XPBD-draped outfits, studio renders, offline WebGL2 viewer, G1-G7 visual gates, PROOF.md, and signed Receipt v2.0.",

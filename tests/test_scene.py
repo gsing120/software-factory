@@ -13,10 +13,12 @@ from pathlib import Path
 from software_factory.gates import check_rattle_contracts
 from software_factory.scene import (
     SCENE_SKILLS,
+    check_offline_safe,
     demo_scene,
     rattle_scene_contract_text,
     rattle_scene_source_text,
     render_scene,
+    render_seecode_from_source,
     route_skill,
     scaffold_scene,
     verify_scene_receipt,
@@ -313,6 +315,109 @@ class TestSceneScaffoldContractAndDemo(unittest.TestCase):
                 self.assertTrue(Path(scene["files"]["svg"]).is_file())
                 self.assertTrue(Path(scene["files"]["html"]).is_file())
                 self.assertTrue(Path(scene["files"]["receipt"]).is_file())
+
+    def test_anatomy_distinct_procedural_geometry_and_cad_instrument_mode(self) -> None:
+        prompts = {
+            "heart": "Anatomical cross-section of a human heart and aorta",
+            "eye": "Anatomical cross-section of a human eye cornea and retina",
+            "brain": "Anatomical cross-section of a human brain cortex and thalamus",
+            "cell": "Anatomical cross-section of a eukaryotic cell nucleus and mitochondria",
+            "cad-instrument": "Anatomical cutaway of a precision optical spectrometer sensor instrument",
+        }
+        svgs = {}
+        for mode, prompt in prompts.items():
+            res = render_scene(prompt, skill="anatomy")
+            self.assertEqual(res["verdict"], "win")
+            self.assertTrue(res["offline_safe"])
+            ET.fromstring(res["svg"])
+            self.assertIn(f'data-anatomy-mode="{mode}"', res["svg"])
+            svgs[mode] = res["svg"]
+        # Every mode must produce genuinely distinct SVG geometry
+        self.assertEqual(len(set(svgs.values())), 5)
+        self.assertIn("TECHNICAL ISOMETRIC CAD INSTRUMENT", svgs["cad-instrument"])
+
+    def test_anima_distinct_geometry_and_peer_reviewed_citations(self) -> None:
+        prompts = {
+            "dna": "Animated DNA double helix bio-demo",
+            "mitosis": "Animated cellular mitosis chromatid separation",
+            "neuron": "Animated neural action potential across myelinated axon",
+            "dopamine": "Animated dopamine receptor GPCR ligand docking cascade",
+        }
+        svgs = {}
+        for mode, prompt in prompts.items():
+            res = render_scene(prompt, skill="anima")
+            self.assertEqual(res["verdict"], "win")
+            self.assertTrue(res["offline_safe"])
+            ok_off, errs_off = check_offline_safe(res["svg"], res["html"])
+            self.assertTrue(ok_off, errs_off)
+            ET.fromstring(res["svg"])
+            self.assertIn(f'data-anima-mode="{mode}"', res["svg"])
+            svgs[mode] = res["svg"]
+
+            cites = res["citations"]
+            self.assertGreaterEqual(len(cites), 2)
+            for c in cites:
+                for key in ("authors", "year", "title", "journal", "doi", "pmid"):
+                    self.assertIn(key, c)
+                    self.assertTrue(str(c[key]).strip())
+            # Citations rendered in SVG and HTML without violating offline-safe
+            self.assertIn(cites[0]["doi"], res["svg"])
+            self.assertIn(cites[0]["pmid"], res["html"])
+
+        self.assertEqual(len(set(svgs.values())), 4)
+        self.assertEqual(route_skill("Animated dopamine receptor signaling"), "anima")
+
+    def test_render_seecode_from_source_ast_graph(self) -> None:
+        src = (
+            "class Planner:\n"
+            "    def plan(self):\n"
+            "        return build_steps()\n\n"
+            "def build_steps():\n"
+            "    return validate()\n\n"
+            "def validate():\n"
+            "    return True\n\n"
+            "def main():\n"
+            "    p = Planner()\n"
+            "    return p.plan()\n"
+        )
+        res = render_seecode_from_source(src, title="Factory AST Call Graph")
+        self.assertEqual(res["skill"], "seecode")
+        self.assertEqual(res["verdict"], "win")
+        self.assertTrue(res["offline_safe"])
+        self.assertTrue(res["animated"])
+        ET.fromstring(res["svg"])
+        for name in ("Planner", "build_steps", "validate", "main"):
+            self.assertIn(name, res["nodes"])
+            self.assertIn(name, res["svg"])
+        self.assertIn(("build_steps", "validate"), res["edges"])
+        self.assertIn(("main", "Planner"), res["edges"])
+        ok, errs = verify_scene_receipt(res["receipt"])
+        self.assertTrue(ok, errs)
+
+    def test_stl_glb_export_and_viewer_a11y_print_theme(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            res3d = render_scene("Exploded teardown of a drone chassis", out_dir=out)
+            self.assertIn("stl", res3d["files"])
+            self.assertIn("glb", res3d["files"])
+            stl_bytes = Path(res3d["files"]["stl"]).read_bytes()
+            glb_bytes = Path(res3d["files"]["glb"]).read_bytes()
+            self.assertGreater(len(stl_bytes), 84)
+            self.assertEqual(glb_bytes[:4], b"glTF")
+
+            # 2D skill does not export stl/glb
+            res2d = render_scene("Benchmark Q1 10, Q2 25, Q3 50", skill="tinycharts", out_dir=out)
+            self.assertNotIn("stl", res2d["files"])
+            self.assertNotIn("glb", res2d["files"])
+
+            # Viewer accessibility, print A4 stylesheet, dark/light theme toggle, zero CDN
+            html_doc = res3d["html"]
+            self.assertIn("prefers-reduced-motion: reduce", html_doc)
+            self.assertIn("@media print", html_doc)
+            self.assertIn("size: A4", html_doc)
+            self.assertIn('id="toggle-theme"', html_doc)
+            ok_off, errs_off = check_offline_safe(res3d["svg"], html_doc)
+            self.assertTrue(ok_off, errs_off)
 
 
 if __name__ == "__main__":

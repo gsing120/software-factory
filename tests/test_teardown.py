@@ -10,9 +10,15 @@ from pathlib import Path
 from software_factory.mcp_server import handle_message
 from software_factory.teardown import (
     analyze_feature,
+    audit_teardown_completeness,
+    check_clean_room_overlap,
+    completeness_gate_is_win,
     demo_teardown,
+    detect_repo_license,
     extract_contract,
+    extract_feature_manifest,
     inventory_repo,
+    render_completeness_markdown,
     verify_teardown_receipt,
 )
 
@@ -213,6 +219,229 @@ class TeardownTests(unittest.TestCase):
             self.assertEqual(inv["verdict"], "win")
             self.assertIn("reconstruct.py", inv["cli_entrypoints"])
             self.assertGreaterEqual(inv["metrics"]["cli_flags_count"], 40)
+
+    def test_license_classifier_and_js_ts_surface(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "LICENSE").write_text("GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n", encoding="utf-8")
+            (root / "cli.ts").write_text(
+                '''
+export enum RenderMode {
+    FAST = "fast",
+    QUALITY = "quality",
+}
+export const MAX_SAMPLES = 64;
+export interface RenderOptions {
+    width: number;
+    height?: number;
+}
+program.option("--output-dir <path>", "output").option("--fps <n>", "fps");
+export function renderScene(opts: RenderOptions): number { return MAX_SAMPLES; }
+''',
+                encoding="utf-8",
+            )
+            lic = detect_repo_license(root)
+            self.assertEqual(lic["license_id"], "GPL-3.0")
+            self.assertEqual(lic["tier"], "copyleft_external_only")
+            self.assertTrue(lic["external_only"])
+            self.assertTrue(lic["clean_room_required"])
+
+            manifest = extract_feature_manifest(root)
+            ids = {it["id"] for it in manifest["items"]}
+            self.assertIn("ENUM:RenderMode", ids)
+            self.assertIn("CONST:MAX_SAMPLES", ids)
+            self.assertIn("CFG:RenderOptions", ids)
+            self.assertIn("FLAG:--output-dir", ids)
+            self.assertIn("SYM:renderScene", ids)
+
+            # Check real GNM / 4DAnyone Apache-2.0 detection if present
+            gnm_dir = Path.home() / "workspace" / "skill-scan" / "gnm"
+            if gnm_dir.is_dir():
+                g_lic = detect_repo_license(gnm_dir)
+                self.assertEqual(g_lic["license_id"], "Apache-2.0")
+                self.assertEqual(g_lic["tier"], "permissive")
+
+    def test_completeness_gate_passes_complete_port_and_blocks_gaps_stubs_and_plagiarism(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            up = root / "upstream"
+            up.mkdir()
+            (up / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge\n", encoding="utf-8")
+            (up / "engine.py").write_text(
+                '''"""Upstream engine."""
+import dataclasses
+import enum
+
+DEFAULT_LIMIT = 42
+
+
+class Priority(enum.Enum):
+    LOW = 1
+    HIGH = 2
+
+
+@dataclasses.dataclass
+class EngineConfig:
+    limit: int = 42
+    strict: bool = True
+
+
+def compute_score(values: list[float], scale: float = 1.0) -> float:
+    if not values:
+        raise ValueError("empty")
+    total = 0.0
+    for idx, val in enumerate(values):
+        weight = 1.0 + (idx * 0.1)
+        adjusted = val * scale * weight
+        if adjusted > DEFAULT_LIMIT:
+            adjusted = float(DEFAULT_LIMIT)
+        total += adjusted
+    return round(total / len(values), 4)
+''',
+                encoding="utf-8",
+            )
+
+            # 1. Complete clean-room target repo passes gate
+            tgt = root / "target_ok"
+            tgt.mkdir()
+            (tgt / "rebuilt.py").write_text(
+                '''"""Clean-room MIT attribution rebuild of upstream engine."""
+import dataclasses
+import enum
+
+DEFAULT_LIMIT = 42
+
+
+class Priority(enum.Enum):
+    LOW = "low"
+    HIGH = "high"
+
+
+@dataclasses.dataclass
+class EngineConfig:
+    limit: int = 42
+    strict: bool = True
+
+
+def compute_score(values: list[float], scale: float = 1.0) -> float:
+    if len(values) == 0:
+        raise ValueError("must pass values")
+    acc = sum(min(float(DEFAULT_LIMIT), v * scale * (1.0 + 0.1 * i)) for i, v in enumerate(values))
+    return round(acc / len(values), 4)
+''',
+                encoding="utf-8",
+            )
+            (tgt / "test_rebuilt.py").write_text(
+                '''import unittest
+class T(unittest.TestCase):
+    def test_ok(self):
+        self.assertEqual(1, 1)
+        self.assertFalse(False)
+''',
+                encoding="utf-8",
+            )
+
+            res_ok = audit_teardown_completeness(
+                up,
+                tgt,
+                test_path=tgt / "test_rebuilt.py",
+                min_completeness_bps=9500,
+                require_attribution=True,
+                signing_key="gate-key",
+            )
+            self.assertEqual(res_ok["verdict"], "win", res_ok["blocking_failures"])
+            self.assertTrue(res_ok["passed"])
+            self.assertEqual(res_ok["summary"]["missing"], 0)
+            self.assertEqual(res_ok["summary"]["copied_source_lines"], 0)
+            ok_r, errs_r = verify_teardown_receipt(res_ok["receipt"], signing_key="gate-key")
+            self.assertTrue(ok_r, errs_r)
+            md = render_completeness_markdown(res_ok)
+            self.assertIn("Teardown Completeness Gate", md)
+            self.assertIn("WIN", md)
+
+            # Tampered receipt rejected
+            bad_receipt = json.loads(json.dumps(res_ok["receipt"]))
+            bad_receipt["payload"]["missing_count"] = 99
+            ok_bad, _ = verify_teardown_receipt(bad_receipt, signing_key="gate-key")
+            self.assertFalse(ok_bad)
+
+            # 2. Incomplete / stubbed target (missing HIGH enum member + stubbed compute_score) is BLOCKED
+            tgt_gap = root / "target_gap"
+            tgt_gap.mkdir()
+            (tgt_gap / "rebuilt.py").write_text(
+                '''import dataclasses, enum
+class Priority(enum.Enum):
+    LOW = 1
+@dataclasses.dataclass
+class EngineConfig:
+    limit: int = 42
+def compute_score(values, scale=1.0):
+    raise NotImplementedError
+''',
+                encoding="utf-8",
+            )
+            res_gap = audit_teardown_completeness(up, tgt_gap, min_completeness_bps=8500)
+            self.assertEqual(res_gap["verdict"], "rejected")
+            self.assertFalse(res_gap["passed"])
+            self.assertGreaterEqual(res_gap["summary"]["partial"], 2)
+            self.assertTrue(res_gap["gap_work_orders"])
+            self.assertTrue(res_gap["blocking_failures"])
+
+            # 3. Verbatim copy-paste triggers real clean-room overlap (> 0 copied_source_lines) & BLOCKS
+            tgt_copy = root / "target_copy"
+            tgt_copy.mkdir()
+            (tgt_copy / "copied.py").write_text((up / "engine.py").read_text(encoding="utf-8"), encoding="utf-8")
+            overlap = check_clean_room_overlap(up, tgt_copy, window_lines=5)
+            self.assertGreater(overlap["copied_source_lines"], 0)
+            self.assertFalse(overlap["clean_room_passed"])
+            res_copy = audit_teardown_completeness(up, tgt_copy, min_completeness_bps=8500)
+            self.assertEqual(res_copy["verdict"], "rejected")
+            self.assertGreater(res_copy["summary"]["copied_source_lines"], 0)
+
+            # 4. Invalid waiver (missing review_by) is BLOCKED; valid waiver passes within cap
+            res_bad_w = audit_teardown_completeness(
+                up,
+                tgt_gap,
+                mapping={"waivers": {"SYM:compute_score": {"reason": "no date"}}},
+            )
+            self.assertFalse(res_bad_w["passed"])
+            self.assertTrue(any("invalid waiver" in b for b in res_bad_w["blocking_failures"]))
+
+            # 5. Pure verdict mirror sanity check
+            self.assertFalse(completeness_gate_is_win(0, 0, 0, 10000, 8500, True, True, True, 0, True))
+            self.assertFalse(completeness_gate_is_win(5, 5, 0, 10000, 8500, True, True, True, 3, True))
+            self.assertTrue(completeness_gate_is_win(5, 5, 0, 10000, 8500, True, True, True, 0, True))
+
+            # 6. CLI `sf teardown gate` & MCP `teardown_completeness_gate`
+            import contextlib, io
+            from software_factory import cli
+            from software_factory.gates import check_teardown_completeness
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_ok = cli.main(["teardown", "gate", str(up), "--target", str(tgt), "--json"])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(json.loads(buf.getvalue())["passed"])
+
+            buf_fail = io.StringIO()
+            with contextlib.redirect_stdout(buf_fail):
+                rc_fail = cli.main(["teardown", "gate", str(up), "--target", str(tgt_gap), "--json"])
+            self.assertEqual(rc_fail, 1)
+            self.assertFalse(json.loads(buf_fail.getvalue())["passed"])
+
+            gate_res = check_teardown_completeness(up, tgt)
+            self.assertTrue(gate_res.passed)
+            gate_res_bad = check_teardown_completeness(up, tgt_gap)
+            self.assertFalse(gate_res_bad.passed)
+
+            mcp_gate = handle_message({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {"name": "teardown_completeness_gate", "arguments": {"upstream": str(up), "target": str(tgt)}},
+            })
+            self.assertFalse(mcp_gate["result"]["isError"])
+            self.assertTrue(mcp_gate["result"]["structuredContent"]["passed"])
 
 
 if __name__ == "__main__":

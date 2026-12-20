@@ -23,6 +23,7 @@ import math
 import re
 import shutil
 import struct
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -88,12 +89,22 @@ def count_non_manifold_edges(mesh: Mesh) -> int:
 # Watertight outward-oriented primitives
 # ---------------------------------------------------------------------------
 
+def _validate_positive_finite(kind: str, **dims: float) -> None:
+    for name, val in dims.items():
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"{kind} {name} must be a positive finite number, got {val!r}")
+        fval = float(val)
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise ValueError(f"{kind} {name} must be positive and finite, got {val!r}")
+
+
 def _quad(mesh: Mesh, a: int, b: int, c: int, d: int) -> None:
     mesh.triangles.append((a, b, c))
     mesh.triangles.append((a, c, d))
 
 
 def box_mesh(x: float, y: float, z: float) -> Mesh:
+    _validate_positive_finite("box", x=x, y=y, z=z)
     hx, hy, hz = x / 2, y / 2, z / 2
     v = [(-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz),
          (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz)]
@@ -184,6 +195,9 @@ def shell_box_mesh(x: float, y: float, z: float, thickness: float) -> Mesh:
 
 
 def cyl_mesh(radius: float, height: float, segments: int = 32) -> Mesh:
+    _validate_positive_finite("cyl", radius=radius, height=height)
+    if segments < 3:
+        raise ValueError("cyl segments must be >= 3")
     mesh = Mesh(kind="cyl", dims=(radius, height))
     hz = height / 2
     for i in range(segments):
@@ -202,6 +216,9 @@ def cyl_mesh(radius: float, height: float, segments: int = 32) -> Mesh:
 
 def sphere_mesh(radius: float, segments: int = 24) -> Mesh:
     """Watertight outward-oriented UV sphere centered at origin."""
+    _validate_positive_finite("sphere", radius=radius)
+    if segments < 3:
+        raise ValueError("sphere segments must be >= 3")
     mesh = Mesh(kind="sphere", dims=(radius,))
     rings = max(4, segments // 2)
     top = 0
@@ -234,6 +251,9 @@ def sphere_mesh(radius: float, segments: int = 24) -> Mesh:
 
 
 def cone_mesh(radius: float, height: float, segments: int = 32) -> Mesh:
+    _validate_positive_finite("cone", radius=radius, height=height)
+    if segments < 3:
+        raise ValueError("cone segments must be >= 3")
     mesh = Mesh(kind="cone", dims=(radius, height))
     hz = height / 2
     for i in range(segments):
@@ -246,6 +266,310 @@ def cone_mesh(radius: float, height: float, segments: int = 32) -> Mesh:
         mesh.triangles.append((i, j, apex))
         mesh.triangles.append((center, j, i))
     return mesh
+
+
+def torus_mesh(
+    major_r: float,
+    minor_r: float,
+    major_segs: int = 24,
+    minor_segs: int = 12,
+) -> Mesh:
+    """Watertight outward-oriented torus centered at origin in the XY plane (genus 1)."""
+    _validate_positive_finite("torus", major_r=major_r, minor_r=minor_r)
+    if major_r <= minor_r:
+        raise ValueError("torus major_r must be strictly greater than minor_r")
+    if major_segs < 3 or minor_segs < 3:
+        raise ValueError("torus major_segs and minor_segs must be >= 3")
+    mesh = Mesh(kind="torus", dims=(major_r, minor_r))
+    for i in range(major_segs):
+        u = 2.0 * math.pi * i / major_segs
+        cu, su = math.cos(u), math.sin(u)
+        for j in range(minor_segs):
+            v = 2.0 * math.pi * j / minor_segs
+            r = major_r + minor_r * math.cos(v)
+            mesh.vertices.append((r * cu, r * su, minor_r * math.sin(v)))
+
+    def vid(i: int, j: int) -> int:
+        return (i % major_segs) * minor_segs + (j % minor_segs)
+
+    for i in range(major_segs):
+        for j in range(minor_segs):
+            _quad(mesh, vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1))
+    return orient_outward(mesh)
+
+
+def icosphere_mesh(radius: float = 1.0, subdivisions: int = 2) -> Mesh:
+    """Watertight outward-oriented geodesic icosphere centered at origin."""
+    _validate_positive_finite("icosphere", radius=radius)
+    if subdivisions < 0:
+        raise ValueError("icosphere subdivisions must be >= 0")
+
+    phi = (1.0 + math.sqrt(5.0)) / 2.0
+    raw_verts = [
+        (-1.0, phi, 0.0), (1.0, phi, 0.0), (-1.0, -phi, 0.0), (1.0, -phi, 0.0),
+        (0.0, -1.0, phi), (0.0, 1.0, phi), (0.0, -1.0, -phi), (0.0, 1.0, -phi),
+        (phi, 0.0, -1.0), (phi, 0.0, 1.0), (-phi, 0.0, -1.0), (-phi, 0.0, 1.0),
+    ]
+
+    def _unit(v: Vec) -> Vec:
+        length = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) or 1.0
+        return (v[0] / length, v[1] / length, v[2] / length)
+
+    verts: list[Vec] = [_unit(v) for v in raw_verts]
+    tris: list[Tri] = [
+        (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+        (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+        (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+        (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+    ]
+
+    for _ in range(int(subdivisions)):
+        mid_cache: dict[tuple[int, int], int] = {}
+
+        def _mid(u: int, v: int) -> int:
+            key = (u, v) if u < v else (v, u)
+            cached = mid_cache.get(key)
+            if cached is not None:
+                return cached
+            vu, vv = verts[u], verts[v]
+            idx = len(verts)
+            verts.append(_unit(((vu[0] + vv[0]) * 0.5, (vu[1] + vv[1]) * 0.5, (vu[2] + vv[2]) * 0.5)))
+            mid_cache[key] = idx
+            return idx
+
+        next_tris: list[Tri] = []
+        for a, b, c in tris:
+            ab = _mid(a, b)
+            bc = _mid(b, c)
+            ca = _mid(c, a)
+            next_tris.append((a, ab, ca))
+            next_tris.append((b, bc, ab))
+            next_tris.append((c, ca, bc))
+            next_tris.append((ab, bc, ca))
+        tris = next_tris
+
+    scaled = [(x * radius, y * radius, z * radius) for x, y, z in verts]
+    mesh = Mesh(vertices=scaled, triangles=tris, kind="icosphere", dims=(radius,))
+    return orient_outward(mesh)
+
+
+def pipe_mesh(outer_r: float, inner_r: float, height: float, segments: int = 24) -> Mesh:
+    """Watertight outward-oriented hollow cylinder (tube/pipe, genus 1) centered along Z."""
+    _validate_positive_finite("pipe", outer_r=outer_r, inner_r=inner_r, height=height)
+    if outer_r <= inner_r:
+        raise ValueError("pipe outer_r must be strictly greater than inner_r")
+    if segments < 3:
+        raise ValueError("pipe segments must be >= 3")
+    hz = height / 2.0
+    mesh = Mesh(kind="pipe", dims=(outer_r, inner_r, height))
+    # 4 vertices per segment: outer_bot, outer_top, inner_bot, inner_top
+    for i in range(segments):
+        a = 2.0 * math.pi * i / segments
+        ca, sa = math.cos(a), math.sin(a)
+        mesh.vertices.append((outer_r * ca, outer_r * sa, -hz))
+        mesh.vertices.append((outer_r * ca, outer_r * sa, hz))
+        mesh.vertices.append((inner_r * ca, inner_r * sa, -hz))
+        mesh.vertices.append((inner_r * ca, inner_r * sa, hz))
+
+    for i in range(segments):
+        j = (i + 1) % segments
+        ob0, ot0, ib0, it0 = 4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3
+        ob1, ot1, ib1, it1 = 4 * j, 4 * j + 1, 4 * j + 2, 4 * j + 3
+        # Outer wall
+        _quad(mesh, ob0, ob1, ot1, ot0)
+        # Inner wall (reversed)
+        _quad(mesh, ib1, ib0, it0, it1)
+        # Top annular cap
+        _quad(mesh, ot0, ot1, it1, it0)
+        # Bottom annular cap
+        _quad(mesh, ob1, ob0, ib0, ib1)
+    return orient_outward(mesh)
+
+
+def revolve_mesh(profile_rz: list[tuple[float, float]], segments: int = 24) -> Mesh:
+    """Revolve a 2D ``(r, z)`` profile around the Z axis into a watertight outward mesh."""
+    if segments < 3:
+        raise ValueError("revolve segments must be >= 3")
+    if len(profile_rz) < 2:
+        raise ValueError("revolve profile_rz must have at least 2 points")
+    pts: list[tuple[float, float]] = []
+    for r, z in profile_rz:
+        fr, fz = float(r), float(z)
+        if not (math.isfinite(fr) and math.isfinite(fz)):
+            raise ValueError("revolve profile coordinates must be finite")
+        if fr < 0.0:
+            raise ValueError("revolve profile radius r must be >= 0")
+        pts.append((fr, fz))
+
+    # Detect closed loop (e.g. circle/rect profile forming a torus-like solid)
+    closed = len(pts) >= 4 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-9
+    if closed:
+        pts = pts[:-1]
+    else:
+        # Cap open ends onto the Z axis if endpoints have r > 0
+        if pts[0][0] > 1e-9:
+            pts.insert(0, (0.0, pts[0][1]))
+        if pts[-1][0] > 1e-9:
+            pts.append((0.0, pts[-1][1]))
+
+    # Remove consecutive duplicate points
+    cleaned: list[tuple[float, float]] = []
+    for p in pts:
+        if not cleaned or math.hypot(p[0] - cleaned[-1][0], p[1] - cleaned[-1][1]) > 1e-12:
+            cleaned.append(p)
+    if len(cleaned) < 3:
+        raise ValueError("revolve profile must define a non-degenerate cross-section")
+
+    mesh = Mesh(kind="revolve")
+    # Each profile station is either a single axis pole (int) or a ring (list[int])
+    stations: list[int | list[int]] = []
+    for r, z in cleaned:
+        if r <= 1e-9:
+            idx = len(mesh.vertices)
+            mesh.vertices.append((0.0, 0.0, z))
+            stations.append(idx)
+        else:
+            ring: list[int] = []
+            for i in range(segments):
+                a = 2.0 * math.pi * i / segments
+                ring.append(len(mesh.vertices))
+                mesh.vertices.append((r * math.cos(a), r * math.sin(a), z))
+            stations.append(ring)
+
+    n_st = len(stations)
+    edge_count = n_st if closed else n_st - 1
+    for k in range(edge_count):
+        s0 = stations[k]
+        s1 = stations[(k + 1) % n_st]
+        if isinstance(s0, int) and isinstance(s1, int):
+            continue
+        elif isinstance(s0, int) and isinstance(s1, list):
+            for i in range(segments):
+                j = (i + 1) % segments
+                mesh.triangles.append((s0, s1[j], s1[i]))
+        elif isinstance(s0, list) and isinstance(s1, int):
+            for i in range(segments):
+                j = (i + 1) % segments
+                mesh.triangles.append((s0[i], s0[j], s1))
+        else:
+            assert isinstance(s0, list) and isinstance(s1, list)
+            for i in range(segments):
+                j = (i + 1) % segments
+                _quad(mesh, s0[i], s0[j], s1[j], s1[i])
+
+    out = orient_outward(mesh)
+    if not out.triangles or signed_volume(out) <= 0.0:
+        raise ValueError("revolve profile produced degenerate zero-volume mesh")
+    return out
+
+
+def _poly2d_signed_area(pts: list[tuple[float, float]]) -> float:
+    area = 0.0
+    n = len(pts)
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        area += x0 * y1 - x1 * y0
+    return 0.5 * area
+
+
+def _point_in_tri2d(
+    p: tuple[float, float],
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+) -> bool:
+    def _cross(o: tuple[float, float], u: tuple[float, float], v: tuple[float, float]) -> float:
+        return (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+
+    c1 = _cross(a, b, p)
+    c2 = _cross(b, c, p)
+    c3 = _cross(c, a, p)
+    return c1 >= -1e-12 and c2 >= -1e-12 and c3 >= -1e-12
+
+
+def _ear_clip_triangulate(pts: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
+    """Triangulate a simple CCW 2D polygon using ear clipping."""
+    indices = list(range(len(pts)))
+    tris: list[tuple[int, int, int]] = []
+    guard = len(indices) * len(indices) + 10
+    while len(indices) > 3 and guard > 0:
+        guard -= 1
+        ear_found = False
+        m = len(indices)
+        for i in range(m):
+            i_prev = indices[(i - 1) % m]
+            i_curr = indices[i]
+            i_next = indices[(i + 1) % m]
+            a, b, c = pts[i_prev], pts[i_curr], pts[i_next]
+            cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if cross <= 1e-12:
+                continue
+            inside = False
+            for j in range(m):
+                idx_j = indices[j]
+                if idx_j in (i_prev, i_curr, i_next):
+                    continue
+                if _point_in_tri2d(pts[idx_j], a, b, c):
+                    inside = True
+                    break
+            if not inside:
+                tris.append((i_prev, i_curr, i_next))
+                indices.pop(i)
+                ear_found = True
+                break
+        if not ear_found:
+            # Fallback fan for nearly collinear/degenerate remainder
+            break
+    if len(indices) == 3:
+        tris.append((indices[0], indices[1], indices[2]))
+    elif len(indices) > 3:
+        for i in range(1, len(indices) - 1):
+            tris.append((indices[0], indices[i], indices[i + 1]))
+    return tris
+
+
+def extrude2d_mesh(polygon_xy: list[tuple[float, float]], height: float) -> Mesh:
+    """Extrude a simple 2D polygon (convex or concave) along Z into a watertight outward mesh."""
+    _validate_positive_finite("extrude2d", height=height)
+    if len(polygon_xy) < 3:
+        raise ValueError("extrude2d polygon_xy must have at least 3 vertices")
+    pts: list[tuple[float, float]] = []
+    for x, y in polygon_xy:
+        fx, fy = float(x), float(y)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            raise ValueError("extrude2d polygon coordinates must be finite")
+        pts.append((fx, fy))
+    if len(pts) >= 4 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-9:
+        pts = pts[:-1]
+    if len(pts) < 3:
+        raise ValueError("extrude2d polygon_xy must have at least 3 distinct vertices")
+    area = _poly2d_signed_area(pts)
+    if abs(area) <= 1e-12:
+        raise ValueError("extrude2d polygon_xy has zero area")
+    if area < 0.0:
+        pts.reverse()
+
+    cap_tris = _ear_clip_triangulate(pts)
+    n = len(pts)
+    hz = height / 2.0
+    mesh = Mesh(kind="extrude2d", dims=(height,))
+    for x, y in pts:
+        mesh.vertices.append((x, y, -hz))
+    for x, y in pts:
+        mesh.vertices.append((x, y, hz))
+
+    # Bottom cap (outward normal -Z -> CW)
+    for a, b, c in cap_tris:
+        mesh.triangles.append((a, c, b))
+    # Top cap (outward normal +Z -> CCW)
+    for a, b, c in cap_tris:
+        mesh.triangles.append((n + a, n + b, n + c))
+    # Side walls
+    for i in range(n):
+        j = (i + 1) % n
+        _quad(mesh, i, j, n + j, n + i)
+    return orient_outward(mesh)
 
 
 def ellipsoid_mesh(rx: float, ry: float, rz: float, segments: int = 24) -> Mesh:
@@ -596,9 +920,31 @@ def compute_vertex_normals(mesh: Mesh) -> list[Vec]:
 # Mesh contract stats & evaluation
 # ---------------------------------------------------------------------------
 
+def _connected_components(used_verts: set[int], edges: dict[tuple[int, int], int]) -> int:
+    if not used_verts:
+        return 0
+    parent: dict[int, int] = {v: v for v in used_verts}
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for u, v in edges:
+        ru, rv = _find(u), _find(v)
+        if ru != rv:
+            parent[ru] = rv
+    return len({_find(v) for v in used_verts})
+
+
 def mesh_stats(mesh: Mesh) -> dict[str, Any]:
     edges: dict[tuple[int, int], int] = {}
+    used_verts: set[int] = set()
     for a, b, c in mesh.triangles:
+        used_verts.add(a)
+        used_verts.add(b)
+        used_verts.add(c)
         for u, v in ((a, b), (b, c), (c, a)):
             key = (u, v) if u < v else (v, u)
             edges[key] = edges.get(key, 0) + 1
@@ -608,6 +954,12 @@ def mesh_stats(mesh: Mesh) -> dict[str, Any]:
     ys = [v[1] for v in mesh.vertices] or [0.0]
     zs = [v[2] for v in mesh.vertices] or [0.0]
     watertight = bool(edges) and non_manifold == 0
+    genus: int | None = None
+    if watertight:
+        comps = _connected_components(used_verts, edges)
+        euler = len(used_verts) - len(edges) + len(mesh.triangles)
+        if euler % 2 == 0:
+            genus = max(0, comps - euler // 2)
     return {
         "vertices": len(mesh.vertices),
         "triangles": len(mesh.triangles),
@@ -616,7 +968,10 @@ def mesh_stats(mesh: Mesh) -> dict[str, Any]:
         "volume": round(abs(raw_sv), 6),
         "signed_volume": round(raw_sv, 10) if 0.0 < abs(raw_sv) < 1e-5 else round(raw_sv, 6),
         "outward_oriented": raw_sv > 0.0,
+        "genus": genus,
         "bbox": [round(max(xs) - min(xs), 4), round(max(ys) - min(ys), 4), round(max(zs) - min(zs), 4)],
+        "bounds_min": [round(min(xs), 4), round(min(ys), 4), round(min(zs), 4)],
+        "bounds_max": [round(max(xs), 4), round(max(ys), 4), round(max(zs), 4)],
     }
 
 
@@ -663,7 +1018,15 @@ _CALL_RE = re.compile(r"^(\w+)\((.*)\)$")
 
 
 def _args(text: str) -> list[float]:
-    return [float(part) for part in text.split(",") if part.strip()]
+    out: list[float] = []
+    for part in text.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if "=" in p:
+            p = p.split("=", 1)[1].strip()
+        out.append(float(p))
+    return out
 
 
 def eval_pipe(pipe: str) -> Mesh:
@@ -697,6 +1060,25 @@ def eval_pipe(pipe: str) -> Mesh:
                 int(args[2]) if len(args) > 2 else 24,
                 int(args[3]) if len(args) > 3 else 8,
             )
+        elif name == "torus":
+            mesh = torus_mesh(
+                args[0],
+                args[1],
+                int(args[2]) if len(args) > 2 else 24,
+                int(args[3]) if len(args) > 3 else 12,
+            )
+        elif name == "icosphere":
+            mesh = icosphere_mesh(
+                args[0] if len(args) > 0 else 1.0,
+                int(args[1]) if len(args) > 1 else 2,
+            )
+        elif name == "pipe":
+            mesh = pipe_mesh(
+                args[0],
+                args[1],
+                args[2],
+                int(args[3]) if len(args) > 3 else 24,
+            )
         elif mesh is None:
             raise ValueError(f"pipe must start with a primitive, got {name!r}")
         elif name == "bevel":
@@ -707,18 +1089,23 @@ def eval_pipe(pipe: str) -> Mesh:
             if mesh.kind != "box":
                 raise ValueError("built-in shell supports box; route other shells to the Sculta engine")
             mesh = shell_box_mesh(*mesh.dims, args[0] if args else 0.05)
+        elif name == "subsurf":
+            from .subdiv import loop_subdivide
+
+            levels = int(args[0]) if args else 1
+            mesh = loop_subdivide(mesh, levels=levels)
         elif name in ("cut", "union", "intersect"):
             raise ValueError(
                 f"CSG {name} is routed to the external Sculta engine (GPL, separate process); "
                 "built-in Rattle mesh lane is contract-checked primitives/patterns only"
             )
-        elif name == "translate":
+        elif name in ("translate", "move"):
             dx, dy, dz = (args + [0.0, 0.0, 0.0])[:3]
             mesh = translate_mesh(mesh, dx, dy, dz)
         elif name == "scale":
             sx, sy, sz = (args * 3)[:3] if len(args) == 1 else (args + [1.0, 1.0, 1.0])[:3]
             mesh = scale_mesh(mesh, sx, sy, sz)
-        elif name == "rotate":
+        elif name in ("rotate", "rot"):
             rx, ry, rz = (args + [0.0, 0.0, 0.0])[:3]
             mesh = rotate_mesh(mesh, rx, ry, rz)
         elif name == "mirror":
@@ -740,6 +1127,157 @@ def eval_pipe(pipe: str) -> Mesh:
             raise ValueError(f"unknown pipe step {name!r}")
     assert mesh is not None
     return mesh
+
+
+# ---------------------------------------------------------------------------
+# Spatial queries: planar sectioning & clearance
+# ---------------------------------------------------------------------------
+
+def section_mesh(
+    mesh: Mesh,
+    z: float,
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Intersect ``mesh`` with horizontal plane ``Z = z`` and return 2D line segments."""
+    zf = float(z)
+    if not math.isfinite(zf):
+        raise ValueError(f"section z must be finite, got {z!r}")
+    eps = 1e-9
+    verts = mesh.vertices
+    segments: set[tuple[tuple[float, float], tuple[float, float]]] = set()
+
+    for a, b, c in mesh.triangles:
+        tri_pts = (verts[a], verts[b], verts[c])
+        hits: list[tuple[float, float]] = []
+        for i in range(3):
+            p = tri_pts[i]
+            q = tri_pts[(i + 1) % 3]
+            dp = p[2] - zf
+            dq = q[2] - zf
+            if abs(dp) <= eps and abs(dq) <= eps:
+                hits.append((p[0], p[1]))
+                hits.append((q[0], q[1]))
+            elif abs(dp) <= eps:
+                hits.append((p[0], p[1]))
+            elif abs(dq) <= eps:
+                hits.append((q[0], q[1]))
+            elif (dp < 0.0 and dq > 0.0) or (dp > 0.0 and dq < 0.0):
+                t = dp / (dp - dq)
+                hits.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+
+        # Deduplicate points within tolerance
+        uniq: list[tuple[float, float]] = []
+        for hx, hy in hits:
+            if not any(math.hypot(hx - ux, hy - uy) <= 1e-7 for ux, uy in uniq):
+                uniq.append((hx, hy))
+        if len(uniq) == 2:
+            p0 = (round(uniq[0][0], 6), round(uniq[0][1], 6))
+            p1 = (round(uniq[1][0], 6), round(uniq[1][1], 6))
+            if p0 != p1:
+                seg = (p0, p1) if p0 < p1 else (p1, p0)
+                segments.add(seg)
+    return sorted(segments)
+
+
+def _mesh_bounds(mesh: Mesh) -> tuple[Vec, Vec]:
+    if not mesh.vertices:
+        return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+    xs = [v[0] for v in mesh.vertices]
+    ys = [v[1] for v in mesh.vertices]
+    zs = [v[2] for v in mesh.vertices]
+    return (min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs))
+
+
+def _point_in_mesh(pt: Vec, mesh: Mesh) -> bool:
+    """Ray-cast along +X (with small irrational-ish jitter in Y/Z) to test containment."""
+    ox, oy, oz = pt[0], pt[1] + 1.37e-7, pt[2] + 2.91e-7
+    verts = mesh.vertices
+    crossings = 0
+    for a, b, c in mesh.triangles:
+        v0, v1, v2 = verts[a], verts[b], verts[c]
+        # Moller-Trumbore with ray dir (1, 0, 0)
+        e1x, e1y, e1z = v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]
+        e2x, e2y, e2z = v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]
+        # h = d x e2 = (0, -e2z, e2y)
+        hy, hz = -e2z, e2y
+        det = e1y * hy + e1z * hz
+        if abs(det) < 1e-12:
+            continue
+        inv_det = 1.0 / det
+        sx, sy, sz = ox - v0[0], oy - v0[1], oz - v0[2]
+        u = (sy * hy + sz * hz) * inv_det
+        if u < 0.0 or u > 1.0:
+            continue
+        # q = s x e1
+        qx = sy * e1z - sz * e1y
+        qy = sz * e1x - sx * e1z
+        qz = sx * e1y - sy * e1x
+        v = qx * inv_det
+        if v < 0.0 or u + v > 1.0:
+            continue
+        t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+        if t > 1e-9:
+            crossings += 1
+    return (crossings % 2) == 1
+
+
+def mesh_clearance(mesh_a: Mesh, mesh_b: Mesh) -> dict[str, Any]:
+    """Compute bounding-box distance, minimum vertex distance, and overlap between two meshes."""
+    if not mesh_a.vertices or not mesh_b.vertices:
+        raise ValueError("mesh_clearance requires non-empty meshes")
+    a_min, a_max = _mesh_bounds(mesh_a)
+    b_min, b_max = _mesh_bounds(mesh_b)
+
+    gaps = [
+        max(0.0, max(a_min[k] - b_max[k], b_min[k] - a_max[k]))
+        for k in range(3)
+    ]
+    bbox_dist = math.sqrt(gaps[0] * gaps[0] + gaps[1] * gaps[1] + gaps[2] * gaps[2])
+    bbox_overlap = all(a_min[k] <= b_max[k] + 1e-9 and b_min[k] <= a_max[k] + 1e-9 for k in range(3))
+
+    min_d2 = float("inf")
+    for ax, ay, az in mesh_a.vertices:
+        for bx, by, bz in mesh_b.vertices:
+            dx, dy, dz = ax - bx, ay - by, az - bz
+            d2 = dx * dx + dy * dy + dz * dz
+            if d2 < min_d2:
+                min_d2 = d2
+    min_v_dist = math.sqrt(min_d2)
+
+    overlap = False
+    if bbox_overlap:
+        # Check if any vertex of A is inside B, any vertex of B is inside A, or centroids overlap
+        for v in mesh_a.vertices:
+            if (b_min[0] <= v[0] <= b_max[0] and b_min[1] <= v[1] <= b_max[1] and b_min[2] <= v[2] <= b_max[2]):
+                if _point_in_mesh(v, mesh_b):
+                    overlap = True
+                    break
+        if not overlap:
+            for v in mesh_b.vertices:
+                if (a_min[0] <= v[0] <= a_max[0] and a_min[1] <= v[1] <= a_max[1] and a_min[2] <= v[2] <= a_max[2]):
+                    if _point_in_mesh(v, mesh_a):
+                        overlap = True
+                        break
+        if not overlap:
+            # Check triangle centroids / midpoints in overlap box
+            c_a = (
+                sum(v[0] for v in mesh_a.vertices) / len(mesh_a.vertices),
+                sum(v[1] for v in mesh_a.vertices) / len(mesh_a.vertices),
+                sum(v[2] for v in mesh_a.vertices) / len(mesh_a.vertices),
+            )
+            c_b = (
+                sum(v[0] for v in mesh_b.vertices) / len(mesh_b.vertices),
+                sum(v[1] for v in mesh_b.vertices) / len(mesh_b.vertices),
+                sum(v[2] for v in mesh_b.vertices) / len(mesh_b.vertices),
+            )
+            if _point_in_mesh(c_a, mesh_b) or _point_in_mesh(c_b, mesh_a) or min_v_dist <= 1e-9:
+                overlap = True
+
+    return {
+        "min_vertex_distance": round(min_v_dist, 6),
+        "bbox_distance": round(bbox_dist, 6),
+        "bbox_overlap": bbox_overlap,
+        "overlap": overlap,
+    }
 
 
 def check_mesh_contract(mesh: Mesh, *, max_triangles: int = 200_000) -> dict[str, Any]:
@@ -786,6 +1324,69 @@ def export_obj(mesh: Mesh, path: Path) -> Path:
     lines.extend(f"f {a + 1} {b + 1} {c + 1}" for a, b, c in mesh.triangles)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+def export_3mf(mesh: Mesh, path: Path | str, *, unit: str = "millimeter") -> Path:
+    """Export ``mesh`` as a deterministic 3MF archive (OPC ZIP + XML) using pure stdlib."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    m = orient_outward(mesh)
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+        '  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+        '  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>\n'
+        "</Types>\n"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+        '  <Relationship Target="/3D/3dmodel.model" Id="rel0" '
+        'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n'
+        "</Relationships>\n"
+    )
+    vert_lines = [
+        f'          <vertex x="{x:.6f}" y="{y:.6f}" z="{z:.6f}"/>'
+        for x, y, z in m.vertices
+    ]
+    tri_lines = [
+        f'          <triangle v1="{a}" v2="{b}" v3="{c}"/>'
+        for a, b, c in m.triangles
+    ]
+    model_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<model unit="{unit}" xml:lang="en-US" '
+        'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+        "  <resources>\n"
+        '    <object id="1" type="model">\n'
+        "      <mesh>\n"
+        "        <vertices>\n"
+        + "\n".join(vert_lines) + "\n"
+        "        </vertices>\n"
+        "        <triangles>\n"
+        + "\n".join(tri_lines) + "\n"
+        "        </triangles>\n"
+        "      </mesh>\n"
+        "    </object>\n"
+        "  </resources>\n"
+        "  <build>\n"
+        '    <item objectid="1"/>\n'
+        "  </build>\n"
+        "</model>\n"
+    )
+
+    entries = [
+        ("[Content_Types].xml", content_types.encode("utf-8")),
+        ("_rels/.rels", rels.encode("utf-8")),
+        ("3D/3dmodel.model", model_xml.encode("utf-8")),
+    ]
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arcname, data in entries:
+            zi = zipfile.ZipInfo(filename=arcname, date_time=(1980, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(zi, data)
+    return out_path
 
 
 def _material_srgb(mat: Any) -> tuple[float, float, float]:

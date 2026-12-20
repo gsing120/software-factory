@@ -161,6 +161,14 @@ class EffectsContract:
     write_allowlist: tuple[str, ...] = ()
     sealed_files: tuple[str, ...] = ()
     env_policy: str = "sanitized"
+    allow_subprocess: bool | None = None
+    restrict_reads: bool = False
+
+    @property
+    def effective_allow_subprocess(self) -> bool:
+        if self.allow_subprocess is not None:
+            return bool(self.allow_subprocess)
+        return self.network != "none"
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -170,6 +178,10 @@ class EffectsContract:
             errors.append(f"unknown network mode {self.network!r}; expected one of {VALID_NET_MODES}")
         if self.env_policy not in VALID_ENV_POLICIES:
             errors.append(f"unknown env_policy {self.env_policy!r}; expected one of {VALID_ENV_POLICIES}")
+        if self.allow_subprocess is not None and not isinstance(self.allow_subprocess, bool):
+            errors.append(f"allow_subprocess must be a bool or None, got {self.allow_subprocess!r}")
+        if not isinstance(self.restrict_reads, bool):
+            errors.append(f"restrict_reads must be a bool, got {self.restrict_reads!r}")
         if self.filesystem == "allowlist" and not self.write_allowlist:
             errors.append("filesystem='allowlist' requires non-empty write_allowlist")
         for pat in self.write_allowlist:
@@ -189,7 +201,12 @@ class EffectsContract:
             "write_allowlist": list(self.write_allowlist),
             "sealed_files": list(self.sealed_files),
             "env_policy": self.env_policy,
+            "allow_subprocess": self.effective_allow_subprocess,
+            "restrict_reads": self.restrict_reads,
         }
+
+
+SandboxPolicy = EffectsContract
 
 
 @dataclass
@@ -693,11 +710,39 @@ def _install_rattle_sandbox_guard() -> None:
     cfg = json.loads(raw_cfg)
     fs_mode = str(cfg.get("filesystem", "workspace"))
     net_mode = str(cfg.get("network", "none"))
+    allow_subprocess = bool(cfg.get("allow_subprocess", net_mode != "none"))
+    restrict_reads = bool(cfg.get("restrict_reads", False))
     sandbox_root = os.path.realpath(str(cfg.get("sandbox_root", "")))
     sandbox_tmp = os.path.realpath(str(cfg.get("sandbox_tmp", "")))
     guard_dir = os.path.realpath(str(cfg.get("guard_dir", "")))
     allowlist = tuple(str(p) for p in cfg.get("write_allowlist", ()))
     sealed = frozenset(str(p).replace("\\\\", "/").strip() for p in cfg.get("sealed_files", ()))
+
+    stdlib_roots: tuple[str, ...] = tuple(
+        dict.fromkeys(
+            os.path.realpath(p)
+            for p in (
+                sys.prefix,
+                sys.base_prefix,
+                sys.exec_prefix,
+                sys.base_exec_prefix,
+                os.path.dirname(os.__file__),
+                "/usr/lib",
+                "/usr/local/lib",
+                "/lib",
+                "/lib64",
+                "/usr/share/zoneinfo",
+                "/etc/ld.so.cache",
+                "/dev/null",
+                "/dev/urandom",
+                "/dev/random",
+                "/proc/self",
+            )
+            if p
+        )
+    )
+    sensitive_exact = frozenset({"/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/passwd"})
+    sensitive_parts = (".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".git-credentials")
 
     log_fd = -1
     if log_path:
@@ -774,7 +819,50 @@ def _install_rattle_sandbox_guard() -> None:
         _record("filesystem", event, f"write outside workspace denied: {path_str} -> {resolved}")
         raise PermissionError("rattle-sandbox: filesystem write outside workspace denied by contract")
 
+    def _is_sensitive_path(resolved: str, raw_str: str) -> bool:
+        if resolved in sensitive_exact or raw_str in sensitive_exact:
+            return True
+        norm_res = resolved.replace("\\\\", "/")
+        norm_raw = raw_str.replace("\\\\", "/")
+        for candidate in (norm_res, norm_raw):
+            parts = [seg for seg in candidate.split("/") if seg]
+            if any(part in sensitive_parts for part in parts):
+                return True
+        return False
+
+    def _check_read_path(raw_path: object, event: str) -> None:
+        if isinstance(raw_path, int) or raw_path is None:
+            return
+        try:
+            path_str = os.fsdecode(raw_path)
+        except TypeError:
+            return
+        if not path_str:
+            return
+        resolved = os.path.realpath(os.path.abspath(path_str))
+        if _is_sensitive_path(resolved, path_str):
+            _record("filesystem", event, f"sensitive host read denied: {path_str}")
+            raise PermissionError("rattle-sandbox: sensitive host read denied by contract")
+        if _is_within(resolved, sandbox_root) or _is_within(resolved, sandbox_tmp):
+            return
+        if guard_dir and _is_within(resolved, guard_dir):
+            return
+        for allowed_root in stdlib_roots:
+            if _is_within(resolved, allowed_root):
+                return
+        _record("filesystem", event, f"host read outside sandbox denied: {path_str} -> {resolved}")
+        raise PermissionError("rattle-sandbox: host read outside sandbox denied by contract")
+
     def _audit_hook(event: str, args: tuple[object, ...]) -> None:
+        if not allow_subprocess:
+            if (
+                event in ("subprocess.Popen", "os.system", "os.posix_spawn", "os.exec")
+                or event.startswith("os.exec")
+                or event.startswith("os.spawn")
+            ):
+                _record("process", event, f"subprocess/exec denied by contract: {event}")
+                raise PermissionError(f"rattle-sandbox: subprocess/exec ({event}) denied by contract")
+
         if net_mode != "allow":
             if event in ("socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg"):
                 addr = args[1] if len(args) > 1 else None
@@ -817,6 +905,11 @@ def _install_rattle_sandbox_guard() -> None:
                 is_write = True
             if is_write:
                 _check_write_path(path_arg, event)
+            elif restrict_reads:
+                _check_read_path(path_arg, event)
+        elif restrict_reads and event in ("os.listdir", "os.scandir"):
+            if args and args[0] is not None:
+                _check_read_path(args[0], event)
         elif event in ("os.remove", "os.unlink", "os.rmdir", "os.mkdir", "os.truncate", "os.chmod"):
             if args:
                 dir_fd = args[-1] if len(args) >= 2 and event != "os.truncate" else -1
@@ -1061,6 +1154,8 @@ def run_in_sandbox(
             {
                 "filesystem": eff_contract.filesystem,
                 "network": eff_contract.network,
+                "allow_subprocess": eff_contract.effective_allow_subprocess,
+                "restrict_reads": eff_contract.restrict_reads,
                 "sandbox_root": str(workspace.path),
                 "sandbox_tmp": str(sandbox_tmp),
                 "guard_dir": str(guard_dir),
@@ -1231,6 +1326,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import importlib
 import io
 import json
 import os
@@ -1257,11 +1353,38 @@ def _main() -> None:
         | getattr(os, "O_APPEND", 1024)
     )
     localhost_hosts = {"127.0.0.1", "::1", "localhost", ""}
+    stdlib_roots: tuple[str, ...] = tuple(
+        dict.fromkeys(
+            os.path.realpath(p)
+            for p in (
+                sys.prefix,
+                sys.base_prefix,
+                sys.exec_prefix,
+                sys.base_exec_prefix,
+                os.path.dirname(os.__file__),
+                "/usr/lib",
+                "/usr/local/lib",
+                "/lib",
+                "/lib64",
+                "/usr/share/zoneinfo",
+                "/etc/ld.so.cache",
+                "/dev/null",
+                "/dev/urandom",
+                "/dev/random",
+                "/proc/self",
+            )
+            if p
+        )
+    )
+    sensitive_exact = frozenset({"/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/passwd"})
+    sensitive_parts = (".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".git-credentials")
 
     ctx: dict[str, object] = {
         "enabled": False,
         "fs_mode": "workspace",
         "net_mode": "none",
+        "allow_subprocess": False,
+        "restrict_reads": False,
         "sandbox_root": pool_root,
         "sandbox_tmp": pool_root,
         "allowlist": (),
@@ -1324,9 +1447,49 @@ def _main() -> None:
         _record("filesystem", event, f"write outside workspace denied: {path_str} -> {resolved}")
         raise PermissionError("rattle-sandbox: filesystem write outside workspace denied by contract")
 
+    def _is_sensitive_path(resolved: str, raw_str: str) -> bool:
+        if resolved in sensitive_exact or raw_str in sensitive_exact:
+            return True
+        norm_res = resolved.replace("\\\\", "/")
+        norm_raw = raw_str.replace("\\\\", "/")
+        for candidate in (norm_res, norm_raw):
+            parts = [seg for seg in candidate.split("/") if seg]
+            if any(part in sensitive_parts for part in parts):
+                return True
+        return False
+
+    def _check_read_path(raw_path: object, event: str) -> None:
+        if isinstance(raw_path, int) or raw_path is None:
+            return
+        try:
+            path_str = os.fsdecode(raw_path)
+        except TypeError:
+            return
+        if not path_str:
+            return
+        resolved = os.path.realpath(os.path.abspath(path_str))
+        if _is_sensitive_path(resolved, path_str):
+            _record("filesystem", event, f"sensitive host read denied: {path_str}")
+            raise PermissionError("rattle-sandbox: sensitive host read denied by contract")
+        if _is_within(resolved, str(ctx["sandbox_root"])) or _is_within(resolved, str(ctx["sandbox_tmp"])):
+            return
+        for allowed_root in stdlib_roots:
+            if _is_within(resolved, allowed_root):
+                return
+        _record("filesystem", event, f"host read outside sandbox denied: {path_str} -> {resolved}")
+        raise PermissionError("rattle-sandbox: host read outside sandbox denied by contract")
+
     def _audit_hook(event: str, args: tuple[object, ...]) -> None:
         if not ctx["enabled"]:
             return
+        if not bool(ctx["allow_subprocess"]):
+            if (
+                event in ("subprocess.Popen", "os.system", "os.posix_spawn", "os.exec")
+                or event.startswith("os.exec")
+                or event.startswith("os.spawn")
+            ):
+                _record("process", event, f"subprocess/exec denied by contract: {event}")
+                raise PermissionError(f"rattle-sandbox: subprocess/exec ({event}) denied by contract")
         net_mode = str(ctx["net_mode"])
         if net_mode != "allow":
             if event in ("socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg"):
@@ -1367,6 +1530,11 @@ def _main() -> None:
                 is_write = True
             if is_write:
                 _check_write_path(path_arg, event)
+            elif bool(ctx["restrict_reads"]):
+                _check_read_path(path_arg, event)
+        elif bool(ctx["restrict_reads"]) and event in ("os.listdir", "os.scandir"):
+            if args and args[0] is not None:
+                _check_read_path(args[0], event)
         elif event in ("os.remove", "os.unlink", "os.rmdir", "os.mkdir", "os.truncate", "os.chmod"):
             if args:
                 dir_fd = args[-1] if len(args) >= 2 and event != "os.truncate" else -1
@@ -1417,7 +1585,10 @@ def _main() -> None:
         eff = req.get("effects", {})
 
         ctx["fs_mode"] = str(eff.get("filesystem", "workspace"))
-        ctx["net_mode"] = str(eff.get("network", "none"))
+        net_mode_val = str(eff.get("network", "none"))
+        ctx["net_mode"] = net_mode_val
+        ctx["allow_subprocess"] = bool(eff.get("allow_subprocess", net_mode_val != "none"))
+        ctx["restrict_reads"] = bool(eff.get("restrict_reads", False))
         ctx["sandbox_root"] = workdir
         ctx["sandbox_tmp"] = tmp_dir
         ctx["allowlist"] = tuple(str(p) for p in eff.get("write_allowlist", ()))
@@ -1428,6 +1599,7 @@ def _main() -> None:
         err_buf = io.StringIO()
         exit_code = 0
         t0 = time.perf_counter()
+        pre_modules = set(sys.modules.keys())
 
         try:
             os.chdir(workdir)
@@ -1455,6 +1627,16 @@ def _main() -> None:
             err_buf.write(traceback.format_exc())
         finally:
             ctx["enabled"] = False
+            stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+            for mod_name in list(sys.modules.keys()):
+                if mod_name not in pre_modules:
+                    mod_obj = sys.modules.get(mod_name)
+                    mod_file = getattr(mod_obj, "__file__", None)
+                    in_workdir = isinstance(mod_file, str) and _is_within(os.path.realpath(mod_file), workdir)
+                    top_pkg = mod_name.split(".", 1)[0]
+                    if in_workdir or top_pkg not in stdlib_names:
+                        sys.modules.pop(mod_name, None)
+            importlib.invalidate_caches()
             os.chdir(pool_root)
             sys.path[:] = base_sys_path
             os.environ.clear()
@@ -2348,6 +2530,7 @@ def demo_sandbox(repo: Path | None = None, rounds: int = 8) -> dict[str, Any]:
 __all__ = [
     "EffectsContract",
     "ResourceLimits",
+    "SandboxPolicy",
     "SandboxedCommandRunner",
     "SandboxedRunnerResult",
     "WarmSandboxPool",

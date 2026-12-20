@@ -1,8 +1,10 @@
 import json
+import math
 import struct
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 from software_factory.gates import check_rattle_contracts
@@ -14,27 +16,37 @@ from software_factory.mesh import (
     capsule_mesh,
     check_mesh_contract,
     compute_vertex_normals,
+    cone_mesh,
     count_non_manifold_edges,
+    cyl_mesh,
     demo_mesh,
     ellipsoid_mesh,
     elliptical_frustum_mesh,
     eval_pipe,
+    export_3mf,
     export_glb,
     export_obj_with_mtl,
     export_stl,
+    extrude2d_mesh,
     frustum_mesh,
     hex_to_srgb,
+    icosphere_mesh,
     merge_parts,
+    mesh_clearance,
     mesh_stats,
     mirror_mesh,
     orient_outward,
     part_mesh_stats,
+    pipe_mesh,
+    revolve_mesh,
     rotate_mesh,
     scaffold_mesh,
     scale_mesh,
+    section_mesh,
     signed_volume,
     sphere_mesh,
     srgb_to_hex,
+    torus_mesh,
     translate_mesh,
 )
 from software_factory.scene import (
@@ -474,6 +486,124 @@ class MeshTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent
         repo_gate = check_rattle_contracts(repo_root)
         self.assertTrue(repo_gate.passed, repo_gate.output_tail)
+
+    def test_positive_finite_dimension_validation(self):
+        bad_vals = (0.0, -1.0, float("nan"), float("inf"), float("-inf"))
+        for bad in bad_vals:
+            with self.assertRaises(ValueError):
+                box_mesh(bad, 1.0, 1.0)
+            with self.assertRaises(ValueError):
+                cyl_mesh(bad, 1.0)
+            with self.assertRaises(ValueError):
+                cyl_mesh(1.0, bad)
+            with self.assertRaises(ValueError):
+                sphere_mesh(bad)
+            with self.assertRaises(ValueError):
+                cone_mesh(bad, 1.0)
+            with self.assertRaises(ValueError):
+                cone_mesh(1.0, bad)
+
+    def test_mesh_stats_genus_and_bounds(self):
+        b = box_mesh(2.0, 4.0, 6.0)
+        st = mesh_stats(b)
+        self.assertEqual(st["genus"], 0)
+        self.assertEqual(st["bounds_min"], [-1.0, -2.0, -3.0])
+        self.assertEqual(st["bounds_max"], [1.0, 2.0, 3.0])
+
+        t = torus_mesh(2.0, 0.5, major_segs=20, minor_segs=10)
+        st_t = mesh_stats(t)
+        self.assertEqual(st_t["genus"], 1)
+        self.assertTrue(st_t["watertight"])
+        self.assertTrue(st_t["outward_oriented"])
+
+        p = pipe_mesh(1.0, 0.6, 2.0, segments=20)
+        st_p = mesh_stats(p)
+        self.assertEqual(st_p["genus"], 1)
+        self.assertTrue(st_p["watertight"])
+
+    def test_torus_icosphere_pipe_revolve_extrude2d_primitives(self):
+        # Torus
+        t = torus_mesh(2.0, 0.4, major_segs=24, minor_segs=12)
+        self.assertEqual(check_mesh_contract(t)["verdict"], "win")
+        expected_torus_vol = 2.0 * (math.pi ** 2) * 2.0 * (0.4 ** 2)
+        self.assertAlmostEqual(signed_volume(t), expected_torus_vol, delta=expected_torus_vol * 0.08)
+
+        # Icosphere
+        ico = icosphere_mesh(1.2, subdivisions=2)
+        self.assertEqual(check_mesh_contract(ico)["verdict"], "win")
+        self.assertEqual(len(ico.triangles), 20 * (4 ** 2))
+        self.assertEqual(mesh_stats(ico)["genus"], 0)
+
+        # Pipe
+        p = pipe_mesh(1.0, 0.5, 3.0, segments=32)
+        self.assertEqual(check_mesh_contract(p)["verdict"], "win")
+        expected_pipe_vol = math.pi * (1.0 ** 2 - 0.5 ** 2) * 3.0
+        self.assertAlmostEqual(signed_volume(p), expected_pipe_vol, delta=expected_pipe_vol * 0.03)
+
+        # Revolve: open vase profile + closed square torus profile
+        vase = revolve_mesh([(0.5, 0.0), (1.0, 1.0), (0.6, 2.0)], segments=20)
+        self.assertEqual(check_mesh_contract(vase)["verdict"], "win")
+        ring = revolve_mesh([(1.0, -0.2), (1.5, -0.2), (1.5, 0.2), (1.0, 0.2), (1.0, -0.2)], segments=20)
+        self.assertEqual(check_mesh_contract(ring)["verdict"], "win")
+        self.assertEqual(mesh_stats(ring)["genus"], 1)
+
+        # Extrude2D: concave L-shaped polygon (area = 4*4 - 2*2 = 12)
+        l_poly = [(0, 0), (4, 0), (4, 2), (2, 2), (2, 4), (0, 4)]
+        ext = extrude2d_mesh(l_poly, height=2.5)
+        self.assertEqual(check_mesh_contract(ext)["verdict"], "win")
+        self.assertAlmostEqual(signed_volume(ext), 12.0 * 2.5, places=5)
+
+    def test_export_3mf_valid_and_deterministic(self):
+        mesh = torus_mesh(1.5, 0.4, major_segs=16, minor_segs=10)
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = export_3mf(mesh, Path(tmp) / "a.3mf")
+            p2 = export_3mf(mesh, Path(tmp) / "b.3mf")
+            self.assertEqual(p1.read_bytes(), p2.read_bytes())
+            with zipfile.ZipFile(p1, "r") as zf:
+                names = set(zf.namelist())
+                self.assertEqual(names, {"[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model"})
+                for name in names:
+                    ET.fromstring(zf.read(name))
+                model_xml = zf.read("3D/3dmodel.model").decode("utf-8")
+                self.assertIn("<vertices>", model_xml)
+                self.assertIn("<triangles>", model_xml)
+
+    def test_section_mesh_and_mesh_clearance(self):
+        b = box_mesh(2.0, 2.0, 2.0)
+        segs_mid = section_mesh(b, 0.0)
+        self.assertEqual(len(segs_mid), 8)
+        perim = sum(math.hypot(p1[0] - p0[0], p1[1] - p0[1]) for p0, p1 in segs_mid)
+        self.assertAlmostEqual(perim, 8.0, places=5)
+        self.assertEqual(section_mesh(b, 5.0), [])
+
+        b_far = translate_mesh(box_mesh(2.0, 2.0, 2.0), 5.0, 0.0, 0.0)
+        clr_far = mesh_clearance(b, b_far)
+        self.assertFalse(clr_far["overlap"])
+        self.assertFalse(clr_far["bbox_overlap"])
+        self.assertAlmostEqual(clr_far["bbox_distance"], 3.0, places=5)
+        self.assertAlmostEqual(clr_far["min_vertex_distance"], 3.0, places=5)
+
+        b_near = translate_mesh(box_mesh(2.0, 2.0, 2.0), 1.0, 0.0, 0.0)
+        clr_near = mesh_clearance(b, b_near)
+        self.assertTrue(clr_near["overlap"])
+        self.assertTrue(clr_near["bbox_overlap"])
+        self.assertEqual(clr_near["bbox_distance"], 0.0)
+
+    def test_eval_pipe_extended_primitives_aliases_and_subsurf(self):
+        for pipe in (
+            "torus(2.0, 0.5, 20, 10)",
+            "icosphere(1.0, 2)",
+            "pipe(1.0, 0.6, 2.0, 20)",
+            "box(1, 2, 3) | move(1, 2, 3) | rot(0, 45, 90)",
+            "box(2, 2, 2) | subsurf(levels=1)",
+            "icosphere(1.0, 1) | subsurf(1)",
+        ):
+            with self.subTest(pipe=pipe):
+                m = eval_pipe(pipe)
+                chk = check_mesh_contract(m)
+                self.assertEqual(chk["verdict"], "win", chk)
+        sub_box = eval_pipe("box(2, 2, 2) | subsurf(levels=1)")
+        self.assertEqual(len(sub_box.triangles), 12 * 4)
 
 
 if __name__ == "__main__":
