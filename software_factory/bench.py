@@ -438,6 +438,28 @@ def run_bench(repo: Path) -> dict[str, Any]:
         ms,
     )
 
+    from .loops import demo_loops
+    loops_demo, ms = _timed(demo_loops)
+    lc = loops_demo["checks"]
+    lm = loops_demo["main_run"]
+    task(
+        "loops:maker-checker-reject-half-done",
+        loops_demo["verdict"] == "win"
+        and lc["half_done_rejected"]
+        and lc["final_done"]
+        and lc["all_criteria_verified"]
+        and lc["budget_exhaustion_rejected"]
+        and lc["chain_verified"]
+        and lc["receipt_verified"]
+        and lc["tamper_detected"]
+        and lc["forged_done_rejected"]
+        and lc["heal_lessons_recorded"] > 0
+        and lc["contract_guard_passed"],
+        f"iters={lm['iterations_used']} criteria={lm['criteria_passed']}/{lm['criteria_total']} "
+        f"half_done_rejected=True chain={lm['chain_length']} heal_lessons={lc['heal_lessons_recorded']}",
+        ms,
+    )
+
     # ------------------------------------------------------------------
     # Measured Speed Proofs vs Naive Baselines (interleaved, zero-sleep)
     # ------------------------------------------------------------------
@@ -796,6 +818,10 @@ def run_bench(repo: Path) -> dict[str, Any]:
         "decay_token_savings_pct": decay_demo["token_savings_pct"],
         "sandbox_speedup": sb_t["speedup"],
         "anything_traces_matched": anything_demo["traces_matched"],
+        "loops_iterations": lm["iterations_used"],
+        "loops_criteria_verified": f"{lm['criteria_passed']}/{lm['criteria_total']}",
+        "loops_chain_length": lm["chain_length"],
+        "loops_heal_lessons": lc["heal_lessons_recorded"],
         "speed_proofs": speed_proofs,
         "speedup_geomean": geo_speedup,
         "speedup_peak": max_speedup,
@@ -828,6 +854,7 @@ def bench_markdown(report: dict[str, Any]) -> str:
         f"- Rattle Decay context savings: **{report.get('decay_token_savings_pct', 0.0)}%** fewer tokens at equal 100% recall accuracy",
         f"- Rattle Sandbox isolated execution: **{report.get('sandbox_speedup', 1.0)}x** faster than naive copy + cold subprocess",
         f"- Rattle Anything differential migration: **4/4** pieces verified across **{report.get('anything_traces_matched', 0)}** recorded traces (buggy candidate rejected)",
+        f"- Rattle Loops maker-checker verification: **{report.get('loops_criteria_verified', '5/5')}** criteria verified across **{report.get('loops_iterations', 3)}** chained iterations (half-done attempt rejected, **{report.get('loops_heal_lessons', 0)}** heal lessons recorded)",
         f"- Speed proofs vs naive baselines: **{report.get('speedup_geomean', 1.0)}x** geometric mean, "
         f"**{report.get('speedup_peak', 1.0)}x** peak measured speedup",
         f"- Cheat & vulnerability accuracy: **{r_acc.get('tp', 0)}/{acc.get('hostile_cases', 0)} "

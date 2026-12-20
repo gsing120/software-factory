@@ -238,6 +238,16 @@ def _tool_anything_verify(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _tool_loops_demo(args: dict[str, Any]) -> dict[str, Any]:
+    from .loops import demo_loops
+
+    return demo_loops(
+        max_iterations=int(args.get("max_iterations") or 5),
+        max_tokens=int(args.get("max_tokens") or 12_000),
+        max_seconds=float(args.get("max_seconds") or 30.0),
+    )
+
+
 TOOLS: dict[str, dict[str, Any]] = {
     "recall_query": {
         "description": "Semantic search over a repo's contracts, docs, lessons and code, in-process under a 10ms budget. Ask in your own words before editing.",
@@ -384,6 +394,14 @@ TOOLS: dict[str, dict[str, Any]] = {
             "float_tol": {"type": "number", "default": 1e-9}},
             "required": ["recording", "piece"]},
         "handler": _tool_anything_verify,
+    },
+    "loops_demo": {
+        "description": "Rattle Loops: run the verified maker-checker agent loop demo proving a half-done attempt is rejected with a FailurePacket, iterated to completion, bound into a hash-chained SHA-256 receipt, and integrated with self-healing lessons.",
+        "inputSchema": {"type": "object", "properties": {
+            "max_iterations": {"type": "integer", "default": 5},
+            "max_tokens": {"type": "integer", "default": 12000},
+            "max_seconds": {"type": "number", "default": 30.0}}},
+        "handler": _tool_loops_demo,
     },
 }
 

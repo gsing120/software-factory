@@ -1454,6 +1454,127 @@ def _cmd_anything(args: argparse.Namespace) -> int:
     return 0 if result["verdict"] == "win" else 1
 
 
+def _print_loops_demo(result: dict[str, Any]) -> None:
+    mr = result["main_run"]
+    ex = result["exhausted_run"]
+    chk = result["checks"]
+    print(
+        f"Rattle Loops demo: verdict={result['verdict']} | "
+        f"done={mr['done']} iterations={mr['iterations_used']}/{mr['max_iterations']} "
+        f"criteria={mr['criteria_passed']}/{mr['criteria_total']} "
+        f"half_done_rejected={chk['half_done_rejected']} "
+        f"chain={mr['chain_length']} links ({mr['chain_head'][:12]}...)"
+    )
+    for it in mr["iterations"]:
+        ma = it["maker_attempt"]
+        cv = it["checker_verdict"]
+        cl = it["chain_link"]
+        fp = it.get("failure_packet")
+        print(
+            f"  iter {it['iteration']}: maker claims_done={ma['claims_done']} -> "
+            f"checker={cv['summary']} | chain {cl['prev_hash'][:8]}->{cl['entry_hash'][:8]}"
+        )
+        if fp:
+            fids = ", ".join(f["criterion_id"] for f in fp["failed_criteria"])
+            print(
+                f"    failure_packet={fp['packet_sha256'][:12]}... "
+                f"failed=[{fids}] remaining_iters={fp['remaining_iterations']}"
+            )
+    print(
+        f"  exhaustion proof: loop={ex['loop_id']} status={ex['status']} "
+        f"done={ex['done']} verdict={ex['verdict']} "
+        f"criteria={ex['criteria_passed']}/{ex['criteria_total']} "
+        f"steering_queued={chk['steering_queued_on_exhaustion']}"
+    )
+    print(
+        f"  receipts & heal: chain_verified={chk['chain_verified']} "
+        f"receipt_verified={chk['receipt_verified']} "
+        f"tamper_detected={chk['tamper_detected']} "
+        f"forged_done_rejected={chk['forged_done_rejected']} "
+        f"heal_lessons={chk['heal_lessons_recorded']} "
+        f"contract_guard={chk['contract_guard_passed']}"
+    )
+
+
+def _cmd_loops(args: argparse.Namespace) -> int:
+    from .loops import (
+        demo_loops,
+        run_loop_from_spec_file,
+        scaffold_loops,
+        verify_loop_receipt,
+    )
+
+    if args.loops_cmd == "plan":
+        written = scaffold_loops(Path(args.repo))
+        payload = {"written": [str(w) for w in written]}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Rattle Loops plan: scaffolded {payload['written']}")
+        return 0
+
+    if args.loops_cmd == "verify":
+        receipt_path = Path(args.receipt).resolve()
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        ok, errors = verify_loop_receipt(receipt, key=args.key)
+        payload = {
+            "receipt": str(receipt_path),
+            "valid": ok,
+            "errors": errors,
+            "done": bool((receipt.get("payload") or {}).get("done")),
+            "verdict": (receipt.get("payload") or {}).get("verdict"),
+            "chain_length": (receipt.get("payload") or {}).get("chain_length"),
+            "chain_head": (receipt.get("payload") or {}).get("chain_head"),
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"Rattle Loops verify-receipt: valid={ok} done={payload['done']} "
+                f"chain_length={payload['chain_length']} errors={errors}"
+            )
+        return 0 if ok else 1
+
+    if args.loops_cmd == "demo" or (args.loops_cmd == "run" and args.target == "demo"):
+        result = demo_loops(
+            max_iterations=getattr(args, "max_iterations", 5),
+            max_tokens=getattr(args, "max_tokens", 12_000),
+            max_seconds=getattr(args, "max_seconds", 30.0),
+        )
+        out_path = getattr(args, "out", "")
+        if out_path:
+            p = Path(out_path).resolve()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(result["main_run"]["receipt"], indent=2) + "\n", encoding="utf-8")
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            _print_loops_demo(result)
+        return 0 if result["verdict"] == "win" else 1
+
+    # sf loops run <spec.json>
+    spec_path = Path(args.target).resolve()
+    repo_arg = getattr(args, "repo", "")
+    repo_path = Path(repo_arg).resolve() if repo_arg else None
+    result = run_loop_from_spec_file(spec_path, repo=repo_path)
+    out_path = getattr(args, "out", "")
+    if out_path:
+        p = Path(out_path).resolve()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(result["receipt"], indent=2) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"Rattle Loops run [{result['loop_id']}]: verdict={result['verdict']} "
+            f"status={result['status']} done={result['done']} "
+            f"criteria={result['criteria_passed']}/{result['criteria_total']} "
+            f"iterations={result['iterations_used']}/{result['max_iterations']} "
+            f"chain={result['chain_length']} receipt_verified={result['receipt_verified']}"
+        )
+    return 0 if result["verdict"] == "win" else 1
+
+
 def _cmd_trace(args: argparse.Namespace) -> int:
     from .trace import demo_trace, scaffold_trace, trace_report
     if args.trace_cmd == "plan":
@@ -1871,6 +1992,31 @@ def build_parser() -> argparse.ArgumentParser:
     pa_plan.add_argument("--repo", default=".")
     pa_plan.add_argument("--json", action="store_true")
     p_anything.set_defaults(func=_cmd_anything)
+
+    p_loops = sub.add_parser("loops", help="Rattle Loops: verified maker-checker agent loops until criteria pass")
+    loops_sub = p_loops.add_subparsers(dest="loops_cmd", required=True)
+    pl_run = loops_sub.add_parser("run", help="Run a maker-checker loop ('demo' or path to a JSON loop spec)")
+    pl_run.add_argument("target", nargs="?", default="demo", help="'demo' or path to loop spec JSON")
+    pl_run.add_argument("--repo", default="", help="Optional repo path for heal lesson recording")
+    pl_run.add_argument("--max-iterations", type=int, default=5)
+    pl_run.add_argument("--max-tokens", type=int, default=12_000)
+    pl_run.add_argument("--max-seconds", type=float, default=30.0)
+    pl_run.add_argument("--out", default="", help="Optional output path to save signed loop receipt JSON")
+    pl_run.add_argument("--json", action="store_true")
+    pl_demo = loops_sub.add_parser("demo", help="Demo: half-done attempt rejected by checker then completed, with hash-chained receipt")
+    pl_demo.add_argument("--max-iterations", type=int, default=5)
+    pl_demo.add_argument("--max-tokens", type=int, default=12_000)
+    pl_demo.add_argument("--max-seconds", type=float, default=30.0)
+    pl_demo.add_argument("--out", default="", help="Optional output path to save signed loop receipt JSON")
+    pl_demo.add_argument("--json", action="store_true")
+    pl_ver = loops_sub.add_parser("verify", help="Verify a signed loop receipt and its SHA-256 hash chain offline")
+    pl_ver.add_argument("receipt", help="Path to loop receipt JSON")
+    pl_ver.add_argument("--key", default=None)
+    pl_ver.add_argument("--json", action="store_true")
+    pl_plan = loops_sub.add_parser("plan", help="Scaffold Rattle loops contract + .rt verdict core")
+    pl_plan.add_argument("--repo", default=".")
+    pl_plan.add_argument("--json", action="store_true")
+    p_loops.set_defaults(func=_cmd_loops)
 
     p_trace = sub.add_parser("trace", help="Rattle Trace: unified logs/metrics/traces/errors for factory runs")
     trace_sub = p_trace.add_subparsers(dest="trace_cmd", required=True)

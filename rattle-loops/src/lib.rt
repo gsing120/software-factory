@@ -1,0 +1,133 @@
+#![targets("x86_64-linux")]
+
+// Rattle Loops verdict core, written in Rattle (.rt).
+// Maker-checker agent loops: a loop is declared done ONLY when every
+// completion criterion in the contract is independently verified by the
+// checker, budget is respected, the iteration hash chain verifies, and the
+// signed loop receipt verifies. Half-done work is never declared done.
+
+#[total]
+pub fn iteration_is_approved(
+    criteria_total: u32,
+    criteria_passed: u32,
+    criteria_failed: u32,
+    checker_distinct: bool,
+    evidence_hashed: bool,
+) -> bool
+    ensures approved_implies_all_criteria_verified {
+        result ≡ true →
+            criteria_total > 0 ∧
+            criteria_passed ≡ criteria_total ∧
+            criteria_failed ≡ 0 ∧
+            checker_distinct ≡ true ∧
+            evidence_hashed ≡ true
+    }
+    ensures deny_empty_criteria {
+        criteria_total ≡ 0 → result ≡ false
+    }
+    ensures deny_half_done {
+        criteria_failed > 0 ∨ criteria_passed < criteria_total → result ≡ false
+    }
+    ensures deny_self_check {
+        checker_distinct ≡ false → result ≡ false
+    }
+    ensures require_evidence_hash {
+        evidence_hashed ≡ false → result ≡ false
+    }
+{
+    criteria_total > 0
+        && criteria_passed == criteria_total
+        && criteria_failed == 0
+        && checker_distinct
+        && evidence_hashed
+}
+
+#[total]
+pub fn loop_is_done(
+    criteria_total: u32,
+    criteria_passed: u32,
+    criteria_failed: u32,
+    checker_approved: bool,
+    iterations_used: u32,
+    max_iterations: u32,
+    budget_exhausted: bool,
+    chain_verified: bool,
+    receipt_verified: bool,
+) -> bool
+    ensures done_implies_criteria_verified {
+        result ≡ true →
+            criteria_total > 0 ∧
+            criteria_passed ≡ criteria_total ∧
+            criteria_failed ≡ 0 ∧
+            checker_approved ≡ true ∧
+            iterations_used > 0 ∧
+            iterations_used ≤ max_iterations ∧
+            budget_exhausted ≡ false ∧
+            chain_verified ≡ true ∧
+            receipt_verified ≡ true
+    }
+    ensures deny_half_done {
+        criteria_total ≡ 0 ∨ criteria_failed > 0 ∨ criteria_passed < criteria_total → result ≡ false
+    }
+    ensures deny_unapproved {
+        checker_approved ≡ false → result ≡ false
+    }
+    ensures deny_budget_exhausted {
+        budget_exhausted ≡ true ∨ iterations_used > max_iterations ∨ iterations_used ≡ 0 → result ≡ false
+    }
+    ensures require_chain_and_receipt {
+        chain_verified ≡ false ∨ receipt_verified ≡ false → result ≡ false
+    }
+{
+    criteria_total > 0
+        && criteria_passed == criteria_total
+        && criteria_failed == 0
+        && checker_approved
+        && iterations_used > 0
+        && iterations_used <= max_iterations
+        && !budget_exhausted
+        && chain_verified
+        && receipt_verified
+}
+
+#[total]
+pub fn loop_demo_is_win(
+    half_done_rejected: bool,
+    final_done: bool,
+    all_criteria_verified: bool,
+    budget_exhaustion_rejected: bool,
+    chain_verified: bool,
+    tamper_detected: bool,
+    heal_lessons_recorded: u32,
+) -> bool
+    ensures demo_win {
+        result ≡ true →
+            half_done_rejected ≡ true ∧
+            final_done ≡ true ∧
+            all_criteria_verified ≡ true ∧
+            budget_exhaustion_rejected ≡ true ∧
+            chain_verified ≡ true ∧
+            tamper_detected ≡ true ∧
+            heal_lessons_recorded > 0
+    }
+    ensures deny_untested_half_done {
+        half_done_rejected ≡ false → result ≡ false
+    }
+    ensures deny_unverified_completion {
+        final_done ≡ false ∨ all_criteria_verified ≡ false → result ≡ false
+    }
+    ensures deny_missing_proofs {
+        budget_exhaustion_rejected ≡ false ∨ chain_verified ≡ false ∨ tamper_detected ≡ false → result ≡ false
+    }
+    ensures require_heal_lessons {
+        heal_lessons_recorded ≡ 0 → result ≡ false
+    }
+{
+    half_done_rejected
+        && final_done
+        && all_criteria_verified
+        && budget_exhaustion_rejected
+        && chain_verified
+        && tamper_detected
+        && heal_lessons_recorded > 0
+}

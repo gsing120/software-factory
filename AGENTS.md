@@ -19,6 +19,7 @@ Command-first operating guide for coding agents working in `software-factory`.
 - Rattle Decay demo: `python3 -m software_factory decay demo`
 - Rattle Sandbox demo: `python3 -m software_factory sandbox demo`
 - Rattle Anything demo: `python3 -m software_factory anything demo`
+- Rattle Loops demo: `python3 -m software_factory loops run demo`
 
 ## Architecture Rules
 
@@ -37,6 +38,7 @@ Command-first operating guide for coding agents working in `software-factory`.
     `decay.py` (Caudal attention-decay context-pollution brake wired into Recall + context budgeter),
     `sandbox.py` (Kiri-style fast isolated execution lane with worktree, rlimits, FS/network effects contract & receipts),
     `anything.py` (Rust-Anything behavior recording, contract extraction & differential piece-by-piece migration),
+    `loops.py` (Loop Forge maker-checker verification loops, failure packets, hash-chained receipts & heal lessons),
     `trace.py` (correlated observability).
 - Model routing defaults: **Neon** (`gemini-4-neon-high`) orchestrates and performs routine cold reviews; **Helium** (`gemini-helium-medium` -> `gemini-helium-high`) codes routine work orders; **Carbon** (`gemini-4-carbon-high`) handles hard work orders and escalations.
 - Never pass coder reasoning traces into `pack_cold_review_prompt` (proof-first, strictly isolated).

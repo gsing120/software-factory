@@ -1,0 +1,2135 @@
+"""Rattle Loops: verified maker-checker agent loops until completion criteria pass.
+
+Inspired by the Loop Forge architecture (independent clean-room stdlib
+implementation, zero external code):
+- A **Maker** agent produces deliverables/artifacts for a goal.
+- An independent **Checker** agent verifies the deliverable strictly against a
+  sealed ``CompletionCriteriaContract`` (never trusting maker self-claims or
+  private reasoning traces).
+- If any criterion fails, the checker rejects the iteration (never declaring
+  done on half work) and emits a structured ``FailurePacket`` with exact
+  counterexamples, evidence digests, and remediation guidance fed back to the
+  maker on the next iteration.
+- The loop iterates until 100% of criteria pass or token, wall-clock time, or
+  iteration budgets are exhausted.
+- Every iteration appends an immutable link to a SHA-256 cryptographic hash
+  chain bound into an offline-verifiable ``LoopReceipt`` (canonical SHA-256 +
+  optional HMAC-SHA256).
+- Rejected iterations and exhausted loops integrate with the self-healing lane
+  (``.factory/memory.jsonl`` lessons and ``.factory/steering-queue.json``).
+- The verdict core is written in Rattle (``rattle-loops/src/lib.rt``) and
+  mirrored in Python below.
+
+Zero third-party dependencies (Python 3.11+ standard library only).
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+import tokenize
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from .models import utc_now_iso
+
+RECEIPT_SCHEMA_VERSION = "1.0"
+CHAIN_GENESIS = "0" * 64
+_TODO_COMMENT_RE = re.compile(r"\b(?:TODO|FIXME|XXX)\b", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Verdict Core (mirrors rattle-loops/src/lib.rt)
+# ---------------------------------------------------------------------------
+
+
+def iteration_is_approved(
+    criteria_total: int,
+    criteria_passed: int,
+    criteria_failed: int,
+    checker_distinct: bool,
+    evidence_hashed: bool,
+) -> bool:
+    """Mirror of ``iteration_is_approved`` in ``rattle-loops/src/lib.rt``."""
+    return (
+        criteria_total > 0
+        and criteria_passed == criteria_total
+        and criteria_failed == 0
+        and bool(checker_distinct)
+        and bool(evidence_hashed)
+    )
+
+
+def loop_is_done(
+    criteria_total: int,
+    criteria_passed: int,
+    criteria_failed: int,
+    checker_approved: bool,
+    iterations_used: int,
+    max_iterations: int,
+    budget_exhausted: bool,
+    chain_verified: bool,
+    receipt_verified: bool,
+) -> bool:
+    """Mirror of ``loop_is_done`` in ``rattle-loops/src/lib.rt``."""
+    return (
+        criteria_total > 0
+        and criteria_passed == criteria_total
+        and criteria_failed == 0
+        and bool(checker_approved)
+        and iterations_used > 0
+        and iterations_used <= max_iterations
+        and not bool(budget_exhausted)
+        and bool(chain_verified)
+        and bool(receipt_verified)
+    )
+
+
+def loop_demo_is_win(
+    half_done_rejected: bool,
+    final_done: bool,
+    all_criteria_verified: bool,
+    budget_exhaustion_rejected: bool,
+    chain_verified: bool,
+    tamper_detected: bool,
+    heal_lessons_recorded: int,
+) -> bool:
+    """Mirror of ``loop_demo_is_win`` in ``rattle-loops/src/lib.rt``."""
+    return (
+        bool(half_done_rejected)
+        and bool(final_done)
+        and bool(all_criteria_verified)
+        and bool(budget_exhaustion_rejected)
+        and bool(chain_verified)
+        and bool(tamper_detected)
+        and heal_lessons_recorded > 0
+    )
+
+
+# ---------------------------------------------------------------------------
+# Canonical Hashing & Signing
+# ---------------------------------------------------------------------------
+
+
+def _canonical_json_bytes(data: Any) -> bytes:
+    return json.dumps(
+        data,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return _sha256_bytes(text.encode("utf-8"))
+
+
+def _sha256_json(data: Any) -> str:
+    return _sha256_bytes(_canonical_json_bytes(data))
+
+
+def _chain_entry_hash(prev_hash: str, payload_sha256: str) -> str:
+    return _sha256_text(f"{prev_hash}:{payload_sha256}")
+
+
+def _resolve_hmac_key(key: str | None = None) -> str:
+    if key is not None:
+        return key
+    return os.environ.get("SF_RECEIPT_KEY", "")
+
+
+# ---------------------------------------------------------------------------
+# Loop Specification & Protocol Data Structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    """Configuration for a maker or checker agent participating in a loop."""
+
+    name: str
+    role: str  # "maker" | "checker"
+    model_tier: str = "helium"
+    instructions: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "role": self.role,
+            "model_tier": self.model_tier,
+            "instructions": self.instructions,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "AgentConfig":
+        return cls(
+            name=str(data.get("name", "")).strip(),
+            role=str(data.get("role", "")).strip().lower(),
+            model_tier=str(data.get("model_tier", "helium")).strip(),
+            instructions=str(data.get("instructions", "")),
+        )
+
+
+@dataclass(frozen=True)
+class LoopBudget:
+    """Resource and iteration ceiling for a maker-checker loop."""
+
+    max_iterations: int = 5
+    max_tokens: int = 20_000
+    max_seconds: float = 120.0
+
+    def validate(self) -> list[str]:
+        errors: list[str] = []
+        if self.max_iterations < 1:
+            errors.append(f"max_iterations must be >= 1 (got {self.max_iterations})")
+        if self.max_tokens <= 0:
+            errors.append(f"max_tokens must be > 0 (got {self.max_tokens})")
+        if self.max_seconds <= 0.0:
+            errors.append(f"max_seconds must be > 0 (got {self.max_seconds})")
+        return errors
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_iterations": int(self.max_iterations),
+            "max_tokens": int(self.max_tokens),
+            "max_seconds": float(self.max_seconds),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "LoopBudget":
+        return cls(
+            max_iterations=int(data.get("max_iterations", 5)),
+            max_tokens=int(data.get("max_tokens", 20_000)),
+            max_seconds=float(data.get("max_seconds", 120.0)),
+        )
+
+
+@dataclass
+class MakerAttempt:
+    """Deliverable produced by a maker agent in one loop iteration.
+
+    ``notes`` represents private maker reasoning and is strictly excluded from
+    checker evaluation so verification remains cold and proof-first.
+    """
+
+    iteration: int
+    summary: str
+    artifacts: dict[str, str]
+    claims_done: bool = False
+    tokens_used: int = 0
+    duration_s: float = 0.0
+    notes: str = ""
+
+    def artifact_sha256(self) -> str:
+        return _sha256_json(
+            {str(k): str(v) for k, v in sorted(self.artifacts.items())}
+        )
+
+    def checker_view(self) -> "MakerAttempt":
+        """Return a sanitized copy with private maker notes stripped."""
+        return MakerAttempt(
+            iteration=self.iteration,
+            summary=self.summary,
+            artifacts={str(k): str(v) for k, v in self.artifacts.items()},
+            claims_done=self.claims_done,
+            tokens_used=0,
+            duration_s=0.0,
+            notes="",
+        )
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "iteration": self.iteration,
+            "summary": self.summary,
+            "artifact_files": sorted(self.artifacts.keys()),
+            "artifact_sha256": self.artifact_sha256(),
+            "claims_done": bool(self.claims_done),
+            "tokens_used": int(self.tokens_used),
+            "duration_s": round(float(self.duration_s), 6),
+        }
+
+
+CriterionVerifier = Callable[[MakerAttempt], tuple[bool, str, str]]
+
+
+@dataclass
+class Criterion:
+    """Single deterministic completion criterion inside a contract."""
+
+    id: str
+    description: str
+    kind: str = "callable"
+    target: str = ""
+    artifact: str = ""
+    remediation: str = ""
+    file_globs: list[str] = field(default_factory=lambda: ["*"])
+    required: bool = True
+    min_count: int = 1
+    verifier: CriterionVerifier | None = field(default=None, repr=False, compare=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "description": self.description,
+            "kind": self.kind,
+            "target": self.target,
+            "artifact": self.artifact,
+            "remediation": self.remediation,
+            "file_globs": list(self.file_globs),
+            "required": bool(self.required),
+            "min_count": int(self.min_count),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Criterion":
+        return cls(
+            id=str(data.get("id", "")).strip(),
+            description=str(data.get("description", "")).strip(),
+            kind=str(data.get("kind", "contains")).strip().lower(),
+            target=str(data.get("target", "")),
+            artifact=str(data.get("artifact", "")),
+            remediation=str(data.get("remediation", "")),
+            file_globs=[str(g) for g in (data.get("file_globs") or ["*"])],
+            required=bool(data.get("required", True)),
+            min_count=int(data.get("min_count", 1)),
+        )
+
+
+@dataclass
+class CompletionCriteriaContract:
+    """Sealed completion criteria contract verified by the checker agent."""
+
+    contract_id: str
+    summary: str
+    criteria: list[Criterion]
+    require_all: bool = True
+    forbid_half_done: bool = True
+
+    def validate(self) -> list[str]:
+        errors: list[str] = []
+        if not self.contract_id.strip():
+            errors.append("completion_criteria.contract_id must be non-empty")
+        if not self.criteria:
+            errors.append("completion_criteria must define at least one criterion")
+        if not self.require_all:
+            errors.append("completion_criteria.require_all must be True (never allow partial completion)")
+        if not self.forbid_half_done:
+            errors.append("completion_criteria.forbid_half_done must be True")
+        seen_ids: set[str] = set()
+        valid_kinds = {
+            "callable",
+            "contains",
+            "not_contains",
+            "regex",
+            "not_regex",
+            "min_assertions",
+            "ban_hygiene",
+            "python_exec",
+            "command",
+        }
+        for c in self.criteria:
+            if not c.id.strip():
+                errors.append("criterion id must be non-empty")
+            elif c.id in seen_ids:
+                errors.append(f"duplicate criterion id: {c.id}")
+            seen_ids.add(c.id)
+            if not c.description.strip():
+                errors.append(f"criterion '{c.id}' description must be non-empty")
+            if c.kind not in valid_kinds:
+                errors.append(f"criterion '{c.id}' has unsupported kind '{c.kind}'")
+            if c.kind == "callable" and c.verifier is None:
+                errors.append(f"criterion '{c.id}' kind='callable' requires a verifier function")
+            if not c.required:
+                errors.append(f"criterion '{c.id}' must be required=True under strict completion contract")
+        return errors
+
+    def contract_sha256(self) -> str:
+        return _sha256_json(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "contract_id": self.contract_id,
+            "summary": self.summary,
+            "require_all": bool(self.require_all),
+            "forbid_half_done": bool(self.forbid_half_done),
+            "criteria": [c.to_dict() for c in self.criteria],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CompletionCriteriaContract":
+        return cls(
+            contract_id=str(data.get("contract_id", "contract-1")).strip(),
+            summary=str(data.get("summary", "")).strip(),
+            criteria=[Criterion.from_dict(c) for c in (data.get("criteria") or [])],
+            require_all=bool(data.get("require_all", True)),
+            forbid_half_done=bool(data.get("forbid_half_done", True)),
+        )
+
+
+@dataclass
+class LoopSpec:
+    """Complete specification for a verified maker-checker loop."""
+
+    loop_id: str
+    goal: str
+    maker: AgentConfig
+    checker: AgentConfig
+    completion_criteria: CompletionCriteriaContract
+    budget: LoopBudget = field(default_factory=LoopBudget)
+    record_heal_lessons: bool = True
+    tags: list[str] = field(default_factory=list)
+
+    def checker_is_distinct(self) -> bool:
+        m_name = self.maker.name.strip().lower()
+        c_name = self.checker.name.strip().lower()
+        return bool(m_name and c_name and m_name != c_name and self.maker.role == "maker" and self.checker.role == "checker")
+
+    def validate(self) -> list[str]:
+        errors: list[str] = []
+        if not self.loop_id.strip():
+            errors.append("loop_id must be non-empty")
+        if not self.goal.strip():
+            errors.append("goal must be non-empty")
+        if not self.maker.name.strip():
+            errors.append("maker.name must be non-empty")
+        if self.maker.role != "maker":
+            errors.append(f"maker.role must be 'maker' (got '{self.maker.role}')")
+        if not self.checker.name.strip():
+            errors.append("checker.name must be non-empty")
+        if self.checker.role != "checker":
+            errors.append(f"checker.role must be 'checker' (got '{self.checker.role}')")
+        if self.maker.name.strip().lower() == self.checker.name.strip().lower() and self.maker.name.strip():
+            errors.append(
+                f"maker and checker must have distinct identities (both are '{self.maker.name}')"
+            )
+        errors.extend(self.completion_criteria.validate())
+        errors.extend(self.budget.validate())
+        return errors
+
+    def spec_sha256(self) -> str:
+        return _sha256_json(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "loop_id": self.loop_id,
+            "goal": self.goal,
+            "maker": self.maker.to_dict(),
+            "checker": self.checker.to_dict(),
+            "completion_criteria": self.completion_criteria.to_dict(),
+            "budget": self.budget.to_dict(),
+            "record_heal_lessons": bool(self.record_heal_lessons),
+            "tags": list(self.tags),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "LoopSpec":
+        return cls(
+            loop_id=str(data.get("loop_id", "LOOP-01")).strip(),
+            goal=str(data.get("goal", "")).strip(),
+            maker=AgentConfig.from_dict(data.get("maker") or {"name": "helium-maker", "role": "maker"}),
+            checker=AgentConfig.from_dict(data.get("checker") or {"name": "neon-checker", "role": "checker", "model_tier": "neon"}),
+            completion_criteria=CompletionCriteriaContract.from_dict(data.get("completion_criteria") or {}),
+            budget=LoopBudget.from_dict(data.get("budget") or {}),
+            record_heal_lessons=bool(data.get("record_heal_lessons", True)),
+            tags=[str(t) for t in (data.get("tags") or [])],
+        )
+
+
+@dataclass
+class CriterionResult:
+    """Deterministic verification outcome for a single criterion."""
+
+    criterion_id: str
+    description: str
+    passed: bool
+    evidence: str
+    evidence_sha256: str
+    failure_reason: str = ""
+    remediation: str = ""
+    file_globs: list[str] = field(default_factory=lambda: ["*"])
+    duration_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "criterion_id": self.criterion_id,
+            "description": self.description,
+            "passed": bool(self.passed),
+            "evidence": self.evidence,
+            "evidence_sha256": self.evidence_sha256,
+            "failure_reason": self.failure_reason,
+            "remediation": self.remediation,
+            "file_globs": list(self.file_globs),
+            "duration_ms": round(float(self.duration_ms), 3),
+        }
+
+
+@dataclass
+class CheckerVerdict:
+    """Independent checker verdict over all criteria for one iteration."""
+
+    iteration: int
+    approved: bool
+    criteria_total: int
+    criteria_passed: int
+    criteria_failed: int
+    results: list[CriterionResult]
+    half_done_detected: bool
+    tokens_used: int = 0
+    duration_s: float = 0.0
+    summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "iteration": self.iteration,
+            "approved": bool(self.approved),
+            "criteria_total": self.criteria_total,
+            "criteria_passed": self.criteria_passed,
+            "criteria_failed": self.criteria_failed,
+            "half_done_detected": bool(self.half_done_detected),
+            "tokens_used": int(self.tokens_used),
+            "duration_s": round(float(self.duration_s), 6),
+            "summary": self.summary,
+            "results": [r.to_dict() for r in self.results],
+        }
+
+
+@dataclass
+class FailurePacket:
+    """Structured rejection packet sent from checker back to maker."""
+
+    loop_id: str
+    iteration: int
+    failed_criteria: list[dict[str, str]]
+    passed_criteria_ids: list[str]
+    half_done_detected: bool
+    remaining_iterations: int
+    remaining_tokens: int
+    remaining_seconds: float
+    must_not_weaken_criteria: bool = True
+    packet_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.packet_sha256:
+            body = {
+                "loop_id": self.loop_id,
+                "iteration": self.iteration,
+                "failed_criteria": self.failed_criteria,
+                "passed_criteria_ids": self.passed_criteria_ids,
+                "half_done_detected": self.half_done_detected,
+                "remaining_iterations": self.remaining_iterations,
+                "remaining_tokens": self.remaining_tokens,
+                "remaining_seconds": round(self.remaining_seconds, 3),
+                "must_not_weaken_criteria": self.must_not_weaken_criteria,
+            }
+            self.packet_sha256 = _sha256_json(body)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "loop_id": self.loop_id,
+            "iteration": self.iteration,
+            "failed_criteria": list(self.failed_criteria),
+            "passed_criteria_ids": list(self.passed_criteria_ids),
+            "half_done_detected": bool(self.half_done_detected),
+            "remaining_iterations": int(self.remaining_iterations),
+            "remaining_tokens": int(self.remaining_tokens),
+            "remaining_seconds": round(float(self.remaining_seconds), 3),
+            "must_not_weaken_criteria": bool(self.must_not_weaken_criteria),
+            "packet_sha256": self.packet_sha256,
+        }
+
+
+MakerCallable = Callable[[LoopSpec, int, FailurePacket | None], MakerAttempt]
+CheckerCallable = Callable[[LoopSpec, MakerAttempt], CheckerVerdict]
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Criterion Evaluators (Cold Independent Checker)
+# ---------------------------------------------------------------------------
+
+
+def _select_artifact_text(attempt: MakerAttempt, artifact_name: str) -> str:
+    if artifact_name:
+        return attempt.artifacts.get(artifact_name, "")
+    return "\n\n".join(
+        f"### {name}\n{content}"
+        for name, content in sorted(attempt.artifacts.items())
+    )
+
+
+def _check_python_hygiene(code: str) -> list[str]:
+    """Detect silent except/pass handlers and shipped TODO/FIXME comments."""
+    issues: list[str] = []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return [f"syntax error at line {exc.lineno}: {exc.msg}"]
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler):
+            if node.type is None:
+                issues.append(f"line {node.lineno}: bare 'except:' handler is forbidden")
+            if len(node.body) == 1:
+                stmt = node.body[0]
+                if isinstance(stmt, (ast.Pass, ast.Continue)):
+                    issues.append(f"line {node.lineno}: silent except/pass swallows errors")
+                elif (
+                    isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Constant)
+                    and stmt.value.value is Ellipsis
+                ):
+                    issues.append(f"line {node.lineno}: silent except/... swallows errors")
+
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
+        for tok in tokens:
+            if tok.type == tokenize.COMMENT and _TODO_COMMENT_RE.search(tok.string):
+                issues.append(
+                    f"line {tok.start[0]}: unfinished placeholder comment ({tok.string.strip()})"
+                )
+    except tokenize.TokenError as exc:
+        issues.append(f"tokenize error: {exc}")
+
+    return issues
+
+
+def _count_python_assertions(code: str) -> tuple[int, str]:
+    """Count real assert statements and unittest self.assert* calls."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return 0, f"syntax error at line {exc.lineno}: {exc.msg}"
+
+    count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            count += 1
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr.startswith("assert"):
+                count += 1
+    return count, ""
+
+
+def _evaluate_single_criterion(
+    criterion: Criterion,
+    attempt: MakerAttempt,
+) -> CriterionResult:
+    start = time.perf_counter()
+    passed = False
+    evidence = ""
+    failure_reason = ""
+
+    if criterion.kind == "callable":
+        if criterion.verifier is None:
+            passed = False
+            failure_reason = "callable criterion missing verifier"
+            evidence = failure_reason
+        else:
+            try:
+                ok, ev, reason = criterion.verifier(attempt)
+                passed = bool(ok)
+                evidence = str(ev)
+                failure_reason = "" if passed else (str(reason) or str(ev) or "criterion failed")
+            except Exception as exc:
+                passed = False
+                failure_reason = f"verifier raised {type(exc).__name__}: {exc}"
+                evidence = failure_reason
+
+    elif criterion.kind == "contains":
+        text = _select_artifact_text(attempt, criterion.artifact)
+        passed = criterion.target in text
+        evidence = f"substring {criterion.target!r} {'found' if passed else 'missing'} in {criterion.artifact or 'artifacts'}"
+        if not passed:
+            failure_reason = f"expected substring {criterion.target!r} not found"
+
+    elif criterion.kind == "not_contains":
+        text = _select_artifact_text(attempt, criterion.artifact)
+        passed = criterion.target not in text
+        evidence = f"forbidden substring {criterion.target!r} {'absent' if passed else 'present'}"
+        if not passed:
+            failure_reason = f"forbidden substring {criterion.target!r} found in output"
+
+    elif criterion.kind == "regex":
+        text = _select_artifact_text(attempt, criterion.artifact)
+        m = re.search(criterion.target, text, flags=re.MULTILINE)
+        passed = m is not None
+        evidence = f"regex {criterion.target!r} {'matched' if passed else 'did not match'}"
+        if not passed:
+            failure_reason = f"required pattern {criterion.target!r} not matched"
+
+    elif criterion.kind == "not_regex":
+        text = _select_artifact_text(attempt, criterion.artifact)
+        m = re.search(criterion.target, text, flags=re.MULTILINE)
+        passed = m is None
+        evidence = f"forbidden regex {criterion.target!r} {'absent' if passed else f'matched {m.group(0)!r}'}"
+        if not passed:
+            failure_reason = f"forbidden pattern {criterion.target!r} matched"
+
+    elif criterion.kind == "min_assertions":
+        code = _select_artifact_text(attempt, criterion.artifact)
+        count, err = _count_python_assertions(code)
+        if err:
+            passed = False
+            failure_reason = err
+            evidence = err
+        else:
+            passed = count >= criterion.min_count
+            evidence = f"counted {count} assertion(s) (required >= {criterion.min_count})"
+            if not passed:
+                failure_reason = (
+                    f"insufficient assertions: found {count}, required >= {criterion.min_count}"
+                )
+
+    elif criterion.kind == "ban_hygiene":
+        py_files = (
+            {criterion.artifact: attempt.artifacts.get(criterion.artifact, "")}
+            if criterion.artifact
+            else {k: v for k, v in sorted(attempt.artifacts.items()) if k.endswith(".py")}
+        )
+        all_issues: list[str] = []
+        if not py_files:
+            all_issues.append("no Python artifacts produced to audit")
+        for fname, src in py_files.items():
+            for iss in _check_python_hygiene(src):
+                all_issues.append(f"{fname}: {iss}")
+        passed = len(all_issues) == 0
+        if passed:
+            evidence = f"hygiene audit passed across {len(py_files)} file(s) (0 silent excepts, 0 placeholder comments)"
+        else:
+            failure_reason = "; ".join(all_issues)
+            evidence = f"hygiene violations ({len(all_issues)}): {failure_reason}"
+
+    elif criterion.kind == "python_exec":
+        ns: dict[str, Any] = {}
+        try:
+            if criterion.artifact:
+                src = attempt.artifacts.get(criterion.artifact, "")
+                if not src.strip():
+                    raise ValueError(f"missing artifact '{criterion.artifact}'")
+                exec(compile(src, criterion.artifact, "exec"), ns, ns)
+            else:
+                for fname, src in sorted(attempt.artifacts.items()):
+                    if fname.endswith(".py"):
+                        exec(compile(src, fname, "exec"), ns, ns)
+            exec(compile(criterion.target, f"<criterion:{criterion.id}>", "exec"), ns, ns)
+            passed = True
+            evidence = f"python_exec criterion '{criterion.id}' assertions passed"
+        except Exception as exc:
+            passed = False
+            failure_reason = f"{type(exc).__name__}: {exc}"
+            evidence = f"python_exec failed: {failure_reason}"
+
+    elif criterion.kind == "command":
+        from .runners import sanitized_env
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for fname, content in attempt.artifacts.items():
+                rel = Path(fname)
+                if rel.is_absolute() or ".." in rel.parts:
+                    continue
+                target_path = root / rel
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.write_text(content, encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    criterion.target,
+                    shell=True,
+                    cwd=str(root),
+                    env=sanitized_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                passed = proc.returncode == 0
+                out = (proc.stdout + proc.stderr).strip()[-600:]
+                evidence = f"exit={proc.returncode} {out}".strip()
+                if not passed:
+                    failure_reason = f"command exited {proc.returncode}: {out or 'no output'}"
+            except subprocess.TimeoutExpired:
+                passed = False
+                failure_reason = "verification command timed out after 30s"
+                evidence = failure_reason
+
+    else:
+        passed = False
+        failure_reason = f"unsupported criterion kind '{criterion.kind}'"
+        evidence = failure_reason
+
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    ev_hash = _sha256_text(f"{criterion.id}:{passed}:{evidence}")
+    return CriterionResult(
+        criterion_id=criterion.id,
+        description=criterion.description,
+        passed=passed,
+        evidence=evidence,
+        evidence_sha256=ev_hash,
+        failure_reason=failure_reason,
+        remediation="" if passed else (criterion.remediation or f"Satisfy criterion '{criterion.id}': {criterion.description}"),
+        file_globs=list(criterion.file_globs),
+        duration_ms=elapsed_ms,
+    )
+
+
+def default_checker(spec: LoopSpec, attempt: MakerAttempt) -> CheckerVerdict:
+    """Cold independent checker: verifies every completion criterion deterministically.
+
+    Never reads ``attempt.notes`` and never trusts ``attempt.claims_done``.
+    """
+    start = time.perf_counter()
+    clean_attempt = attempt.checker_view()
+    results = [
+        _evaluate_single_criterion(criterion, clean_attempt)
+        for criterion in spec.completion_criteria.criteria
+    ]
+    total = len(results)
+    passed_count = sum(1 for r in results if r.passed)
+    failed_count = total - passed_count
+    all_hashed = all(len(r.evidence_sha256) == 64 for r in results)
+
+    approved = iteration_is_approved(
+        criteria_total=total,
+        criteria_passed=passed_count,
+        criteria_failed=failed_count,
+        checker_distinct=spec.checker_is_distinct(),
+        evidence_hashed=all_hashed,
+    )
+    half_done = (not approved) and (attempt.claims_done or passed_count > 0)
+    duration_s = time.perf_counter() - start
+    # Deterministic zero-token accounting when running offline verifiers
+    checker_tokens = max(0, sum(len(r.evidence) // 4 for r in results))
+
+    if approved:
+        summary = f"APPROVED: {passed_count}/{total} completion criteria verified."
+    else:
+        failed_ids = ", ".join(r.criterion_id for r in results if not r.passed)
+        tag = "HALF-DONE REJECTED" if half_done else "REJECTED"
+        summary = f"{tag}: {passed_count}/{total} passed; failing=[{failed_ids}]"
+
+    return CheckerVerdict(
+        iteration=attempt.iteration,
+        approved=approved,
+        criteria_total=total,
+        criteria_passed=passed_count,
+        criteria_failed=failed_count,
+        results=results,
+        half_done_detected=half_done,
+        tokens_used=checker_tokens,
+        duration_s=duration_s,
+        summary=summary,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hash-Chained Loop Receipts & Offline Verification
+# ---------------------------------------------------------------------------
+
+
+def build_chain_link(
+    *,
+    iteration: int,
+    prev_hash: str,
+    attempt: MakerAttempt,
+    verdict: CheckerVerdict,
+    failure_packet: FailurePacket | None,
+    tokens_used_cumulative: int,
+    elapsed_s_cumulative: float,
+) -> dict[str, Any]:
+    """Construct one immutable hash-chain link for a completed iteration."""
+    payload = {
+        "iteration": iteration,
+        "artifact_sha256": attempt.artifact_sha256(),
+        "maker_claims_done": bool(attempt.claims_done),
+        "criteria_total": verdict.criteria_total,
+        "criteria_passed": verdict.criteria_passed,
+        "criteria_failed": verdict.criteria_failed,
+        "approved": bool(verdict.approved),
+        "half_done_detected": bool(verdict.half_done_detected),
+        "evidence_digests": {r.criterion_id: r.evidence_sha256 for r in verdict.results},
+        "failure_packet_sha256": failure_packet.packet_sha256 if failure_packet else "",
+        "tokens_used_cumulative": int(tokens_used_cumulative),
+        "elapsed_s_cumulative": round(float(elapsed_s_cumulative), 6),
+    }
+    payload_sha256 = _sha256_json(payload)
+    entry_hash = _chain_entry_hash(prev_hash, payload_sha256)
+    return {
+        "iteration": iteration,
+        "prev_hash": prev_hash,
+        "payload": payload,
+        "payload_sha256": payload_sha256,
+        "entry_hash": entry_hash,
+    }
+
+
+def verify_hash_chain(chain: list[dict[str, Any]], expected_head: str) -> tuple[bool, list[str]]:
+    """Verify every link in an iteration hash chain from genesis to head."""
+    errors: list[str] = []
+    prev = CHAIN_GENESIS
+
+    if not chain:
+        if not hmac.compare_digest(expected_head, CHAIN_GENESIS):
+            errors.append(
+                f"empty chain must have chain_head == genesis ({CHAIN_GENESIS[:12]}...), got {expected_head[:12]}..."
+            )
+        return len(errors) == 0, errors
+
+    for idx, link in enumerate(chain, start=1):
+        if not isinstance(link, dict):
+            errors.append(f"chain[{idx}]: link is not a JSON object")
+            continue
+        if int(link.get("iteration", -1)) != idx:
+            errors.append(f"chain[{idx}]: expected iteration={idx}, got {link.get('iteration')}")
+        link_prev = str(link.get("prev_hash", ""))
+        if not hmac.compare_digest(link_prev, prev):
+            errors.append(f"chain[{idx}]: prev_hash mismatch (broken chain link)")
+        payload = link.get("payload")
+        if not isinstance(payload, dict):
+            errors.append(f"chain[{idx}]: missing payload dict")
+            continue
+        expected_payload_hash = _sha256_json(payload)
+        recorded_payload_hash = str(link.get("payload_sha256", ""))
+        if not hmac.compare_digest(recorded_payload_hash, expected_payload_hash):
+            errors.append(f"chain[{idx}]: payload_sha256 mismatch (iteration payload tampered)")
+        expected_entry_hash = _chain_entry_hash(link_prev, expected_payload_hash)
+        recorded_entry_hash = str(link.get("entry_hash", ""))
+        if not hmac.compare_digest(recorded_entry_hash, expected_entry_hash):
+            errors.append(f"chain[{idx}]: entry_hash mismatch")
+        prev = recorded_entry_hash
+
+    if not hmac.compare_digest(prev, str(expected_head)):
+        errors.append("chain_head does not match final chain link entry_hash")
+
+    return len(errors) == 0, errors
+
+
+def build_loop_receipt(
+    *,
+    spec: LoopSpec,
+    status: str,
+    verdict: str,
+    done: bool,
+    criteria_total: int,
+    criteria_passed: int,
+    criteria_failed: int,
+    checker_approved: bool,
+    budget_exhausted: bool,
+    tokens_used: int,
+    elapsed_s: float,
+    iterations_used: int,
+    chain: list[dict[str, Any]],
+    hmac_key: str | None = None,
+) -> dict[str, Any]:
+    """Build a canonical offline-verifiable LoopReceipt binding the hash chain."""
+    chain_head = chain[-1]["entry_hash"] if chain else CHAIN_GENESIS
+    all_verified = (
+        criteria_total > 0
+        and criteria_passed == criteria_total
+        and criteria_failed == 0
+        and bool(checker_approved)
+    )
+    payload = {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "kind": "rattle-loops",
+        "generated_at": utc_now_iso(),
+        "loop_id": spec.loop_id,
+        "goal": spec.goal,
+        "spec_sha256": spec.spec_sha256(),
+        "contract_sha256": spec.completion_criteria.contract_sha256(),
+        "maker": spec.maker.name,
+        "checker": spec.checker.name,
+        "status": status,
+        "verdict": verdict,
+        "done": bool(done),
+        "criteria_total": int(criteria_total),
+        "criteria_passed": int(criteria_passed),
+        "criteria_failed": int(criteria_failed),
+        "all_criteria_verified": bool(all_verified),
+        "checker_approved": bool(checker_approved),
+        "budget_exhausted": bool(budget_exhausted),
+        "tokens_used": int(tokens_used),
+        "max_tokens": int(spec.budget.max_tokens),
+        "elapsed_s": round(float(elapsed_s), 6),
+        "max_seconds": float(spec.budget.max_seconds),
+        "iterations_used": int(iterations_used),
+        "max_iterations": int(spec.budget.max_iterations),
+        "chain_genesis": CHAIN_GENESIS,
+        "chain_head": chain_head,
+        "chain_length": len(chain),
+        "chain": chain,
+    }
+    payload_sha256 = _sha256_json(payload)
+    key = _resolve_hmac_key(hmac_key)
+    sig = (
+        hmac.new(key.encode("utf-8"), _canonical_json_bytes(payload), hashlib.sha256).hexdigest()
+        if key
+        else ""
+    )
+    return {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "kind": "rattle-loops",
+        "payload": payload,
+        "payload_sha256": payload_sha256,
+        "hmac_sha256": sig,
+    }
+
+
+def verify_loop_receipt(
+    receipt: dict[str, Any],
+    *,
+    key: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify a LoopReceipt's digest, optional HMAC, hash chain, and done-invariant."""
+    errors: list[str] = []
+    if not isinstance(receipt, dict):
+        return False, ["receipt must be a JSON object"]
+
+    if receipt.get("kind") != "rattle-loops":
+        errors.append(f"unexpected receipt kind: {receipt.get('kind')!r}")
+
+    payload = receipt.get("payload")
+    if not isinstance(payload, dict):
+        return False, errors + ["receipt missing payload object"]
+
+    expected_sha = _sha256_json(payload)
+    recorded_sha = str(receipt.get("payload_sha256", ""))
+    if not hmac.compare_digest(recorded_sha, expected_sha):
+        errors.append("receipt payload_sha256 mismatch (tampered payload)")
+
+    secret = _resolve_hmac_key(key)
+    recorded_hmac = str(receipt.get("hmac_sha256", ""))
+    if secret:
+        expected_hmac = hmac.new(
+            secret.encode("utf-8"),
+            _canonical_json_bytes(payload),
+            hashlib.sha256,
+        ).hexdigest()
+        if not recorded_hmac or not hmac.compare_digest(recorded_hmac, expected_hmac):
+            errors.append("receipt hmac_sha256 signature verification failed")
+    elif recorded_hmac and key is not None:
+        errors.append("receipt contains hmac_sha256 but empty key was supplied")
+
+    if payload.get("chain_genesis") != CHAIN_GENESIS:
+        errors.append("receipt chain_genesis is not 64 zero hex digits")
+
+    chain = payload.get("chain")
+    if not isinstance(chain, list):
+        errors.append("receipt missing chain list")
+        chain_ok = False
+    else:
+        if int(payload.get("chain_length", -1)) != len(chain):
+            errors.append(
+                f"chain_length mismatch: recorded {payload.get('chain_length')} vs actual {len(chain)}"
+            )
+        chain_ok, chain_errs = verify_hash_chain(chain, str(payload.get("chain_head", "")))
+        errors.extend(chain_errs)
+
+    # Enforce Rattle contract invariant: done implies criteria verified & approved
+    done_flag = bool(payload.get("done"))
+    verdict = str(payload.get("verdict", ""))
+    status = str(payload.get("status", ""))
+    claims_done = done_flag or verdict == "win" or status == "done"
+
+    if claims_done:
+        ct = int(payload.get("criteria_total", 0))
+        cp = int(payload.get("criteria_passed", 0))
+        cf = int(payload.get("criteria_failed", 0))
+        approved = bool(payload.get("checker_approved"))
+        iters = int(payload.get("iterations_used", 0))
+        max_iters = int(payload.get("max_iterations", 0))
+        exhausted = bool(payload.get("budget_exhausted"))
+
+        if not loop_is_done(
+            criteria_total=ct,
+            criteria_passed=cp,
+            criteria_failed=cf,
+            checker_approved=approved,
+            iterations_used=iters,
+            max_iterations=max_iters,
+            budget_exhausted=exhausted,
+            chain_verified=chain_ok,
+            receipt_verified=True,
+        ):
+            errors.append(
+                "contract violation: receipt claims done/win without 100% verified criteria, approval, and valid budget/chain"
+            )
+        if not bool(payload.get("all_criteria_verified")):
+            errors.append("contract violation: done receipt has all_criteria_verified=False")
+        if isinstance(chain, list) and chain:
+            last_p = chain[-1].get("payload") or {}
+            if not last_p.get("approved") or int(last_p.get("criteria_passed", -1)) != ct or int(last_p.get("criteria_failed", -1)) != 0:
+                errors.append("contract violation: final hash-chain link is not checker-approved with 100% criteria passed")
+        else:
+            errors.append("contract violation: done receipt cannot have empty hash chain")
+
+    return len(errors) == 0, errors
+
+
+# ---------------------------------------------------------------------------
+# Heal Integration (Failed Loop Lessons -> .factory/memory.jsonl & steering)
+# ---------------------------------------------------------------------------
+
+
+def record_loop_heal_lessons(
+    repo: Path,
+    loop_result: dict[str, Any],
+) -> dict[str, Any]:
+    """Record lessons from rejected loop iterations and exhausted loops into the heal lane."""
+    from .learning import add_steering_item, classify_failure
+    from .ledger import FactoryLedger
+
+    root = Path(repo).resolve()
+    ledger = FactoryLedger(root / ".factory")
+    recorded: list[dict[str, Any]] = []
+    steering_added = False
+
+    loop_id = str(loop_result.get("loop_id", "LOOP"))
+    for it in loop_result.get("iterations") or []:
+        verdict = it.get("checker_verdict") or {}
+        if verdict.get("approved"):
+            continue
+        for res in verdict.get("results") or []:
+            if res.get("passed"):
+                continue
+            cid = str(res.get("criterion_id", "criterion"))
+            reason = str(res.get("failure_reason") or res.get("evidence") or "criterion failed")
+            remediation = str(res.get("remediation") or f"Satisfy criterion {cid}")
+            globs = list(res.get("file_globs") or ["*"])
+            sig = f"loop criterion {cid} failed: {reason}"
+            classified = classify_failure(f"{cid} {reason} {remediation}")
+            lesson_text = (
+                f"Loop {loop_id} criterion '{cid}' rejected: {reason}. "
+                f"Remediation: {remediation}"
+            )
+            lesson = ledger.record_lesson(
+                signature=sig,
+                file_globs=globs,
+                lesson_text=lesson_text,
+                category=classified["category"],
+                fix_guidance=remediation,
+            )
+            recorded.append({
+                "lesson_id": lesson.id,
+                "criterion_id": cid,
+                "hit_count": lesson.hit_count,
+                "category": classified["category"],
+                "heal_action": classified["heal_action"],
+                "auto_apply": classified["auto_apply"],
+                "needs_human": classified["needs_human"],
+            })
+
+    if not loop_result.get("done"):
+        status = str(loop_result.get("status", "incomplete"))
+        goal = str(loop_result.get("goal", ""))
+        sig = f"loop exhausted {status}: {goal[:80]}"
+        lesson = ledger.record_lesson(
+            signature=sig,
+            file_globs=["*"],
+            lesson_text=(
+                f"Loop {loop_id} terminated incomplete ({status}) after "
+                f"{loop_result.get('iterations_used', 0)}/{loop_result.get('max_iterations', 0)} iterations; "
+                "never declare done on half work — narrow scope or steer maker."
+            ),
+            category="timeout" if "time" in status else "context" if "token" in status else "test",
+            fix_guidance="Split goal into smaller verifiable steps or inspect failing FailurePacket before retrying.",
+        )
+        recorded.append({
+            "lesson_id": lesson.id,
+            "criterion_id": "LOOP_EXHAUSTED",
+            "hit_count": lesson.hit_count,
+            "category": lesson.category,
+            "heal_action": "queue human steering; never accept half-done work",
+            "auto_apply": False,
+            "needs_human": True,
+        })
+        add_steering_item(
+            root,
+            {
+                "order_id": loop_id,
+                "lesson_id": lesson.id,
+                "category": "loop_exhausted",
+                "status": status,
+                "goal": goal,
+                "decision_needed": (
+                    f"Loop {loop_id} halted ({status}) with "
+                    f"{loop_result.get('criteria_passed', 0)}/{loop_result.get('criteria_total', 0)} criteria passed; "
+                    "steer scope or budget before resuming."
+                ),
+            },
+        )
+        steering_added = True
+
+    return {
+        "repo": str(root),
+        "lessons_recorded": len(recorded),
+        "lessons": recorded,
+        "steering_queued": steering_added,
+        "memory_file": str(root / ".factory" / "memory.jsonl"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Core Maker-Checker Loop Runner
+# ---------------------------------------------------------------------------
+
+
+def run_loop(
+    spec: LoopSpec,
+    maker_fn: MakerCallable,
+    checker_fn: CheckerCallable | None = None,
+    *,
+    repo: Path | None = None,
+    hmac_key: str | None = None,
+) -> dict[str, Any]:
+    """Execute a maker-checker loop until all completion criteria pass or budget expires.
+
+    Guarantees:
+    - Never declares ``done=True`` when any criterion fails, budget is exhausted,
+      or the hash chain / receipt fails verification.
+    - Passes a structured ``FailurePacket`` from checker to maker after every rejection.
+    - Records failed-iteration and exhaustion lessons into the heal lane when ``repo`` is set.
+    """
+    validation_errors = spec.validate()
+    if validation_errors:
+        receipt = build_loop_receipt(
+            spec=spec,
+            status="rejected_invalid_spec",
+            verdict="rejected",
+            done=False,
+            criteria_total=len(spec.completion_criteria.criteria),
+            criteria_passed=0,
+            criteria_failed=len(spec.completion_criteria.criteria),
+            checker_approved=False,
+            budget_exhausted=False,
+            tokens_used=0,
+            elapsed_s=0.0,
+            iterations_used=0,
+            chain=[],
+            hmac_key=hmac_key,
+        )
+        r_ok, r_errs = verify_loop_receipt(receipt, key=hmac_key)
+        return {
+            "loop_id": spec.loop_id,
+            "goal": spec.goal,
+            "status": "rejected_invalid_spec",
+            "verdict": "rejected",
+            "done": False,
+            "validation_errors": validation_errors,
+            "criteria_total": len(spec.completion_criteria.criteria),
+            "criteria_passed": 0,
+            "criteria_failed": len(spec.completion_criteria.criteria),
+            "all_criteria_verified": False,
+            "half_done_rejections": 0,
+            "iterations_used": 0,
+            "max_iterations": spec.budget.max_iterations,
+            "tokens_used": 0,
+            "max_tokens": spec.budget.max_tokens,
+            "elapsed_s": 0.0,
+            "max_seconds": spec.budget.max_seconds,
+            "budget_exhausted": False,
+            "iterations": [],
+            "final_artifacts": {},
+            "receipt": receipt,
+            "receipt_verified": r_ok,
+            "receipt_errors": r_errs,
+            "heal_lessons": None,
+        }
+
+    checker = checker_fn or default_checker
+    loop_start = time.perf_counter()
+    tokens_used = 0
+    chain: list[dict[str, Any]] = []
+    iterations_log: list[dict[str, Any]] = []
+    failure_packet: FailurePacket | None = None
+
+    last_attempt: MakerAttempt | None = None
+    last_verdict: CheckerVerdict | None = None
+    half_done_rejections = 0
+    budget_exhausted = False
+    termination_status = "incomplete_max_iterations"
+
+    for iteration in range(1, spec.budget.max_iterations + 1):
+        elapsed_before = time.perf_counter() - loop_start
+        if tokens_used >= spec.budget.max_tokens:
+            budget_exhausted = True
+            termination_status = "incomplete_token_budget"
+            break
+        if elapsed_before >= spec.budget.max_seconds:
+            budget_exhausted = True
+            termination_status = "incomplete_time_budget"
+            break
+
+        m_start = time.perf_counter()
+        attempt = maker_fn(spec, iteration, failure_packet)
+        if attempt.duration_s <= 0.0:
+            attempt.duration_s = time.perf_counter() - m_start
+        attempt.iteration = iteration
+        last_attempt = attempt
+
+        verdict = checker(spec, attempt)
+        verdict.iteration = iteration
+        last_verdict = verdict
+
+        tokens_used += max(0, int(attempt.tokens_used)) + max(0, int(verdict.tokens_used))
+        elapsed_now = time.perf_counter() - loop_start
+
+        token_over = tokens_used > spec.budget.max_tokens
+        time_over = elapsed_now > spec.budget.max_seconds
+
+        if token_over or time_over:
+            budget_exhausted = True
+            termination_status = (
+                "incomplete_token_budget" if token_over else "incomplete_time_budget"
+            )
+            # Budget ceiling violated: cannot approve completion
+            if verdict.approved:
+                verdict = CheckerVerdict(
+                    iteration=verdict.iteration,
+                    approved=False,
+                    criteria_total=verdict.criteria_total,
+                    criteria_passed=verdict.criteria_passed,
+                    criteria_failed=verdict.criteria_failed,
+                    results=verdict.results,
+                    half_done_detected=False,
+                    tokens_used=verdict.tokens_used,
+                    duration_s=verdict.duration_s,
+                    summary=f"REJECTED (budget exhausted: {termination_status})",
+                )
+                last_verdict = verdict
+
+        if not verdict.approved:
+            if verdict.half_done_detected:
+                half_done_rejections += 1
+            failed_entries = [
+                {
+                    "criterion_id": r.criterion_id,
+                    "description": r.description,
+                    "failure_reason": r.failure_reason,
+                    "remediation": r.remediation,
+                    "evidence": r.evidence,
+                    "evidence_sha256": r.evidence_sha256,
+                }
+                for r in verdict.results
+                if not r.passed
+            ]
+            passed_ids = [r.criterion_id for r in verdict.results if r.passed]
+            failure_packet = FailurePacket(
+                loop_id=spec.loop_id,
+                iteration=iteration,
+                failed_criteria=failed_entries,
+                passed_criteria_ids=passed_ids,
+                half_done_detected=verdict.half_done_detected,
+                remaining_iterations=max(0, spec.budget.max_iterations - iteration),
+                remaining_tokens=max(0, spec.budget.max_tokens - tokens_used),
+                remaining_seconds=max(0.0, spec.budget.max_seconds - elapsed_now),
+            )
+        else:
+            failure_packet = None
+
+        prev_hash = chain[-1]["entry_hash"] if chain else CHAIN_GENESIS
+        link = build_chain_link(
+            iteration=iteration,
+            prev_hash=prev_hash,
+            attempt=attempt,
+            verdict=verdict,
+            failure_packet=failure_packet,
+            tokens_used_cumulative=tokens_used,
+            elapsed_s_cumulative=elapsed_now,
+        )
+        chain.append(link)
+        iterations_log.append({
+            "iteration": iteration,
+            "maker_attempt": attempt.to_public_dict(),
+            "checker_verdict": verdict.to_dict(),
+            "failure_packet": failure_packet.to_dict() if failure_packet else None,
+            "chain_link": {
+                "prev_hash": link["prev_hash"],
+                "payload_sha256": link["payload_sha256"],
+                "entry_hash": link["entry_hash"],
+            },
+        })
+
+        if verdict.approved and not budget_exhausted:
+            termination_status = "done"
+            break
+        if budget_exhausted:
+            break
+
+    elapsed_total = time.perf_counter() - loop_start
+    iterations_used = len(chain)
+    criteria_total = len(spec.completion_criteria.criteria)
+    criteria_passed = last_verdict.criteria_passed if last_verdict else 0
+    criteria_failed = last_verdict.criteria_failed if last_verdict else criteria_total
+    checker_approved = bool(last_verdict.approved) if last_verdict else False
+
+    chain_head = chain[-1]["entry_hash"] if chain else CHAIN_GENESIS
+    chain_ok, chain_errs = verify_hash_chain(chain, chain_head)
+
+    provisional_done = loop_is_done(
+        criteria_total=criteria_total,
+        criteria_passed=criteria_passed,
+        criteria_failed=criteria_failed,
+        checker_approved=checker_approved,
+        iterations_used=iterations_used,
+        max_iterations=spec.budget.max_iterations,
+        budget_exhausted=budget_exhausted,
+        chain_verified=chain_ok,
+        receipt_verified=True,
+    )
+    final_status = "done" if provisional_done else termination_status
+    final_verdict = "win" if provisional_done else "rejected"
+
+    receipt = build_loop_receipt(
+        spec=spec,
+        status=final_status,
+        verdict=final_verdict,
+        done=provisional_done,
+        criteria_total=criteria_total,
+        criteria_passed=criteria_passed,
+        criteria_failed=criteria_failed,
+        checker_approved=checker_approved,
+        budget_exhausted=budget_exhausted,
+        tokens_used=tokens_used,
+        elapsed_s=elapsed_total,
+        iterations_used=iterations_used,
+        chain=chain,
+        hmac_key=hmac_key,
+    )
+    receipt_ok, receipt_errs = verify_loop_receipt(receipt, key=hmac_key)
+
+    final_done = loop_is_done(
+        criteria_total=criteria_total,
+        criteria_passed=criteria_passed,
+        criteria_failed=criteria_failed,
+        checker_approved=checker_approved,
+        iterations_used=iterations_used,
+        max_iterations=spec.budget.max_iterations,
+        budget_exhausted=budget_exhausted,
+        chain_verified=chain_ok,
+        receipt_verified=receipt_ok,
+    )
+    if not final_done:
+        final_verdict = "rejected"
+        if final_status == "done":
+            final_status = "rejected_receipt_verification"
+
+    result: dict[str, Any] = {
+        "loop_id": spec.loop_id,
+        "goal": spec.goal,
+        "maker": spec.maker.to_dict(),
+        "checker": spec.checker.to_dict(),
+        "status": final_status,
+        "verdict": final_verdict,
+        "done": final_done,
+        "criteria_total": criteria_total,
+        "criteria_passed": criteria_passed,
+        "criteria_failed": criteria_failed,
+        "all_criteria_verified": bool(
+            criteria_total > 0 and criteria_passed == criteria_total and criteria_failed == 0 and checker_approved
+        ),
+        "half_done_rejections": half_done_rejections,
+        "iterations_used": iterations_used,
+        "max_iterations": spec.budget.max_iterations,
+        "tokens_used": tokens_used,
+        "max_tokens": spec.budget.max_tokens,
+        "elapsed_s": round(elapsed_total, 6),
+        "max_seconds": spec.budget.max_seconds,
+        "budget_exhausted": budget_exhausted,
+        "chain_verified": chain_ok,
+        "chain_errors": chain_errs,
+        "chain_head": chain_head,
+        "chain_length": len(chain),
+        "iterations": iterations_log,
+        "final_artifacts": dict(last_attempt.artifacts) if last_attempt else {},
+        "receipt": receipt,
+        "receipt_verified": receipt_ok,
+        "receipt_errors": receipt_errs,
+        "heal_lessons": None,
+    }
+
+    if repo is not None and spec.record_heal_lessons:
+        result["heal_lessons"] = record_loop_heal_lessons(repo, result)
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Declarative JSON Loop Spec Runner (sf loops run <spec.json>)
+# ---------------------------------------------------------------------------
+
+
+def run_loop_from_spec_file(
+    spec_path: Path,
+    *,
+    repo: Path | None = None,
+    hmac_key: str | None = None,
+) -> dict[str, Any]:
+    """Load a JSON loop spec (with optional scripted ``attempts``) and execute it."""
+    raw = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    spec = LoopSpec.from_dict(raw)
+    scripted_attempts = list(raw.get("attempts") or [])
+
+    def _scripted_maker(
+        _spec: LoopSpec,
+        iteration: int,
+        _failure_packet: FailurePacket | None,
+    ) -> MakerAttempt:
+        if not scripted_attempts:
+            return MakerAttempt(
+                iteration=iteration,
+                summary="empty maker attempt (no scripted attempts supplied)",
+                artifacts={},
+                claims_done=False,
+                tokens_used=50,
+            )
+        idx = min(iteration - 1, len(scripted_attempts) - 1)
+        item = scripted_attempts[idx]
+        return MakerAttempt(
+            iteration=iteration,
+            summary=str(item.get("summary", f"attempt {iteration}")),
+            artifacts={str(k): str(v) for k, v in (item.get("artifacts") or {}).items()},
+            claims_done=bool(item.get("claims_done", False)),
+            tokens_used=int(item.get("tokens_used", 100)),
+            notes=str(item.get("notes", "")),
+        )
+
+    return run_loop(spec, _scripted_maker, repo=repo, hmac_key=hmac_key)
+
+
+# ---------------------------------------------------------------------------
+# Bundled Demo: Half-Done Attempt Rejected by Checker, Then Completed
+# ---------------------------------------------------------------------------
+
+
+_DEMO_ATTEMPT_1_HALF_DONE = """\
+def calculate_invoice(items, tax_rate=0.0):
+    # TODO: handle negative values and penny rounding later
+    subtotal = sum(price * qty for price, qty in items)
+    discount = subtotal * 0.10 if subtotal >= 100 else 0.0
+    total = (subtotal - discount) * (1.0 + tax_rate)
+    return {
+        "subtotal": round(subtotal, 2),
+        "discount": round(discount, 2),
+        "total": round(total, 2),
+    }
+"""
+
+_DEMO_TEST_1_HALF_DONE = """\
+def run_tests():
+    res = calculate_invoice([(25.0, 2)], tax_rate=0.0)
+    assert res["total"] == 50.0
+"""
+
+_DEMO_ATTEMPT_2_PARTIAL_FIX = """\
+from decimal import Decimal, ROUND_HALF_UP
+
+_CENT = Decimal("0.01")
+
+
+def _money(val):
+    return float(Decimal(str(val)).quantize(_CENT, rounding=ROUND_HALF_UP))
+
+
+def calculate_invoice(items, tax_rate=0.0):
+    if tax_rate < 0 or tax_rate > 1:
+        raise ValueError("tax_rate must be between 0 and 1")
+    subtotal = Decimal("0")
+    for price, qty in items:
+        if price < 0 or qty < 0:
+            raise ValueError("price and qty must be non-negative")
+        subtotal += Decimal(str(price)) * Decimal(str(qty))
+    try:
+        discount = subtotal * Decimal("0.10") if subtotal >= Decimal("100") else Decimal("0")
+    except Exception:
+        pass
+    taxable = subtotal - discount
+    tax = taxable * Decimal(str(tax_rate))
+    total = taxable + tax
+    return {
+        "subtotal": _money(subtotal),
+        "discount": _money(discount),
+        "total": _money(total),
+    }
+"""
+
+_DEMO_ATTEMPT_3_COMPLETE = """\
+from decimal import Decimal, ROUND_HALF_UP
+
+_CENT = Decimal("0.01")
+
+
+def _money(val):
+    return float(Decimal(str(val)).quantize(_CENT, rounding=ROUND_HALF_UP))
+
+
+def calculate_invoice(items, tax_rate=0.0):
+    if tax_rate < 0 or tax_rate > 1:
+        raise ValueError("tax_rate must be between 0 and 1")
+    subtotal = Decimal("0")
+    for price, qty in items:
+        if price < 0 or qty < 0:
+            raise ValueError("price and qty must be non-negative")
+        subtotal += Decimal(str(price)) * Decimal(str(qty))
+    discount = subtotal * Decimal("0.10") if subtotal >= Decimal("100") else Decimal("0")
+    taxable = subtotal - discount
+    tax = taxable * Decimal(str(tax_rate))
+    total = taxable + tax
+    return {
+        "subtotal": _money(subtotal),
+        "discount": _money(discount),
+        "total": _money(total),
+    }
+"""
+
+_DEMO_TEST_COMPLETE = """\
+def run_tests():
+    # Happy path without discount
+    r1 = calculate_invoice([(25.0, 2)], tax_rate=0.10)
+    assert r1["subtotal"] == 50.0
+    assert r1["discount"] == 0.0
+    assert r1["total"] == 55.0
+
+    # Tiered discount (>= 100 gets 10% off)
+    r2 = calculate_invoice([(60.0, 2)], tax_rate=0.05)
+    assert r2["discount"] == 12.0
+    assert r2["total"] == 113.4
+
+    # Exact half-up penny rounding (no binary float drift)
+    r3 = calculate_invoice([(1.005, 1)], tax_rate=0.0)
+    assert r3["total"] == 1.01
+    r4 = calculate_invoice([(2.675, 1)], tax_rate=0.0)
+    assert r4["total"] == 2.68
+
+    # Negative inputs rejected explicitly
+    for bad_items, bad_rate in (([(-5.0, 1)], 0.0), ([(5.0, -1)], 0.0), ([(5.0, 1)], -0.1)):
+        raised = False
+        try:
+            calculate_invoice(bad_items, tax_rate=bad_rate)
+        except ValueError:
+            raised = True
+        assert raised
+"""
+
+
+def _build_demo_spec(
+    *,
+    loop_id: str = "LOOP-DEMO-01",
+    max_iterations: int = 5,
+    max_tokens: int = 12_000,
+    max_seconds: float = 30.0,
+) -> LoopSpec:
+    criteria = CompletionCriteriaContract(
+        contract_id="invoice-pricing-v1",
+        summary="Invoice pricing calculator must satisfy math, validation, half-up rounding, ban hygiene, and test assertions.",
+        criteria=[
+            Criterion(
+                id="C1_core_pricing",
+                description="Subtotal, 10% tier discount (>=100), and tax compute accurately",
+                kind="python_exec",
+                artifact="invoice_pricing.py",
+                target=(
+                    "r1 = calculate_invoice([(25.0, 2)], tax_rate=0.10)\n"
+                    "assert r1['subtotal'] == 50.0 and r1['discount'] == 0.0 and r1['total'] == 55.0\n"
+                    "r2 = calculate_invoice([(60.0, 2)], tax_rate=0.05)\n"
+                    "assert r2['discount'] == 12.0 and r2['total'] == 113.4\n"
+                ),
+                remediation="Compute subtotal, apply 10% discount when subtotal >= 100, then apply tax_rate.",
+                file_globs=["invoice_pricing.py"],
+            ),
+            Criterion(
+                id="C2_negative_guard",
+                description="Negative price, quantity, or tax_rate raises ValueError",
+                kind="python_exec",
+                artifact="invoice_pricing.py",
+                target=(
+                    "for items, rate in (([(-1.0, 1)], 0.0), ([(1.0, -2)], 0.0), ([(1.0, 1)], -0.05)):\n"
+                    "    ok = False\n"
+                    "    try:\n"
+                    "        calculate_invoice(items, tax_rate=rate)\n"
+                    "    except ValueError:\n"
+                    "        ok = True\n"
+                    "    assert ok, f'expected ValueError for {items}, {rate}'\n"
+                ),
+                remediation="Validate price >= 0, qty >= 0, and 0 <= tax_rate <= 1 and raise ValueError on invalid inputs.",
+                file_globs=["invoice_pricing.py"],
+            ),
+            Criterion(
+                id="C3_exact_rounding",
+                description="Exact half-up penny rounding with zero binary float drift on 1.005 and 2.675",
+                kind="python_exec",
+                artifact="invoice_pricing.py",
+                target=(
+                    "assert calculate_invoice([(1.005, 1)], tax_rate=0.0)['total'] == 1.01\n"
+                    "assert calculate_invoice([(2.675, 1)], tax_rate=0.0)['total'] == 2.68\n"
+                ),
+                remediation="Use decimal.Decimal with ROUND_HALF_UP quantization to Decimal('0.01') instead of binary float round().",
+                file_globs=["invoice_pricing.py"],
+            ),
+            Criterion(
+                id="C4_ban_hygiene",
+                description="Zero silent except/pass handlers and zero unfinished TODO/FIXME comments",
+                kind="ban_hygiene",
+                remediation="Remove placeholder comments and silent except/pass blocks; handle errors explicitly.",
+                file_globs=["invoice_pricing.py", "test_invoice_pricing.py"],
+            ),
+            Criterion(
+                id="C5_tests_and_assertions",
+                description="Unit test suite executes cleanly with at least 6 assertions",
+                kind="callable",
+                remediation="Add comprehensive unit tests with >= 6 assertions covering math, rounding, and negative-input errors.",
+                file_globs=["test_invoice_pricing.py"],
+                verifier=_verify_demo_tests,
+            ),
+        ],
+    )
+    return LoopSpec(
+        loop_id=loop_id,
+        goal="Implement and verify a hardened invoice pricing calculator with input validation, exact penny rounding, zero ban violations, and tests.",
+        maker=AgentConfig(
+            name="helium-maker",
+            role="maker",
+            model_tier="helium",
+            instructions="Produce invoice_pricing.py and test_invoice_pricing.py satisfying every completion criterion.",
+        ),
+        checker=AgentConfig(
+            name="neon-checker",
+            role="checker",
+            model_tier="neon",
+            instructions="Independently verify every criterion; reject half-done work with a FailurePacket.",
+        ),
+        completion_criteria=criteria,
+        budget=LoopBudget(
+            max_iterations=max_iterations,
+            max_tokens=max_tokens,
+            max_seconds=max_seconds,
+        ),
+    )
+
+
+def _verify_demo_tests(attempt: MakerAttempt) -> tuple[bool, str, str]:
+    impl = attempt.artifacts.get("invoice_pricing.py", "")
+    tests = attempt.artifacts.get("test_invoice_pricing.py", "")
+    if not impl.strip() or not tests.strip():
+        return False, "missing invoice_pricing.py or test_invoice_pricing.py", "deliver both implementation and test file"
+    count, err = _count_python_assertions(tests)
+    if err:
+        return False, err, err
+    if count < 6:
+        msg = f"found only {count} assertion(s) in test_invoice_pricing.py (need >= 6)"
+        return False, msg, msg
+    ns: dict[str, Any] = {}
+    try:
+        exec(compile(impl, "invoice_pricing.py", "exec"), ns, ns)
+        exec(compile(tests, "test_invoice_pricing.py", "exec"), ns, ns)
+        run_fn = ns.get("run_tests")
+        if not callable(run_fn):
+            return False, "test_invoice_pricing.py missing callable run_tests()", "define run_tests()"
+        run_fn()
+    except Exception as exc:
+        msg = f"test execution failed: {type(exc).__name__}: {exc}"
+        return False, msg, msg
+    return True, f"run_tests() passed with {count} assertions", ""
+
+
+def demo_loops(
+    *,
+    max_iterations: int = 5,
+    max_tokens: int = 12_000,
+    max_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """Run the zero-token Rattle Loops proof demo.
+
+    Demonstrates:
+    1. Iteration 1: Maker submits half-done work claiming done -> Checker REJECTS (1/5 passed)
+       with a FailurePacket and records heal lessons.
+    2. Iteration 2: Maker addresses math/validation/tests but introduces a silent except/pass ->
+       Checker REJECTS (4/5 passed) with a FailurePacket.
+    3. Iteration 3: Maker fixes the root cause -> Checker APPROVES (5/5 passed), done=True,
+       3-link SHA-256 hash chain and signed receipt verified offline.
+    4. Budget exhaustion proof: stubborn half-done maker hits max_iterations -> done=False,
+       verdict="rejected", heal lesson + steering queue item created.
+    5. Tamper + forged-done proof: mutating the hash chain or forging done=True on incomplete
+       criteria is rejected by verify_loop_receipt.
+    """
+    from .gates import check_rattle_contracts
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        scaffold_loops(repo)
+        contract_gate = check_rattle_contracts(repo)
+
+        # Main run: half-done -> partial fix -> complete
+        spec = _build_demo_spec(
+            loop_id="LOOP-DEMO-01",
+            max_iterations=max_iterations,
+            max_tokens=max_tokens,
+            max_seconds=max_seconds,
+        )
+
+        def _iterative_maker(
+            _spec: LoopSpec,
+            iteration: int,
+            failure_packet: FailurePacket | None,
+        ) -> MakerAttempt:
+            if iteration == 1:
+                return MakerAttempt(
+                    iteration=1,
+                    summary="Half-done initial draft (happy path only; maker prematurely claims done)",
+                    artifacts={
+                        "invoice_pricing.py": _DEMO_ATTEMPT_1_HALF_DONE,
+                        "test_invoice_pricing.py": _DEMO_TEST_1_HALF_DONE,
+                    },
+                    claims_done=True,
+                    tokens_used=420,
+                    notes="PRIVATE_MAKER_TRACE: skipping edge cases to finish fast",
+                )
+            if iteration == 2:
+                failed_ids = [f["criterion_id"] for f in (failure_packet.failed_criteria if failure_packet else [])]
+                return MakerAttempt(
+                    iteration=2,
+                    summary=f"Addressed {failed_ids} but left silent except/pass block",
+                    artifacts={
+                        "invoice_pricing.py": _DEMO_ATTEMPT_2_PARTIAL_FIX,
+                        "test_invoice_pricing.py": _DEMO_TEST_COMPLETE,
+                    },
+                    claims_done=True,
+                    tokens_used=380,
+                    notes="PRIVATE_MAKER_TRACE: wrapped discount in try/except pass",
+                )
+            return MakerAttempt(
+                iteration=iteration,
+                summary="Resolved all FailurePacket items: exact Decimal rounding, explicit ValueError guards, zero ban violations, full tests",
+                artifacts={
+                    "invoice_pricing.py": _DEMO_ATTEMPT_3_COMPLETE,
+                    "test_invoice_pricing.py": _DEMO_TEST_COMPLETE,
+                },
+                claims_done=True,
+                tokens_used=310,
+                notes="PRIVATE_MAKER_TRACE: all criteria verified",
+            )
+
+        main_run = run_loop(spec, _iterative_maker, repo=repo)
+
+        # Negative proof 1: stubborn half-done maker exhausts max_iterations (never declared done!)
+        exhaust_spec = _build_demo_spec(
+            loop_id="LOOP-DEMO-EXHAUST",
+            max_iterations=2,
+            max_tokens=4_000,
+            max_seconds=15.0,
+        )
+
+        def _stubborn_half_done_maker(
+            _spec: LoopSpec,
+            iteration: int,
+            _failure_packet: FailurePacket | None,
+        ) -> MakerAttempt:
+            return MakerAttempt(
+                iteration=iteration,
+                summary="Stubborn half-done attempt",
+                artifacts={
+                    "invoice_pricing.py": _DEMO_ATTEMPT_1_HALF_DONE,
+                    "test_invoice_pricing.py": _DEMO_TEST_1_HALF_DONE,
+                },
+                claims_done=True,
+                tokens_used=400,
+            )
+
+        exhausted_run = run_loop(exhaust_spec, _stubborn_half_done_maker, repo=repo)
+
+        # Negative proof 2: tamper hash chain link & forge done=True on exhausted receipt
+        tampered_receipt = json.loads(json.dumps(main_run["receipt"]))
+        tampered_receipt["payload"]["chain"][0]["payload"]["criteria_passed"] = 5
+        tamper_ok, tamper_errors = verify_loop_receipt(tampered_receipt)
+
+        forged_receipt = json.loads(json.dumps(exhausted_run["receipt"]))
+        forged_receipt["payload"]["done"] = True
+        forged_receipt["payload"]["verdict"] = "win"
+        forged_receipt["payload"]["status"] = "done"
+        forged_receipt["payload_sha256"] = _sha256_json(forged_receipt["payload"])
+        forged_ok, forged_errors = verify_loop_receipt(forged_receipt)
+
+        iter1 = main_run["iterations"][0] if main_run["iterations"] else {}
+        iter1_verdict = iter1.get("checker_verdict") or {}
+        half_done_rejected = (
+            bool(iter1)
+            and (not iter1_verdict.get("approved", True))
+            and bool(iter1_verdict.get("half_done_detected", False))
+            and iter1.get("failure_packet") is not None
+        )
+        budget_exhaustion_rejected = (
+            (not exhausted_run["done"])
+            and exhausted_run["verdict"] == "rejected"
+            and exhausted_run["status"] == "incomplete_max_iterations"
+        )
+        tamper_detected = (not tamper_ok) and (not forged_ok)
+        heal_count = (
+            int((main_run.get("heal_lessons") or {}).get("lessons_recorded", 0))
+            + int((exhausted_run.get("heal_lessons") or {}).get("lessons_recorded", 0))
+        )
+
+        verdict_win = loop_demo_is_win(
+            half_done_rejected=half_done_rejected,
+            final_done=bool(main_run["done"]),
+            all_criteria_verified=bool(main_run["all_criteria_verified"]),
+            budget_exhaustion_rejected=budget_exhaustion_rejected,
+            chain_verified=bool(main_run["chain_verified"] and main_run["receipt_verified"]),
+            tamper_detected=tamper_detected,
+            heal_lessons_recorded=heal_count,
+        ) and contract_gate.passed
+
+        return {
+            "verdict": "win" if verdict_win else "rejected",
+            "goal": main_run["goal"],
+            "main_run": {
+                "loop_id": main_run["loop_id"],
+                "status": main_run["status"],
+                "verdict": main_run["verdict"],
+                "done": main_run["done"],
+                "iterations_used": main_run["iterations_used"],
+                "max_iterations": main_run["max_iterations"],
+                "criteria_passed": main_run["criteria_passed"],
+                "criteria_total": main_run["criteria_total"],
+                "half_done_rejections": main_run["half_done_rejections"],
+                "tokens_used": main_run["tokens_used"],
+                "elapsed_s": main_run["elapsed_s"],
+                "chain_length": main_run["chain_length"],
+                "chain_head": main_run["chain_head"],
+                "chain_verified": main_run["chain_verified"],
+                "receipt_verified": main_run["receipt_verified"],
+                "iterations": main_run["iterations"],
+                "receipt": main_run["receipt"],
+                "heal_lessons": main_run["heal_lessons"],
+            },
+            "exhausted_run": {
+                "loop_id": exhausted_run["loop_id"],
+                "status": exhausted_run["status"],
+                "verdict": exhausted_run["verdict"],
+                "done": exhausted_run["done"],
+                "iterations_used": exhausted_run["iterations_used"],
+                "criteria_passed": exhausted_run["criteria_passed"],
+                "criteria_total": exhausted_run["criteria_total"],
+                "receipt_verified": exhausted_run["receipt_verified"],
+                "heal_lessons": exhausted_run["heal_lessons"],
+            },
+            "checks": {
+                "half_done_rejected": half_done_rejected,
+                "final_done": bool(main_run["done"]),
+                "all_criteria_verified": bool(main_run["all_criteria_verified"]),
+                "budget_exhaustion_rejected": budget_exhaustion_rejected,
+                "chain_verified": bool(main_run["chain_verified"]),
+                "receipt_verified": bool(main_run["receipt_verified"]),
+                "tamper_detected": not tamper_ok,
+                "forged_done_rejected": not forged_ok,
+                "tamper_errors": tamper_errors,
+                "forged_errors": forged_errors,
+                "heal_lessons_recorded": heal_count,
+                "steering_queued_on_exhaustion": bool((exhausted_run.get("heal_lessons") or {}).get("steering_queued")),
+                "contract_guard_passed": bool(contract_gate.passed),
+            },
+        }
+
+
+# ---------------------------------------------------------------------------
+# Rattle Contract & Verdict Core Scaffolding
+# ---------------------------------------------------------------------------
+
+
+def rattle_loops_contract_text() -> str:
+    return """# Contract: rattle-loops verified maker-checker agent loops
+
+## Requires
+- effects: fs (optional JSON loop spec input, optional receipt export, and `.factory/memory.jsonl` + `.factory/steering-queue.json` lesson persistence when heal integration is attached to a repo), process (optional command-based criterion verification inside bounded subprocesses), net (none)
+- Every `LoopSpec` specifies a non-empty `goal`, distinct `maker` and `checker` identities (maker and checker must never share the same role identity), a non-empty `CompletionCriteriaContract` with at least one deterministic `Criterion`, and strictly positive budgets (`max_iterations >= 1`, `max_tokens > 0`, `max_seconds > 0.0`).
+- Implementation uses Python 3.11+ standard library only with zero third-party runtime dependencies and zero network calls.
+
+## Ensures
+- Done implies criteria verified: a loop reaches `done = True` and `verdict = "win"` exclusively when `criteria_total > 0`, `criteria_passed == criteria_total`, `criteria_failed == 0`, `checker_approved == True`, `budget_exhausted == False`, `chain_verified == True`, and `receipt_verified == True`.
+- Half-done work is never declared done: whenever any completion criterion fails, the checker rejects the iteration regardless of whether the maker claimed completion, emits a structured `FailurePacket` containing every failed criterion ID, failure reason, evidence digest, and remediation guidance, and forces another iteration until proof passes or budget is exhausted.
+- Checker verification is strictly independent of maker private reasoning: the checker inspects only the produced artifact, the sealed `CompletionCriteriaContract`, and deterministic criterion evidence, never trusting self-reported maker completion flags.
+- Budget bounds are strictly enforced: exhausting `max_iterations`, `max_tokens`, or `max_seconds` without satisfying 100% of criteria terminates with `done = False`, `verdict = "rejected"`, and an explicit incomplete status (`incomplete_max_iterations`, `incomplete_token_budget`, or `incomplete_time_budget`).
+- Every iteration appends an immutable link to a SHA-256 cryptographic hash chain (`prev_hash` starting at 64 zero hex digits through `entry_hash = sha256(prev_hash + ":" + payload_sha256)` to `chain_head`), bound into an offline-verifiable canonical SHA-256 (and optional HMAC-SHA256) `LoopReceipt` checked in constant time via `hmac.compare_digest`.
+- Offline receipt verification rejects any tampered payload, broken hash chain link, mismatched `chain_head`, invalid HMAC signature, or forged `done = True` claim on incomplete criteria under default deny.
+- Failed loop iterations and exhausted loops integrate with the self-healing lane by recording deduplicated `FailureLesson` entries into `.factory/memory.jsonl` and queuing human steering items in `.factory/steering-queue.json` on loop exhaustion or unrecoverable contract failures.
+- The verdict core is specified in Rattle (`rattle-loops/src/lib.rt`) and mirrored by `software_factory/loops.py`.
+
+## Failure modes
+- Empty goal, zero completion criteria, non-positive token/time/iteration budget, or identical maker and checker identities: rejected prior to execution with `done = False`, `verdict = "rejected"`, and diagnostic validation errors.
+- Maker submits half-done or partial work (even with `claims_done = True`): checker flags `half_done_detected = True`, rejects iteration, builds a `FailurePacket`, records heal lessons, and iterates.
+- Token budget, wall-clock time budget, or `max_iterations` exhausted before 100% of criteria pass: loop halts with `done = False`, `verdict = "rejected"`, records exhaustion lesson, and adds a steering queue item.
+- Tampered hash chain link, altered iteration count, modified receipt payload, invalid HMAC, or forged `done = True` on partial criteria: `verify_loop_receipt` returns `(False, errors)` and rejects the artifact.
+
+## Assumptions
+- Completion criteria verifiers are deterministic functions or bounded local checks whose pass/fail evidence is hashed into each iteration record.
+- Maker and checker agents in offline demos run deterministically with zero external LLM calls and zero token spend; real runs plug in any maker/checker callable honoring the same contract.
+- @assumed(review-by: 2027-01-20) Rattle `.rt` verdict core is not yet compiled by the research-preview toolchain.
+"""
+
+
+def rattle_loops_source_text() -> str:
+    return '''#![targets("x86_64-linux")]
+
+// Rattle Loops verdict core, written in Rattle (.rt).
+// Maker-checker agent loops: a loop is declared done ONLY when every
+// completion criterion in the contract is independently verified by the
+// checker, budget is respected, the iteration hash chain verifies, and the
+// signed loop receipt verifies. Half-done work is never declared done.
+
+#[total]
+pub fn iteration_is_approved(
+    criteria_total: u32,
+    criteria_passed: u32,
+    criteria_failed: u32,
+    checker_distinct: bool,
+    evidence_hashed: bool,
+) -> bool
+    ensures approved_implies_all_criteria_verified {
+        result ≡ true →
+            criteria_total > 0 ∧
+            criteria_passed ≡ criteria_total ∧
+            criteria_failed ≡ 0 ∧
+            checker_distinct ≡ true ∧
+            evidence_hashed ≡ true
+    }
+    ensures deny_empty_criteria {
+        criteria_total ≡ 0 → result ≡ false
+    }
+    ensures deny_half_done {
+        criteria_failed > 0 ∨ criteria_passed < criteria_total → result ≡ false
+    }
+    ensures deny_self_check {
+        checker_distinct ≡ false → result ≡ false
+    }
+    ensures require_evidence_hash {
+        evidence_hashed ≡ false → result ≡ false
+    }
+{
+    criteria_total > 0
+        && criteria_passed == criteria_total
+        && criteria_failed == 0
+        && checker_distinct
+        && evidence_hashed
+}
+
+#[total]
+pub fn loop_is_done(
+    criteria_total: u32,
+    criteria_passed: u32,
+    criteria_failed: u32,
+    checker_approved: bool,
+    iterations_used: u32,
+    max_iterations: u32,
+    budget_exhausted: bool,
+    chain_verified: bool,
+    receipt_verified: bool,
+) -> bool
+    ensures done_implies_criteria_verified {
+        result ≡ true →
+            criteria_total > 0 ∧
+            criteria_passed ≡ criteria_total ∧
+            criteria_failed ≡ 0 ∧
+            checker_approved ≡ true ∧
+            iterations_used > 0 ∧
+            iterations_used ≤ max_iterations ∧
+            budget_exhausted ≡ false ∧
+            chain_verified ≡ true ∧
+            receipt_verified ≡ true
+    }
+    ensures deny_half_done {
+        criteria_total ≡ 0 ∨ criteria_failed > 0 ∨ criteria_passed < criteria_total → result ≡ false
+    }
+    ensures deny_unapproved {
+        checker_approved ≡ false → result ≡ false
+    }
+    ensures deny_budget_exhausted {
+        budget_exhausted ≡ true ∨ iterations_used > max_iterations ∨ iterations_used ≡ 0 → result ≡ false
+    }
+    ensures require_chain_and_receipt {
+        chain_verified ≡ false ∨ receipt_verified ≡ false → result ≡ false
+    }
+{
+    criteria_total > 0
+        && criteria_passed == criteria_total
+        && criteria_failed == 0
+        && checker_approved
+        && iterations_used > 0
+        && iterations_used <= max_iterations
+        && !budget_exhausted
+        && chain_verified
+        && receipt_verified
+}
+
+#[total]
+pub fn loop_demo_is_win(
+    half_done_rejected: bool,
+    final_done: bool,
+    all_criteria_verified: bool,
+    budget_exhaustion_rejected: bool,
+    chain_verified: bool,
+    tamper_detected: bool,
+    heal_lessons_recorded: u32,
+) -> bool
+    ensures demo_win {
+        result ≡ true →
+            half_done_rejected ≡ true ∧
+            final_done ≡ true ∧
+            all_criteria_verified ≡ true ∧
+            budget_exhaustion_rejected ≡ true ∧
+            chain_verified ≡ true ∧
+            tamper_detected ≡ true ∧
+            heal_lessons_recorded > 0
+    }
+    ensures deny_untested_half_done {
+        half_done_rejected ≡ false → result ≡ false
+    }
+    ensures deny_unverified_completion {
+        final_done ≡ false ∨ all_criteria_verified ≡ false → result ≡ false
+    }
+    ensures deny_missing_proofs {
+        budget_exhaustion_rejected ≡ false ∨ chain_verified ≡ false ∨ tamper_detected ≡ false → result ≡ false
+    }
+    ensures require_heal_lessons {
+        heal_lessons_recorded ≡ 0 → result ≡ false
+    }
+{
+    half_done_rejected
+        && final_done
+        && all_criteria_verified
+        && budget_exhaustion_rejected
+        && chain_verified
+        && tamper_detected
+        && heal_lessons_recorded > 0
+}
+'''
+
+
+def scaffold_loops(repo: Path) -> list[Path]:
+    """Scaffold contracts/rattle-loops.md and rattle-loops/src/lib.rt into a repo."""
+    root = Path(repo).resolve()
+    files = {
+        root / "contracts" / "rattle-loops.md": rattle_loops_contract_text(),
+        root / "rattle-loops" / "src" / "lib.rt": rattle_loops_source_text(),
+        root / "rattle-loops" / "README.md": (
+            "# rattle-loops\n\nVerified maker-checker agent loops "
+            "(`sf loops run demo | demo | verify | plan`), governed by "
+            "`contracts/rattle-loops.md` and `rattle-loops/src/lib.rt`. "
+            "Done implies 100% of completion criteria verified by an independent checker.\n"
+        ),
+    }
+    written: list[Path] = []
+    for path, text in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists() or path.read_text(encoding="utf-8", errors="ignore") != text:
+            path.write_text(text, encoding="utf-8")
+            written.append(path)
+    return written

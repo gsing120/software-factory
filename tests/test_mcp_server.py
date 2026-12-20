@@ -184,6 +184,28 @@ class McpServerTests(unittest.TestCase):
             self.assertTrue(ver["counted"])
             self.assertEqual(ver["traces_matched"], 2)
 
+    def test_loops_demo_mcp_tool(self):
+        listed = handle_message({"jsonrpc": "2.0", "id": 30, "method": "tools/list", "params": {}})
+        names = {t["name"] for t in listed["result"]["tools"]}
+        self.assertIn("loops_demo", names)
+
+        r_loops = handle_message({
+            "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+            "params": {"name": "loops_demo", "arguments": {}},
+        })
+        self.assertFalse(r_loops["result"]["isError"])
+        ld = r_loops["result"]["structuredContent"]
+        self.assertEqual(ld["verdict"], "win")
+        self.assertTrue(ld["checks"]["half_done_rejected"])
+        self.assertTrue(ld["checks"]["final_done"])
+        self.assertTrue(ld["checks"]["all_criteria_verified"])
+        self.assertTrue(ld["checks"]["budget_exhaustion_rejected"])
+        self.assertTrue(ld["checks"]["chain_verified"])
+        self.assertTrue(ld["checks"]["receipt_verified"])
+        self.assertTrue(ld["checks"]["tamper_detected"])
+        self.assertTrue(ld["checks"]["forged_done_rejected"])
+        self.assertGreater(ld["checks"]["heal_lessons_recorded"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
