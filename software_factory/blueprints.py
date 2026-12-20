@@ -967,10 +967,10 @@ def _send_json(handler: BaseHTTPRequestHandler, status: int, data: Any) -> None:
 
 def make_handler() -> type[BaseHTTPRequestHandler]:
     class ArenaHandler(BaseHTTPRequestHandler):
-        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, fmt: str, *args: Any) -> None:
             return
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
                 if not DOCS_INDEX.is_file():
@@ -991,7 +991,7 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                 return
             _send_json(self, 404, {"error": "not found"})
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             path = urlparse(self.path).path
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw = self.rfile.read(min(length, 131_072))
@@ -1036,7 +1036,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        print("rattle-arena stopped.")
     finally:
         server.server_close()
 '''

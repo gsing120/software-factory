@@ -1,31 +1,43 @@
-# Self-learning, self-healing factory
+# Self-learning, self-healing factory & correction-to-check pipeline
 
 A software factory is one that learns and heals itself. Agents do the core
 work, people work alongside them steering and making the calls, and every
-lesson improves the entire company. The basic unit is an agent working in a
-loop; the factory is many of those loops running at once.
+recurring correction graduates from soft prose into a deterministic check.
 
 ## How ours does it
 
 Loops running in this factory: coder, cold-review, fastlane, mesh, and the
 learning loop itself. Each loop records failures as lessons with stable
-signatures (`.factory/memory.jsonl`, already matched back into coder prompts
-by scope). The learning lane closes the rest of the circuit:
+signatures (`.factory/memory.jsonl`, matched back into coder prompts by scope):
 
-- **Classify:** every failure maps to a fixed taxonomy (test, typecheck,
-  lint, context, timeout, contract, tamper, auth) with one heal action each.
-  Actions are never invented per incident.
+- **Classify:** every failure maps to a fixed taxonomy (`tamper`, `contract`,
+  `auth`, `context`, `timeout`, `typecheck`, `ban`, `lint`, `test`) with one
+  heal action each. Diff-weakening (`assert-removed`, `skip-added`,
+  `deleted-test-file`, `threshold-lowered`) classifies as `contract` and is
+  never auto-healed.
 - **Heal automatically, only when safe:** shrink context, split scope,
-  rerun the failing gate, escalate tier with matched lessons.
-- **People steer:** contract weakening, test deletion, tamper, and auth
-  failures are never auto-healed. They enter `.factory/steering-queue.json`
-  for a human decision.
-- **Every lesson improves the company:** a lesson that recurs is promoted
-  to `.factory/LESSONS.md`, company-wide rules every loop reads before work.
-  One loop's failure teaches all the others.
-- **Rattle verdict core:** `rattle-heal/src/lib.rt` states the rule as
-  `ensures` clauses. Honest limit: the `.rt` scaffold is not yet compiled by
-  the research-preview Rattle toolchain, dated in the contract.
+  rerun the failing gate, retry with ban remediation, or escalate tier.
+- **Correction-to-check (`hit_count >= 2`):** `promote_lessons()` synthesizes
+  executable checks automatically:
+  - Pattern/archetype lessons (explicit `banned_pattern` from cold review or
+    recognized anti-patterns like silent `except`/`pass`, `time.sleep`,
+    `setTimeout`, `useEffect`, non-stdlib imports, `shell=True`) generate a
+    self-tested diff-scoped `BanRule` in `.factory/rules.toml`.
+  - Behavioral/logic regressions generate an executable `unittest` stub under
+    `.factory/proposed-checks/test_lesson_<id>.py` ready for graduation into
+    `tests/`.
+  - Once enforced (`enforced_rule` / `enforced_test`), a lesson retires from
+    active `.factory/LESSONS.md` prompt injection (`context.stable_prefix`
+    strips the `## Enforced Deterministically` footer), reclaiming prompt tokens.
+- **People steer & feed back:** judgment calls (`contract`, `tamper`, `auth`)
+  never auto-promote; they queue in `.factory/steering-queue.json`. Human
+  decisions via `sf heal steer`, `sf heal graduate`, or `sf heal correct`
+  verify and write new rules into `.factory/rules.toml` (or regression tests
+  into `tests/`), clear the queue item, and log decisions to
+  `.factory/steering-decisions.jsonl`.
+- **Rattle verdict core:** `rattle-heal/src/lib.rt` states both `may_auto_heal`
+  and `may_auto_promote_check` as `@total` functions with `ensures` clauses,
+  mirrored in `software_factory/learning.py`.
 
 ## Commands
 
@@ -33,8 +45,9 @@ by scope). The learning lane closes the rest of the circuit:
 python3 -m software_factory heal demo
 python3 -m software_factory heal report --repo .
 python3 -m software_factory heal promote --repo .
+python3 -m software_factory heal graduate <lesson-id> --repo .
+python3 -m software_factory heal steer <item-id> --decision enforce_rule --repo .
+python3 -m software_factory heal correct --title no-eval --pattern '\beval\s*\(' \
+  --message 'Use ast.literal_eval or an explicit parser.' --bad 'eval(x)' --repo .
 python3 -m software_factory heal plan --repo .
 ```
-
-Demo result: 5 loops, 3 lessons, 1 promoted company-wide, 2 auto-healable,
-1 sent to human steering (the contract-weakening lesson).

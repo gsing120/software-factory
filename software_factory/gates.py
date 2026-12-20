@@ -12,10 +12,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .bans import BanReport, check_bans
 from .config import GateConfig
-from .models import GateResult, Receipt, ReviewVerdict, TokenUsage, WorkOrder
+from .ecosystem import format_weakening_findings, review_diff_weakening
+from .models import GateResult, ProofArtifact, Receipt, ReviewVerdict, TokenUsage, WorkOrder
+from .proof import verify_proof_artifacts
 
-RECEIPT_SCHEMA_VERSION = "1.0"
+RECEIPT_SCHEMA_VERSION = "2.0"
 MAX_OUTPUT_TAIL_CHARS = 4000
 
 _REQUIRED_CONTRACT_SECTIONS = {
@@ -47,7 +50,66 @@ def _parse_md_sections(text: str) -> dict[str, list[str]]:
     return sections
 
 
-def check_rattle_contracts(worktree_path: Path, diff_text: str = "") -> GateResult:
+def check_diff_weakening(
+    worktree_path: Path,
+    diff_text: str,
+    *,
+    allow_reason: str = "",
+    force_fallback: bool = False,
+) -> GateResult:
+    """Delegate diff-weakening audit to rattle-kit review (with internal fallback)."""
+    start = time.monotonic()
+    root = Path(worktree_path).resolve()
+    review = review_diff_weakening(
+        diff_text,
+        cwd=root,
+        allow_reason=allow_reason,
+        force_fallback=force_fallback,
+    )
+    duration = time.monotonic() - start
+    source = str(review.get("source", "internal-fallback"))
+    formatted = format_weakening_findings(review)
+    if not review.get("ok", True):
+        msg = (
+            f"DIFF WEAKENING BLOCKED ({source}): restore removed tests, assertions, "
+            "contracts, or thresholds; never weaken to pass.\n"
+            + "\n".join(f"- {line}" for line in formatted)
+        )
+        tail = msg[-MAX_OUTPUT_TAIL_CHARS:]
+        return GateResult(
+            name="diff_weakening_guard",
+            command=f"ecosystem-review:{source}",
+            exit_code=1,
+            passed=False,
+            duration_s=duration,
+            output_tail=tail,
+            output_sha256=_sha256_bytes(msg.encode("utf-8")),
+        )
+    if review.get("allowed") and formatted:
+        ok_msg = (
+            f"Diff weakening guard allowed ({source}; reason={review.get('allow_reason')}): "
+            f"{len(formatted)} finding(s) recorded"
+        )
+    else:
+        ok_msg = f"Diff weakening guard passed ({source}; 0 findings)"
+    return GateResult(
+        name="diff_weakening_guard",
+        command=f"ecosystem-review:{source}",
+        exit_code=0,
+        passed=True,
+        duration_s=duration,
+        output_tail=ok_msg,
+        output_sha256=_sha256_bytes(ok_msg.encode("utf-8")),
+    )
+
+
+def check_rattle_contracts(
+    worktree_path: Path,
+    diff_text: str = "",
+    *,
+    allow_reason: str = "",
+    force_fallback: bool = False,
+) -> GateResult:
     """Rattle contract-first guard: lint contracts, block silent weakening, honor check.md."""
     start = time.monotonic()
     root = Path(worktree_path).resolve()
@@ -118,6 +180,15 @@ def check_rattle_contracts(worktree_path: Path, diff_text: str = "") -> GateResu
             findings.append(
                 f"{current_file}: possible contract weakening ({len(removed_bullets)} bullet(s) removed vs {len(added_bullets)} added)"
             )
+        eco_review = review_diff_weakening(
+            diff_text,
+            cwd=root,
+            allow_reason=allow_reason,
+            force_fallback=force_fallback,
+        )
+        if not eco_review.get("ok", True):
+            for item in format_weakening_findings(eco_review):
+                findings.append(f"diff-weakening({eco_review.get('source', 'fallback')}): {item}")
 
     # Rattle .rt sources: contracts present, no proof-forcing escapes.
     for rt in sorted(root.rglob("*.rt")):
@@ -265,8 +336,9 @@ def run_all_gates(
     sealed_hashes: dict[str, str] | None = None,
     env: dict[str, str] | None = None,
     diff_text: str = "",
+    ban_report_out: list[BanReport] | None = None,
 ) -> tuple[bool, list[GateResult]]:
-    """Run Brake 1 (deterministic gates + Rattle guard) and Brake 2 (sealed holdouts)."""
+    """Run Brake 1 (deterministic gates, ban guard, ecosystem diff review, Rattle guard) and Brake 2 (sealed holdouts)."""
     results: list[GateResult] = []
     timeout = gate_config.gate_timeout_s
 
@@ -301,10 +373,41 @@ def run_all_gates(
         )
 
     # Rattle contract-first & ICM check.md guard when enabled or contracts/ exists
+    rattle_ran = False
     if gate_config.rattle_guard or (Path(worktree_path) / "contracts").is_dir():
-        rattle_res = check_rattle_contracts(worktree_path, diff_text=diff_text)
+        rattle_ran = True
+        rattle_res = check_rattle_contracts(
+            worktree_path,
+            diff_text=diff_text,
+            allow_reason=order.weakening_allowance,
+        )
         results.append(rattle_res)
         if not rattle_res.passed:
+            return False, results
+
+    # Ecosystem diff-weakening guard (rattle-kit review optional-first, internal fallback)
+    if gate_config.diff_weakening_guard and diff_text.strip() and not rattle_ran:
+        weak_res = check_diff_weakening(
+            worktree_path,
+            diff_text,
+            allow_reason=order.weakening_allowance,
+        )
+        results.append(weak_res)
+        if not weak_res.passed:
+            return False, results
+
+    # Deterministic diff-scoped ban & ratchet guard (fails in <10ms before slow tests)
+    if gate_config.ban_guard:
+        ban_res, ban_rep = check_bans(
+            worktree_path,
+            diff_text=diff_text,
+            packs=gate_config.ban_packs,
+            rules_file=gate_config.rules_file,
+        )
+        if ban_report_out is not None:
+            ban_report_out.append(ban_rep)
+        results.append(ban_res)
+        if not ban_res.passed:
             return False, results
 
     # Fastlane brake: an optimization receipt that is not a proven win blocks.
@@ -359,8 +462,11 @@ def build_receipt(
     usage: TokenUsage,
     sealed_files_verified: list[str],
     signing_key: str | None = None,
+    proofs: list[ProofArtifact] | None = None,
+    proof_card_path: str = "",
+    proof_dir: str = "",
 ) -> Receipt:
-    """Build a canonical offline-verifiable receipt (SHA-256 + optional HMAC)."""
+    """Build a canonical offline-verifiable receipt (Receipt v2.0, SHA-256 + optional HMAC)."""
     key = os.environ.get("SF_RECEIPT_KEY", "") if signing_key is None else signing_key
     route = [
         {"attempt": str(rec.attempt), "tier": rec.tier, "model_id": rec.model_id, "outcome": rec.outcome}
@@ -380,6 +486,9 @@ def build_receipt(
         review=review,
         usage=usage,
         sealed_files_verified=list(sealed_files_verified),
+        proofs=list(proofs or []),
+        proof_card_path=proof_card_path,
+        proof_dir=proof_dir,
     )
     canonical = _canonical_json_bytes(receipt.payload_dict())
     receipt.payload_sha256 = _sha256_bytes(canonical)
@@ -427,7 +536,12 @@ def verify_receipt_data(data: dict[str, Any], signing_key: str = "") -> tuple[bo
     return len(errors) == 0, errors
 
 
-def verify_receipt_file(path: Path, signing_key: str = "") -> tuple[bool, list[str]]:
+def verify_receipt_file(
+    path: Path,
+    signing_key: str = "",
+    *,
+    verify_proofs: bool = False,
+) -> tuple[bool, list[str]]:
     p = Path(path)
     if not p.is_file():
         return False, [f"receipt file not found: {p}"]
@@ -437,4 +551,10 @@ def verify_receipt_file(path: Path, signing_key: str = "") -> tuple[bool, list[s
         return False, [f"invalid JSON: {exc}"]
     if not isinstance(data, dict):
         return False, ["receipt root must be a JSON object"]
-    return verify_receipt_data(data, signing_key=signing_key)
+    ok, errors = verify_receipt_data(data, signing_key=signing_key)
+    if verify_proofs:
+        proof_errors = verify_proof_artifacts(data, p)
+        if proof_errors:
+            errors.extend(proof_errors)
+            ok = False
+    return ok, errors

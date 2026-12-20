@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .bans import load_ban_rules, self_test_rules
 from .config import FactoryConfig
 from .runners import resolve_agy_bin
 from .spine import audit_spine, has_icm_spine
@@ -74,7 +75,7 @@ def audit_repo(repo_root: Path, config: FactoryConfig | None = None) -> DoctorRe
     cfg = config if config is not None else FactoryConfig.load(repo_root=root)
     checks: list[CheckResult] = []
 
-    # 1. Git repository (20 pts)
+    # 1. Git repository (15 pts)
     is_git = (root / ".git").exists()
     if not is_git:
         res = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=str(root), capture_output=True, text=True)
@@ -83,8 +84,8 @@ def audit_repo(repo_root: Path, config: FactoryConfig | None = None) -> DoctorRe
         CheckResult(
             name="git_repo",
             passed=is_git,
-            points=20 if is_git else 0,
-            max_points=20,
+            points=15 if is_git else 0,
+            max_points=15,
             detail="git repository detected" if is_git else "not a git repository",
             fix="" if is_git else "Run `git init` and create an initial commit.",
         )
@@ -192,6 +193,41 @@ def audit_repo(repo_root: Path, config: FactoryConfig | None = None) -> DoctorRe
             max_points=5,
             detail="gh CLI available for issue intake & draft PRs" if gh_path else "gh CLI not found (optional)",
             fix="" if gh_path else "Install GitHub CLI (`gh`) for issue intake and PR handoff.",
+        )
+    )
+
+    # 8. Active Ban Guard & self-tested rules (5 pts)
+    if cfg.gates.ban_guard:
+        try:
+            loaded_rules = load_ban_rules(
+                root,
+                packs=cfg.gates.ban_packs,
+                rules_file=cfg.gates.rules_file,
+            )
+            rule_errors = self_test_rules(loaded_rules)
+            ban_ok = len(loaded_rules) > 0 and len(rule_errors) == 0
+            ban_detail = (
+                f"ban_guard active ({len(loaded_rules)} self-tested rule(s))"
+                if ban_ok
+                else f"ban_guard rule self-test failed: {rule_errors[0] if rule_errors else 'no rules'}"
+            )
+            ban_fix = "" if ban_ok else "Run `sf rules test` and fix failing rule patterns."
+        except (OSError, ValueError) as exc:
+            ban_ok = False
+            ban_detail = f"failed loading ban rules: {exc}"
+            ban_fix = "Run `sf rules init` to generate a valid .factory/rules.toml."
+    else:
+        ban_ok = False
+        ban_detail = "ban_guard disabled in factory.toml"
+        ban_fix = "Set `ban_guard = true` under `[gates]` in factory.toml."
+    checks.append(
+        CheckResult(
+            name="ban_guard",
+            passed=ban_ok,
+            points=5 if ban_ok else 0,
+            max_points=5,
+            detail=ban_detail,
+            fix=ban_fix,
         )
     )
 

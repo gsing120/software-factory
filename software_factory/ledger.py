@@ -188,6 +188,11 @@ class FactoryLedger:
         signature: str,
         file_globs: list[str],
         lesson_text: str,
+        *,
+        category: str = "",
+        sample_bad_snippet: str = "",
+        banned_pattern: str = "",
+        fix_guidance: str = "",
     ) -> FailureLesson:
         """Deduplicate by normalized signature and persist to ``memory.jsonl``."""
         from .learning import normalize_signature
@@ -202,6 +207,14 @@ class FactoryLedger:
                 if item.id == f"L-{digest}" or item.signature == norm_sig:
                     item.hit_count += 1
                     item.lesson = clean_lesson
+                    if category:
+                        item.category = category
+                    if sample_bad_snippet:
+                        item.sample_bad_snippet = sample_bad_snippet[:400]
+                    if banned_pattern:
+                        item.banned_pattern = banned_pattern[:300]
+                    if fix_guidance:
+                        item.fix_guidance = fix_guidance[:400]
                     for g in clean_globs:
                         if g not in item.file_globs:
                             item.file_globs.append(g)
@@ -213,10 +226,43 @@ class FactoryLedger:
                 signature=norm_sig,
                 file_globs=clean_globs,
                 lesson=clean_lesson,
+                category=category,
+                sample_bad_snippet=sample_bad_snippet[:400],
+                banned_pattern=banned_pattern[:300],
+                fix_guidance=fix_guidance[:400],
             )
             existing.append(new_item)
             self._rewrite_lessons(existing)
             return new_item
+
+    def update_lesson_status(
+        self,
+        lesson_id: str,
+        status: str,
+        check_id: str = "",
+    ) -> FailureLesson | None:
+        """Update lifecycle status and linked check ID for a stored lesson."""
+        with self._lock:
+            existing = self.load_lessons()
+            for item in existing:
+                if item.id == lesson_id:
+                    item.status = status
+                    if check_id:
+                        item.check_id = check_id
+                    self._rewrite_lessons(existing)
+                    return item
+        return None
+
+    def increment_blocks_prevented(self, lesson_id: str, count: int = 1) -> FailureLesson | None:
+        """Record that an enforced check graduated from a lesson blocked a violation."""
+        with self._lock:
+            existing = self.load_lessons()
+            for item in existing:
+                if item.id == lesson_id:
+                    item.blocks_prevented += max(1, count)
+                    self._rewrite_lessons(existing)
+                    return item
+        return None
 
     def _rewrite_lessons(self, lessons: list[FailureLesson]) -> None:
         tmp_path = self.memory_path.with_suffix(".jsonl.tmp")

@@ -7,17 +7,20 @@ build/
 .pytest_cache/
 .ruff_cache/
 
-# Factory runtime artifacts
+# Factory runtime artifacts (.factory/rules.toml is version-controlled)
 .factory/worktrees/
 .factory/state.json
 .factory/events.jsonl
 .factory/receipts/
+.factory/proofs/
 .factory/memory.jsonl
+.factory/LESSONS.md
+.factory/steering-queue.json
+.factory/proposed-checks/
+.factory/fastlane-receipt.json
 
 # OS / Editor
 .DS_Store
 .vscode/
 .idea/
 .rattle-cache/
-.factory/
-__pycache__/

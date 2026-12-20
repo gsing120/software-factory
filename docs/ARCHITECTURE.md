@@ -56,11 +56,11 @@ flowchart TD
 
 ## Three Brakes & Security
 
-- **Brake 1 — Deterministic Gates**: `lint`, `typecheck`, `test`, and per-order `acceptance_cmd` run in subprocesses with bounded output and SHA-256 digests.
+- **Brake 1 — Deterministic Gates**: `rattle_contract_guard`, `diff_weakening_guard` (optional-first `rattle-kit review` via `ecosystem.py` with zero-dep internal fallback), `ban_guard` (diff-scoped AST/comment/regex rules and monotonic ratchets from `.factory/rules.toml`), `lint`, `typecheck`, `test`, and per-order `acceptance_cmd` run before expensive retries with bounded output and SHA-256 digests.
 - **Brake 2 — Sealed Holdout Integrity**: SHA-256 hashes of sealed/holdout files are snapshotted *before* the coder runs. Any modification or deletion fails immediately before the holdout command executes.
-- **Brake 3 — Cold Independent Reviewer**: Sees *only* the work order spec, unified `git diff`, deterministic gate results, and repo standards — never coder logs, thoughts, or tool transcripts.
+- **Brake 3 — Proof-First Cold Independent Reviewer**: Sees the **Verified Proof Manifest** (harvested behavioral proofs + deterministic gate outcomes) FIRST, followed by the targeted unified diff and repo standards — never coder logs, thoughts, or tool transcripts. Reviewer findings can emit `rule_candidate` / `banned_pattern` / `fix_guidance` so recurring anti-patterns graduate into `.factory/rules.toml`.
 - **Rule-of-Two Environment Sanitization**: Coder subprocesses run with write/cloud credentials stripped (`GH_TOKEN`, `GITHUB_TOKEN`, `AWS_*`, `NPM_TOKEN`, `PYPI_*`, `DATABASE_URL`, etc.).
-- **Offline-Verifiable Signed Receipts**: Every completed work order writes canonical JSON under `.factory/receipts/<id>.json` with a deterministic SHA-256 `payload_sha256` digest (plus optional HMAC-SHA256 signature via `SF_RECEIPT_KEY`).
+- **Offline-Verifiable Signed Receipts (v2.0) & Proof Bundles**: Every completed work order harvests behavioral proofs under `.factory/proofs/<id>/` (with a 1-screen `PROOF.md` card and `manifest.json`) before worktree cleanup, and writes canonical Receipt v2.0 JSON under `.factory/receipts/<id>.json` binding every proof artifact's SHA-256 (`sf verify-receipt <file> --verify-proofs`).
 
 ## Light vs. Dark Mode
 

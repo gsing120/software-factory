@@ -21,3 +21,19 @@ pub fn may_auto_heal(
 {
     action_is_safe && !weakens_contract && !deletes_test && !needs_human
 }
+
+#[total]
+pub fn may_auto_promote_check(
+    self_tests_pass: bool,
+    diff_scoped_only: bool,
+    weakens_contract: bool,
+    replaces_human_judgment: bool,
+) -> bool
+    ensures safe_promote {
+        result ≡ true →
+            self_tests_pass ≡ true ∧ diff_scoped_only ≡ true ∧
+            weakens_contract ≡ false ∧ replaces_human_judgment ≡ false
+    }
+{
+    self_tests_pass && diff_scoped_only && !weakens_contract && !replaces_human_judgment
+}

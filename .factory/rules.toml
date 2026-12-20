@@ -1,0 +1,95 @@
+# Deterministic Ban Guard rules and monotonic ratchets
+schema_version = "1.0"
+
+[[rules]]
+id = "PY-SILENT-EXCEPT"
+severity = "error"
+engine = "python_ast"
+scope = "diff_added"
+file_globs = ["software_factory/**/*.py"]
+ast_check = "bare_or_silent_except"
+message = "Bare 'except:' or silent exception swallowing ('except ...: pass / ... / continue') hides real failures from the self-healing loop. Catch specific exception types and log, handle, or re-raise explicitly."
+test_positive = "try:\n    run_step()\nexcept Exception:\n    pass\n"
+test_negative = "try:\n    run_step()\nexcept OSError as exc:\n    report_error(exc)\n    return False\n"
+
+[[rules]]
+id = "AGENT-TODO-SHIPPED"
+severity = "error"
+engine = "comment_audit"
+scope = "diff_added"
+file_globs = [
+  "**/*.py",
+  "**/*.ts",
+  "**/*.tsx",
+  "**/*.js",
+  "**/*.jsx",
+  "**/*.go",
+  "**/*.rs",
+]
+patterns = ["(?i)\\b(?:TODO|FIXME|XXX)\\b"]
+message = "Do not ship unfinished TODO/FIXME/XXX placeholders in comments. Complete the implementation before merging or track follow-up scope in a dedicated work order."
+test_positive = "# TODO: finish implementing error handling later\nresult = 1\n"
+test_negative = "label = \"TODO: user-facing checklist item\"\n# Validate payload before saving\n"
+
+[[rules]]
+id = "AGENT-EXPLANATORY-COMMENT"
+severity = "error"
+engine = "comment_audit"
+scope = "repo_ratchet"
+file_globs = ["software_factory/**/*.py"]
+patterns = [
+  "(?i)^(?:#|//|/\\*+)\\s*(?:fix|fixed|workaround|hack|kludge|changed|updated)\\b",
+  "(?i)^(?:#|//|/\\*+)\\s*(?:note\\s*:\\s*)?(?:we\\s+do\\s+this\\s+because|this\\s+is\\s+a\\s+(?:hack|workaround))\\b",
+]
+max_count = 0
+initial_count = 0
+message = "Agents weaponize narrative/workaround comments ('# Fix:', '# workaround', '# hack', '# changed', '# note: we do this because') to excuse brittle patches instead of fixing root causes. Remove the apology comment and fix the underlying code, types, or contract."
+test_positive = "# Fix: workaround because caller sometimes passes None\nvalue = item or 0\n"
+test_negative = "# RFC 9110 section 12.5: retry only idempotent HTTP methods\nvalue = retry(req)\n"
+
+[[rules]]
+id = "TS-NO-SET-TIMEOUT"
+severity = "error"
+engine = "regex"
+scope = "diff_added"
+file_globs = [
+  "**/*.ts",
+  "**/*.tsx",
+  "**/*.js",
+  "**/*.jsx",
+]
+patterns = [
+  "\\bsetTimeout\\s*\\(",
+  "\\bsetInterval\\s*\\(",
+]
+message = "Imperative setTimeout/setInterval timers cause race conditions, leaked handles, and flaky UI behavior. Drive transitions from explicit events, awaited promises, or deterministic state machines."
+test_positive = "setTimeout(() => refreshPanel(), 250);\n"
+test_negative = "await refreshPanel();\n"
+
+[[rules]]
+id = "TS-NO-USE-EFFECT"
+severity = "error"
+engine = "regex"
+scope = "diff_added"
+file_globs = [
+  "**/*.ts",
+  "**/*.tsx",
+  "**/*.js",
+  "**/*.jsx",
+]
+patterns = ["\\buseEffect\\s*\\("]
+message = "useEffect triggers hidden synchronization cascades, double-invocations, and stale closures. Derive state directly during render or trigger side effects in explicit event handlers and controllers."
+test_positive = "useEffect(() => { setTotal(items.length); }, [items]);\n"
+test_negative = "const total = items.length;\n"
+
+[[rules]]
+id = "PY-ZERO-DEP-IMPORT"
+severity = "error"
+engine = "python_ast"
+scope = "diff_added"
+file_globs = ["software_factory/**/*.py"]
+ast_check = "non_stdlib_import"
+allow_prefixes = ["software_factory"]
+message = "software_factory must stay Python 3.11+ standard library only with zero third-party runtime dependencies. Replace third-party imports with stdlib modules (urllib, tomllib, sqlite3, ast, subprocess)."
+test_positive = "import requests\n"
+test_negative = "import urllib.request\nfrom software_factory.models import GateResult\n"

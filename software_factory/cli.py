@@ -12,6 +12,13 @@ import uuid
 from pathlib import Path
 from typing import Sequence
 
+from .bans import (
+    check_bans,
+    init_rules_file,
+    load_ban_rules,
+    ratchet_rules_file,
+    self_test_rules,
+)
 from .blueprints import BLUEPRINTS, build_rattle_arena_runner
 from .config import (
     VALID_ROUTING_PRESETS,
@@ -24,7 +31,15 @@ from .engine import FactoryEngine
 from .fastlane import benchmark_commands, demo_fastlane, plan_fastlane, scan_repo
 from .gates import verify_receipt_file
 from .intake import fetch_github_issues, parse_markdown_spec
-from .learning import demo_learning, heal_report, promote_lessons, scaffold_heal
+from .learning import (
+    demo_learning,
+    graduate_lesson,
+    heal_report,
+    promote_lessons,
+    record_human_correction,
+    resolve_steering_item,
+    scaffold_heal,
+)
 from .ledger import FactoryLedger, validate_dag
 from .recall import bench_recall, demo_recall, index_repo, scaffold_recall
 from .mesh import (
@@ -121,7 +136,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
     factory_dir = repo / ".factory"
     factory_dir.mkdir(parents=True, exist_ok=True)
     fi_gi = factory_dir / ".gitignore"
-    fi_gi.write_text("worktrees/\nstate.json\nevents.jsonl\nreceipts/\nmemory.jsonl\n", encoding="utf-8")
+    fi_gi.write_text(
+        "worktrees/\nstate.json\nevents.jsonl\nreceipts/\nproofs/\n"
+        "memory.jsonl\nLESSONS.md\nsteering-queue.json\nproposed-checks/\n",
+        encoding="utf-8",
+    )
     print(f"initialized {factory_dir}")
     return 0
 
@@ -357,21 +376,165 @@ def _cmd_heal(args: argparse.Namespace) -> int:
         return 0
     if args.heal_cmd == "promote":
         result = promote_lessons(repo, min_hits=args.min_hits)
-        print(json.dumps(result, indent=2) if args.json else
-              f"Promoted {result['promoted']}/{result['lessons_total']} lesson(s) to {result['lessons_file']}; "
-              f"{len(result['steering_queue'])} item(s) in human steering queue {result['queue_file']}")
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(
+                f"Promoted {result['promoted']}/{result['lessons_total']} lesson(s) to {result['lessons_file']}; "
+                f"{len(result['auto_enforced_rules'])} auto-enforced rule(s), "
+                f"{len(result['proposed_test_stubs'])} test stub(s), "
+                f"{len(result['steering_queue'])} item(s) in steering queue {result['queue_file']}"
+            )
+        return 0
+    if args.heal_cmd == "graduate":
+        try:
+            result = graduate_lesson(
+                repo,
+                args.lesson_id,
+                mode=args.mode,
+                pattern=args.pattern,
+                message=args.message,
+                sample_bad=args.bad,
+                sample_good=args.good,
+            )
+        except (KeyError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(
+            json.dumps(result, indent=2)
+            if args.json
+            else f"Graduated {result['lesson_id']} ({result['mode']}) -> {result['check_id']}"
+        )
+        return 0
+    if args.heal_cmd == "steer":
+        try:
+            result = resolve_steering_item(
+                repo,
+                args.item_id,
+                decision=args.decision,
+                pattern=args.pattern,
+                message=args.message,
+                sample_bad=args.bad,
+                sample_good=args.good,
+            )
+        except (KeyError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(
+            json.dumps(result, indent=2)
+            if args.json
+            else f"Resolved steering item {result['item_id']} ({result['decision']})"
+        )
+        return 0
+    if args.heal_cmd == "correct":
+        try:
+            result = record_human_correction(
+                repo,
+                title=args.title,
+                pattern=args.pattern,
+                message=args.message,
+                file_globs=args.glob or None,
+                sample_bad=args.bad,
+                sample_good=args.good,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(
+            json.dumps(result, indent=2)
+            if args.json
+            else f"Recorded correction as rule {result['check_id']} in {result['rules_file']}"
+        )
         return 0
     report = heal_report(repo)
     if args.json:
         print(json.dumps(report, indent=2))
     else:
         print(f"Heal report: {report['repo']} state={report['state_status']} "
-              f"lessons={report['lessons_total']} auto_healable={report['auto_healable']} "
-              f"needs_human={report['needs_human']}")
+              f"lessons={report['lessons_total']} enforced={report['enforced_checks']} "
+              f"graduation_rate={report['check_graduation_rate']*100:.0f}% "
+              f"blocks_prevented={report['total_blocks_prevented']} "
+              f"auto_healable={report['auto_healable']} needs_human={report['needs_human']}")
         for action in report["actions"]:
-            print(f"  [{action['category']}] ({action['hit_count']}x) {action['heal_action']}"
+            print(f"  [{action['category']}] ({action['hit_count']}x, {action['status']}) {action['heal_action']}"
                   f"{' (auto)' if action['auto_apply'] else ' (human steering)'}")
         print(report["rule"])
+    return 0
+
+
+def _cmd_rules(args: argparse.Namespace) -> int:
+    """Manage deterministic ban rules and monotonic ratchets (.factory/rules.toml)."""
+    repo = Path(args.repo).resolve()
+    cfg = FactoryConfig.load(repo_root=repo)
+    rules_file = args.rules_file or cfg.gates.rules_file
+    if args.rules_cmd == "init":
+        path = init_rules_file(repo, rules_file=rules_file, force=args.force)
+        print(json.dumps({"rules_file": str(path)}, indent=2) if args.json else f"wrote {path}")
+        return 0
+    if args.rules_cmd == "test":
+        rules = load_ban_rules(repo, packs=cfg.gates.ban_packs, rules_file=rules_file)
+        errors = self_test_rules(rules)
+        payload = {"rules_tested": len(rules), "passed": len(errors) == 0, "errors": errors}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Ban rules self-test: {len(rules)} rule(s), {len(errors)} error(s)")
+            for err in errors:
+                print(f"  - {err}")
+        return 0 if not errors else 1
+    if args.rules_cmd == "ratchet":
+        changes = ratchet_rules_file(repo, rules_file=rules_file)
+        payload = {"rules_file": str(repo / rules_file), "ratcheted": {k: list(v) for k, v in changes.items()}}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            if not changes:
+                print("No ratchet reductions available.")
+            else:
+                for rid, (old_c, new_c) in changes.items():
+                    print(f"  {rid}: max_count {old_c} -> {new_c}")
+        return 0
+    # check
+    diff_text = ""
+    if args.diff_file:
+        diff_text = Path(args.diff_file).read_text(encoding="utf-8")
+    elif args.base:
+        proc = subprocess.run(
+            ["git", "diff", f"{args.base}...HEAD"],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+        )
+        diff_text = proc.stdout if proc.returncode == 0 else ""
+    gate_res, report = check_bans(
+        repo,
+        diff_text=diff_text,
+        packs=cfg.gates.ban_packs,
+        rules_file=rules_file,
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(gate_res.output_tail)
+    return 0 if report.passed else 1
+
+
+def _cmd_proof(args: argparse.Namespace) -> int:
+    """Inspect a work order's signed Proof Card and manifest."""
+    repo = Path(args.repo).resolve()
+    proof_dir = repo / ".factory" / "proofs" / args.order_id
+    if args.json:
+        manifest = proof_dir / "manifest.json"
+        if not manifest.is_file():
+            print(f"error: proof manifest not found: {manifest}", file=sys.stderr)
+            return 1
+        print(manifest.read_text(encoding="utf-8").strip())
+        return 0
+    card = proof_dir / "PROOF.md"
+    if not card.is_file():
+        print(f"error: proof card not found: {card}", file=sys.stderr)
+        return 1
+    print(card.read_text(encoding="utf-8"), end="")
     return 0
 
 
@@ -531,7 +694,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_verify_receipt(args: argparse.Namespace) -> int:
     key = args.key if args.key is not None else os.environ.get("SF_RECEIPT_KEY", "")
-    ok, errors = verify_receipt_file(Path(args.receipt), signing_key=key)
+    ok, errors = verify_receipt_file(
+        Path(args.receipt),
+        signing_key=key,
+        verify_proofs=bool(getattr(args, "verify_proofs", False)),
+    )
     if args.json:
         print(json.dumps({"valid": ok, "errors": errors}, indent=2))
     else:
@@ -693,9 +860,12 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         all_valid = True
         for o in final.orders:
             route = " -> ".join(f"{r.tier}({r.outcome})" for r in o.attempts)
-            valid, _ = verify_receipt_file(Path(o.receipt_path)) if o.receipt_path else (False, ["missing"])
+            valid, _ = verify_receipt_file(
+                Path(o.receipt_path), verify_proofs=True
+            ) if o.receipt_path else (False, ["missing"])
             all_valid = all_valid and valid
-            print(f"  {o.id}: {o.status} | route: {route} | receipt_valid={valid}")
+            proof_note = f" | proof_card={Path(o.proof_card_path).name}" if o.proof_card_path else ""
+            print(f"  {o.id}: {o.status} | route: {route} | receipt_valid={valid}{proof_note}")
         lessons = ledger.load_lessons()
         print(
             f"  status={final.status} | total_tokens={final.total_usage.total_tokens} | "
@@ -846,8 +1016,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("verify-receipt", help="Verify a signed receipt offline")
     p_ver.add_argument("receipt")
     p_ver.add_argument("--key", default=None)
+    p_ver.add_argument("--verify-proofs", action="store_true", help="Also verify SHA-256 and integrity of every proof artifact")
     p_ver.add_argument("--json", action="store_true")
     p_ver.set_defaults(func=_cmd_verify_receipt)
+
+    p_rules = sub.add_parser("rules", help="Deterministic ban guard rules and monotonic ratchets (.factory/rules.toml)")
+    rules_sub = p_rules.add_subparsers(dest="rules_cmd", required=True)
+    pr_init = rules_sub.add_parser("init", help="Write a calibrated starter .factory/rules.toml")
+    pr_init.add_argument("--repo", default=".")
+    pr_init.add_argument("--rules-file", default="")
+    pr_init.add_argument("--force", action="store_true")
+    pr_init.add_argument("--json", action="store_true")
+    pr_test = rules_sub.add_parser("test", help="Self-test every ban rule against its positive/negative samples")
+    pr_test.add_argument("--repo", default=".")
+    pr_test.add_argument("--rules-file", default="")
+    pr_test.add_argument("--json", action="store_true")
+    pr_chk = rules_sub.add_parser("check", help="Run ban guard against repo ratchets and optional diff")
+    pr_chk.add_argument("--repo", default=".")
+    pr_chk.add_argument("--rules-file", default="")
+    pr_chk.add_argument("--diff-file", default="")
+    pr_chk.add_argument("--base", default="")
+    pr_chk.add_argument("--json", action="store_true")
+    pr_rat = rules_sub.add_parser("ratchet", help="Lower repo_ratchet max_count to current violation count")
+    pr_rat.add_argument("--repo", default=".")
+    pr_rat.add_argument("--rules-file", default="")
+    pr_rat.add_argument("--json", action="store_true")
+    p_rules.set_defaults(func=_cmd_rules)
+
+    p_proof = sub.add_parser("proof", help="Inspect a work order's Proof Card and proof manifest")
+    proof_sub = p_proof.add_subparsers(dest="proof_cmd", required=True)
+    pp_show = proof_sub.add_parser("show", help="Print PROOF.md (or manifest.json with --json)")
+    pp_show.add_argument("order_id")
+    pp_show.add_argument("--repo", default=".")
+    pp_show.add_argument("--json", action="store_true")
+    p_proof.set_defaults(func=_cmd_proof)
 
     p_issues = sub.add_parser("issues", help="Import labeled GitHub issues as work orders")
     p_issues.add_argument("--repo", default=".")
@@ -901,10 +1103,37 @@ def build_parser() -> argparse.ArgumentParser:
     ph_report = heal_sub.add_parser("report", help="Heal actions for recorded lessons in a repo")
     ph_report.add_argument("--repo", default=".")
     ph_report.add_argument("--json", action="store_true")
-    ph_promote = heal_sub.add_parser("promote", help="Promote recurring lessons to company rules + steering queue")
+    ph_promote = heal_sub.add_parser("promote", help="Promote recurring lessons to executable checks + company rules + steering queue")
     ph_promote.add_argument("--repo", default=".")
     ph_promote.add_argument("--min-hits", type=int, default=2)
     ph_promote.add_argument("--json", action="store_true")
+    ph_grad = heal_sub.add_parser("graduate", help="Graduate a lesson into an active .factory/rules.toml rule or regression test")
+    ph_grad.add_argument("lesson_id")
+    ph_grad.add_argument("--repo", default=".")
+    ph_grad.add_argument("--mode", choices=["auto", "rule", "test"], default="auto")
+    ph_grad.add_argument("--pattern", default="")
+    ph_grad.add_argument("--message", default="")
+    ph_grad.add_argument("--bad", default="")
+    ph_grad.add_argument("--good", default="")
+    ph_grad.add_argument("--json", action="store_true")
+    ph_steer = heal_sub.add_parser("steer", help="Resolve a human steering queue item and feed decision back into checks")
+    ph_steer.add_argument("item_id")
+    ph_steer.add_argument("--decision", choices=["graduate", "enforce_rule", "enforce_test", "dismiss"], default="graduate")
+    ph_steer.add_argument("--repo", default=".")
+    ph_steer.add_argument("--pattern", default="")
+    ph_steer.add_argument("--message", default="")
+    ph_steer.add_argument("--bad", default="")
+    ph_steer.add_argument("--good", default="")
+    ph_steer.add_argument("--json", action="store_true")
+    ph_corr = heal_sub.add_parser("correct", help="Record a human correction directly as a verified BanRule in .factory/rules.toml")
+    ph_corr.add_argument("--title", required=True)
+    ph_corr.add_argument("--pattern", required=True)
+    ph_corr.add_argument("--message", required=True)
+    ph_corr.add_argument("--glob", action="append", default=[])
+    ph_corr.add_argument("--bad", required=True)
+    ph_corr.add_argument("--good", default="clean_value = compute(data)\n")
+    ph_corr.add_argument("--repo", default=".")
+    ph_corr.add_argument("--json", action="store_true")
     ph_plan = heal_sub.add_parser("plan", help="Scaffold Rattle self-healing contract + .rt verdict core")
     ph_plan.add_argument("--repo", default=".")
     ph_plan.add_argument("--json", action="store_true")

@@ -8,7 +8,8 @@ import re
 from pathlib import Path
 from typing import Iterable
 
-from .models import FailureLesson, GateResult, WorkOrder
+from .models import FailureLesson, GateResult, ProofArtifact, WorkOrder
+from .proof import format_proof_manifest_for_review
 from .spine import detect_stage_for_order, has_icm_spine, load_stage_context_bundle
 
 IGNORED_DIRS = frozenset(
@@ -227,7 +228,11 @@ def stable_prefix(repo_root: Path, max_tokens: int) -> str:
         sections.append(f"## Repository Guidance (AGENTS.md)\n{agents_text}")
     lessons_md = Path(repo_root) / ".factory" / "LESSONS.md"
     if lessons_md.is_file():
-        text = lessons_md.read_text(encoding="utf-8", errors="ignore").strip()
+        text = lessons_md.read_text(encoding="utf-8", errors="ignore")
+        marker = "## Enforced Deterministically"
+        if marker in text:
+            text = text.split(marker, 1)[0]
+        text = text.strip()
         if text:
             sections.append(
                 f"## Promoted Company Lessons\n{truncate_to_tokens(text, 800)}")
@@ -320,30 +325,33 @@ def pack_cold_review_prompt(
     standards_text: str,
     max_tokens: int,
     recalled_standards: str = "",
+    proofs: list[ProofArtifact] | None = None,
 ) -> tuple[str, int]:
-    """Build a strictly isolated cold review prompt.
+    """Build a strictly isolated, proof-first cold review prompt.
 
     By design this function accepts NO coder logs, reasoning trace, or tool transcript.
     """
-    gate_lines = [
-        f"- [{ 'PASS' if g.passed else 'FAIL' }] {g.name} (exit={g.exit_code}, sha256={g.output_sha256[:12]})"
-        for g in gate_results
-    ]
-    # Cache-first: stable reviewer instructions + standards first, diff last.
+    proof_manifest = format_proof_manifest_for_review(list(proofs or []), gate_results)
+    # Cache-first: stable reviewer instructions + standards first, proof manifest prioritized over raw diff.
     sections: list[tuple[int, str]] = [
         (40, "You are an independent COLD code reviewer. You have NOT seen the coder's reasoning.\n"
-             "Review ONLY the diff against the work order spec, deterministic gate outcomes, and repo standards.\n"
-             "Respond with strict JSON: {\"decision\": \"approve|request_changes|escalate\", \"summary\": \"...\", \"findings\": [{\"file\": \"...\", \"line\": 0, \"severity\": \"low|medium|high\", \"message\": \"...\"}]}"),
+             "Review the Verified Proof Manifest FIRST against the work order spec, acceptance criteria, "
+             "and deterministic gate outcomes, then spot-check the diff against repo standards.\n"
+             "If a finding represents a reusable anti-pattern agents should never repeat, populate "
+             "`rule_candidate`, `banned_pattern`, and `fix_guidance` so the factory can turn it into an automated check.\n"
+             "Respond with strict JSON: {\"decision\": \"approve|request_changes|escalate\", \"summary\": \"...\", "
+             "\"findings\": [{\"file\": \"...\", \"line\": 0, \"severity\": \"low|medium|high\", \"message\": \"...\", "
+             "\"rule_candidate\": \"\", \"banned_pattern\": \"\", \"fix_guidance\": \"\"}]}"),
     ]
     if standards_text.strip():
         sections.append((40, f"## Repository Standards\n{truncate_to_tokens(standards_text.strip(), 1200)}"))
     if recalled_standards.strip():
         sections.append((20, truncate_to_tokens(recalled_standards.strip(), 700)))
     sections.append((100, _format_order_header(order)))
-    sections.append((100, "## Deterministic Gate Results\n" + ("\n".join(gate_lines) if gate_lines else "(none)")))
+    sections.append((100, proof_manifest))
     used = sum(estimate_tokens(text) for _pri, text in sections)
-    diff_budget = max(500, max_tokens - used - 120)
-    sections.append((90, f"## Unified Git Diff\n```diff\n{truncate_to_tokens(diff_text, diff_budget)}\n```"))
+    diff_budget = max(400, max_tokens - used - 120)
+    sections.append((70, f"## Targeted Unified Diff (Spot-Check)\n```diff\n{truncate_to_tokens(diff_text, diff_budget)}\n```"))
     prompt = _assemble_budgeted(sections, max_tokens)
     return prompt, estimate_tokens(prompt)
 
@@ -356,9 +364,9 @@ def pack_planner_prompt(spec_text: str, repo_map: str, max_tokens: int) -> tuple
         "Rules:",
         "- Keep scope_files minimal and disjoint so independent orders run in parallel.",
         "- Set explicit depends_on IDs for true data/API dependencies (no cycles).",
-        "- Set verifiable acceptance_cmd for each order.",
+        "- Set verifiable acceptance_cmd and optional proof_cmds (writing artifacts to $SF_PROOF_DIR) for each order.",
         "- Set complexity in [0.0, 1.0]; >= 0.70 routes directly to Carbon (hard).",
-        "Respond ONLY with a JSON object: {\"orders\": [{\"id\": \"WO-01\", \"title\": \"...\", \"description\": \"...\", \"depends_on\": [], \"scope_files\": [], \"acceptance_criteria\": [], \"acceptance_cmd\": \"\", \"holdout_cmd\": \"\", \"sealed_files\": [], \"complexity\": 0.3, \"tags\": [], \"priority\": 10}]}",
+        "Respond ONLY with a JSON object: {\"orders\": [{\"id\": \"WO-01\", \"title\": \"...\", \"description\": \"...\", \"depends_on\": [], \"scope_files\": [], \"acceptance_criteria\": [], \"acceptance_cmd\": \"\", \"holdout_cmd\": \"\", \"proof_cmds\": [], \"sealed_files\": [], \"complexity\": 0.3, \"tags\": [], \"priority\": 10}]}",
         f"## Repo Map\n{truncate_to_tokens(repo_map, max(600, max_tokens // 4))}",
         f"## Specification\n{truncate_to_tokens(spec_text, max(1000, max_tokens // 2))}",
     ]

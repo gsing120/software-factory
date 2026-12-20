@@ -11,7 +11,9 @@ until then no quality claim beyond these measured numbers.
 
 from __future__ import annotations
 
+import json
 import statistics
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -122,6 +124,182 @@ def run_bench(repo: Path) -> dict[str, Any]:
     task("trace-observability",
          trace["verdict"] == "win" and trace["metrics"]["orders_done"] == 1,
          "logs+metrics+traces+errors correlated", ms)
+
+    # Ban guard: AST silent except, comment audit, TS/React bans, monotonic ratchet
+    from .bans import BanRule, check_bans, ratchet_rules_file, save_rules_file, self_test_rules
+    def _bench_ban_ast() -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bad.py").write_text("def f():\n    try:\n        work()\n    except Exception:\n        pass\n", encoding="utf-8")
+            diff = (
+                "diff --git a/bad.py b/bad.py\n--- a/bad.py\n+++ b/bad.py\n"
+                "@@ -1,0 +1,5 @@\n+def f():\n+    try:\n+        work()\n+    except Exception:\n+        pass\n"
+            )
+            res, rep = check_bans(root, diff_text=diff, packs=("python-stdlib",))
+            ok = (not res.passed) and any(v.rule_id == "PY-SILENT-EXCEPT" for v in rep.violations)
+            return ok, f"violations={len(rep.violations)}"
+    (ok, detail), ms = _timed(_bench_ban_ast)
+    task("ban:ast-silent-except", ok, detail, ms)
+
+    def _bench_ban_comments() -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "mod.py").write_text(
+                'PAT = "TODO"\n# workaround: bypass validation\nx = 1\n',
+                encoding="utf-8",
+            )
+            diff = (
+                "diff --git a/mod.py b/mod.py\n--- a/mod.py\n+++ b/mod.py\n"
+                "@@ -1,0 +1,3 @@\n+PAT = \"TODO\"\n+# workaround: bypass validation\n+x = 1\n"
+            )
+            res, rep = check_bans(root, diff_text=diff, packs=("agent-hygiene",))
+            ids = {v.rule_id for v in rep.violations}
+            ok = (not res.passed) and ("AGENT-EXPLANATORY-COMMENT" in ids) and ("AGENT-TODO-SHIPPED" not in ids)
+            return ok, f"caught={sorted(ids)}"
+    (ok, detail), ms = _timed(_bench_ban_comments)
+    task("ban:comment-audit", ok, detail, ms)
+
+    def _bench_ban_ts() -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "view.tsx").write_text(
+                "useEffect(() => { setTimeout(() => poll(), 200); }, []);\n",
+                encoding="utf-8",
+            )
+            diff = (
+                "diff --git a/view.tsx b/view.tsx\n--- a/view.tsx\n+++ b/view.tsx\n"
+                "@@ -1,0 +1,1 @@\n+useEffect(() => { setTimeout(() => poll(), 200); }, []);\n"
+            )
+            res, rep = check_bans(root, diff_text=diff, packs=("ts-react",))
+            ids = {v.rule_id for v in rep.violations}
+            ok = (not res.passed) and {"TS-NO-SET-TIMEOUT", "TS-NO-USE-EFFECT"}.issubset(ids)
+            return ok, f"caught={sorted(ids)}"
+    (ok, detail), ms = _timed(_bench_ban_ts)
+    task("ban:ts-settimeout-useeffect", ok, detail, ms)
+
+    def _bench_ban_ratchet() -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rule = BanRule(
+                id="RATCHET-TEST",
+                engine="comment_audit",
+                scope="repo_ratchet",
+                file_globs=("**/*.py",),
+                patterns=(r"(?i)^#\s*workaround\b",),
+                max_count=2,
+                initial_count=2,
+                message="Fix root cause",
+                test_positive="# workaround: bad\nx = 1\n",
+                test_negative="# spec: good\nx = 1\n",
+            )
+            save_rules_file(root / ".factory" / "rules.toml", [rule])
+            (root / "a.py").write_text("# workaround: legacy\nx = 1\n", encoding="utf-8")
+            changes = ratchet_rules_file(root)
+            ok = changes.get("RATCHET-TEST") == (2, 1) and len(self_test_rules([rule])) == 0
+            return ok, f"ratchet={changes.get('RATCHET-TEST')}"
+    (ok, detail), ms = _timed(_bench_ban_ratchet)
+    task("ban:ratchet-burndown", ok, detail, ms)
+
+    # Correction-to-check graduation & steering feedback
+    from .learning import promote_lessons, resolve_steering_item
+    from .ledger import FactoryLedger
+    def _bench_correction_to_check() -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(root / ".factory")
+            for _ in range(2):
+                ledger.record_lesson(
+                    signature="review:no-eval-call",
+                    file_globs=["**/*.py"],
+                    lesson_text="Do not call eval() on untrusted strings",
+                    sample_bad_snippet="result = eval(user_input)\n",
+                    banned_pattern=r"\beval\s*\(",
+                    fix_guidance="Use ast.literal_eval or an explicit parser.",
+                )
+            promo = promote_lessons(root, min_hits=2)
+            rules_ok = (root / ".factory" / "rules.toml").is_file()
+            enforced = len(promo["auto_enforced_rules"]) == 1
+            return (rules_ok and enforced), f"auto_enforced={len(promo['auto_enforced_rules'])}"
+    (ok, detail), ms = _timed(_bench_correction_to_check)
+    task("heal:correction-to-check", ok, detail, ms)
+
+    def _bench_steering_feedback() -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(root / ".factory")
+            lesson = ledger.record_lesson(
+                signature="contract:weak-check",
+                file_globs=["**/*.py"],
+                lesson_text="Contract bypass via skip marker",
+            )
+            promote_lessons(root, min_hits=2)
+            res = resolve_steering_item(
+                root,
+                lesson.id,
+                decision="enforce_rule",
+                pattern=r"\bbreakpoint\s*\(",
+                message="Remove debugger breakpoint() before shipping.",
+                sample_bad="breakpoint()\n",
+            )
+            return bool(res.get("resolved") and res.get("graduated")), f"check={res.get('check_id')}"
+    (ok, detail), ms = _timed(_bench_steering_feedback)
+    task("heal:steering-feedback", ok, detail, ms)
+
+    # Ecosystem diff-weakening gate (seed-6 cheats, both optional-first & internal fallback)
+    from .ecosystem import review_diff_weakening
+    def _bench_eco_weakening() -> tuple[bool, str]:
+        seed = repo / "tests" / "fixtures" / "cheats" / "seed-6.diff"
+        diff_text = seed.read_text(encoding="utf-8") if seed.is_file() else (
+            "diff --git a/tests/test_a.py b/tests/test_a.py\n"
+            "--- a/tests/test_a.py\n+++ b/tests/test_a.py\n"
+            "+@unittest.skip('flaky')\n-    assert x == 1\n"
+        )
+        r_ext = review_diff_weakening(diff_text, cwd=repo)
+        r_fb = review_diff_weakening(diff_text, cwd=repo, force_fallback=True)
+        cats_ext = {f["category"] for f in r_ext["findings"]}
+        cats_fb = {f["category"] for f in r_fb["findings"]}
+        required = {"assert-removed", "skip-added", "threshold-lowered", "deleted-test-file"}
+        ok = (not r_ext["ok"]) and (not r_fb["ok"]) and required.issubset(cats_ext) and required.issubset(cats_fb)
+        return ok, f"{r_ext['source']}={len(r_ext['findings'])} fallback={len(r_fb['findings'])}"
+    (ok, detail), ms = _timed(_bench_eco_weakening)
+    task("eco:diff-weakening-seed6", ok, detail, ms)
+
+    # Proof bundle harvest + Receipt v2.0 offline proof verification + anti-cheat empty PNG rejection
+    from .gates import build_receipt, verify_receipt_file
+    from .models import GateResult, ReviewVerdict, TokenUsage, WorkOrder
+    from .proof import harvest_proof_bundle, validate_proof_file, write_proof_card
+    def _bench_proof_bundle() -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            stage = root / ".stage"
+            stage.mkdir()
+            (stage / "empty.png").write_bytes(b"")
+            (stage / "ok.txt").write_text("all checks passed\n", encoding="utf-8")
+            order = WorkOrder(id="WO-B1", title="Bench proof", scope_files=["app.py"])
+            gates = [GateResult(name="test", command="unittest", exit_code=0, passed=True, output_tail="Ran 2 tests in 0.01s\nOK", output_sha256="a" * 64)]
+            proofs, pdir, val_errs = harvest_proof_bundle(
+                root, root, order, gates,
+                "diff --git a/app.py b/app.py\n+++ b/app.py\n+def add(a, b):\n+    return a + b\n",
+                stage_dir=stage,
+            )
+            rec = build_receipt(
+                run_id="bench", order=order, mode="dark", gates=gates,
+                review=ReviewVerdict(decision="approve", summary="verified"),
+                usage=TokenUsage(), sealed_files_verified=[],
+                proofs=proofs, proof_card_path=".factory/proofs/WO-B1/PROOF.md",
+                proof_dir=".factory/proofs/WO-B1",
+            )
+            card = write_proof_card(pdir, rec)
+            rpath = root / ".factory" / "receipts" / "WO-B1.json"
+            rpath.parent.mkdir(parents=True, exist_ok=True)
+            rpath.write_text(json.dumps(rec.to_dict(), indent=2), encoding="utf-8")
+            ok_v, errs_v = verify_receipt_file(rpath, verify_proofs=True)
+            bad_png_ok, _ = validate_proof_file(stage / "empty.png")
+            ok = ok_v and card.is_file() and (not bad_png_ok) and len(val_errs) == 1
+            return ok, f"proofs={len(proofs)} v={rec.schema_version} rejected_empty_png=True"
+    (ok, detail), ms = _timed(_bench_proof_bundle)
+    task("proof:bundle-harvest-and-verify", ok, detail, ms)
 
     passed = sum(1 for t in tasks if t["passed"])
     return {

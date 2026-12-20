@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -9,6 +11,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Callable
 
+from .bans import BanReport
 from .config import FactoryConfig
 from .context import (
     build_repo_map,
@@ -31,6 +34,7 @@ from .models import (
     TokenUsage,
     WorkOrder,
 )
+from .proof import harvest_proof_bundle, write_proof_card
 from .router import choose_coder_route, choose_reviewer_route
 from .runners import AgentRunner
 from .worktree import WorktreeManager, sanitized_env
@@ -53,7 +57,9 @@ PLAN_SCHEMA = {
                     "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
                     "acceptance_cmd": {"type": "string"},
                     "holdout_cmd": {"type": "string"},
+                    "proof_cmds": {"type": "array", "items": {"type": "string"}},
                     "sealed_files": {"type": "array", "items": {"type": "string"}},
+                    "weakening_allowance": {"type": "string"},
                     "complexity": {"type": "number"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "priority": {"type": "integer"},
@@ -78,6 +84,9 @@ REVIEW_SCHEMA = {
                     "line": {"type": "integer"},
                     "severity": {"type": "string"},
                     "message": {"type": "string"},
+                    "rule_candidate": {"type": "string"},
+                    "banned_pattern": {"type": "string"},
+                    "fix_guidance": {"type": "string"},
                 },
             },
         },
@@ -247,9 +256,13 @@ class FactoryEngine:
             state.recompute_usage()
             try:
                 from .learning import promote_lessons
-                promote_lessons(self.repo_root, min_hits=2)
-            except Exception:
-                pass
+                promote_lessons(
+                    self.repo_root,
+                    min_hits=2,
+                    rules_file=self.config.gates.rules_file,
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.ledger.append_event("promotion_failed", error=str(exc))
             self.ledger.save_state(state)
             self.ledger.append_event(
                 "run_finished",
@@ -370,8 +383,9 @@ class FactoryEngine:
                     }
                     continue
 
-                # Brakes 1 & 2: deterministic gates + Rattle guard + sealed holdout integrity
+                # Brakes 1 & 2: deterministic gates + ban guard + ecosystem diff review + Rattle guard + sealed holdout integrity
                 worktree_diff = self.worktrees.diff(wt_path, state.base_branch)
+                ban_reports: list[BanReport] = []
                 gates_ok, gate_results = run_all_gates(
                     worktree_path=wt_path,
                     gate_config=self.config.gates,
@@ -379,8 +393,10 @@ class FactoryEngine:
                     sealed_hashes=sealed_hashes,
                     env=coder_env,
                     diff_text=worktree_diff,
+                    ban_report_out=ban_reports,
                 )
                 record.gates = gate_results
+                ban_report = ban_reports[-1] if ban_reports else None
 
                 if not gates_ok:
                     failed_gate = next((g for g in gate_results if not g.passed), gate_results[-1])
@@ -397,13 +413,18 @@ class FactoryEngine:
                             gate=failed_gate.name,
                             tamper=is_tamper,
                         )
+                    if failed_gate.name == "ban_guard" and ban_report is not None:
+                        for lid in ban_report.triggered_lesson_ids:
+                            self.ledger.increment_blocks_prevented(lid)
 
-                    from .learning import normalize_signature
+                    from .learning import classify_failure, normalize_signature
                     sig = normalize_signature(f"{failed_gate.name}:{failed_gate.output_tail[:200]}")
+                    verdict_cls = classify_failure(f"{failed_gate.name} {failed_gate.output_tail[:200]}")
                     self.ledger.record_lesson(
                         signature=sig,
                         file_globs=order.scope_files,
                         lesson_text=f"Gate '{failed_gate.name}' failed: {failed_gate.output_tail[:180]}",
+                        category=verdict_cls["category"],
                     )
 
                     if is_tamper:
@@ -432,8 +453,53 @@ class FactoryEngine:
                     }
                     continue
 
-                # Brake 3: Cold independent reviewer (isolated from coder trace)
+                # Proof bundle harvesting BEFORE cold review and worktree removal
                 diff_text = self.worktrees.diff(wt_path, state.base_branch)
+                proof_stage_dir: Path | None = None
+                if order.proof_cmds:
+                    proof_stage_dir = wt_path / ".factory-proof-stage"
+                    proof_stage_dir.mkdir(parents=True, exist_ok=True)
+                    proof_env = dict(coder_env)
+                    proof_env["SF_PROOF_DIR"] = str(proof_stage_dir)
+                    for idx, pcmd in enumerate(order.proof_cmds, start=1):
+                        if not pcmd.strip():
+                            continue
+                        try:
+                            proc = subprocess.run(
+                                pcmd,
+                                shell=True,
+                                cwd=str(wt_path),
+                                capture_output=True,
+                                text=True,
+                                timeout=self.config.gates.gate_timeout_s,
+                                env=proof_env,
+                            )
+                            out_text = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+                            if out_text and not any(proof_stage_dir.iterdir()):
+                                (proof_stage_dir / f"proof-cmd-{idx}.txt").write_text(out_text + "\n", encoding="utf-8")
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            self.ledger.append_event("proof_cmd_failed", order_id=order.id, cmd=pcmd, error=str(exc))
+
+                harvested_proofs, proof_dir, proof_val_errors = harvest_proof_bundle(
+                    repo_root=self.repo_root,
+                    worktree_path=wt_path,
+                    order=order,
+                    gate_results=gate_results,
+                    diff_text=diff_text,
+                    ban_report=ban_report.to_dict() if ban_report is not None else None,
+                    stage_dir=proof_stage_dir,
+                    proof_root=self.ledger.factory_dir / "proofs",
+                )
+                if proof_stage_dir is not None and proof_stage_dir.exists():
+                    shutil.rmtree(proof_stage_dir, ignore_errors=True)
+                if proof_val_errors:
+                    self.ledger.append_event(
+                        "proof_validation_warnings",
+                        order_id=order.id,
+                        errors=proof_val_errors,
+                    )
+
+                # Brake 3: Cold independent reviewer (proof-first, isolated from coder trace)
                 with self._state_lock:
                     order.attempts.append(record)
                     rev_route = choose_reviewer_route(order, self.config)
@@ -444,7 +510,7 @@ class FactoryEngine:
                         f"{order.title} {order.description} contract ensures standards",
                         top_k=3, max_chars=1800,
                     )
-                except Exception:
+                except (ImportError, OSError, ValueError):
                     _recalled = ""
                 review_prompt, _ = pack_cold_review_prompt(
                     order=order,
@@ -453,6 +519,7 @@ class FactoryEngine:
                     standards_text=standards_text,
                     max_tokens=rev_route.profile.max_prompt_tokens,
                     recalled_standards=_recalled,
+                    proofs=harvested_proofs,
                 )
                 rev_res = self.runner.run(
                     prompt=review_prompt,
@@ -493,6 +560,12 @@ class FactoryEngine:
                             return
                         order.merge_sha = merge_sha
 
+                    try:
+                        proof_dir_rel = proof_dir.relative_to(self.repo_root).as_posix()
+                    except ValueError:
+                        proof_dir_rel = str(proof_dir)
+                    proof_card_rel = f"{proof_dir_rel}/PROOF.md"
+
                     receipt = build_receipt(
                         run_id=state.run_id,
                         order=order,
@@ -501,9 +574,14 @@ class FactoryEngine:
                         review=verdict,
                         usage=order.total_usage(),
                         sealed_files_verified=sorted(sealed_hashes.keys()),
+                        proofs=harvested_proofs,
+                        proof_card_path=proof_card_rel,
+                        proof_dir=proof_dir_rel,
                     )
+                    proof_card_file = write_proof_card(proof_dir, receipt)
                     receipt_path = self.ledger.write_receipt(order.id, receipt.to_dict())
                     order.receipt_path = str(receipt_path)
+                    order.proof_card_path = str(proof_card_file)
                     order.status = "done"
                     order.error = ""
                     succeeded = True
@@ -516,10 +594,12 @@ class FactoryEngine:
                             commit_sha=order.commit_sha,
                             merge_sha=order.merge_sha,
                             receipt=order.receipt_path,
+                            proof_card=order.proof_card_path,
+                            proofs=len(harvested_proofs),
                         )
                     self._log(
                         f"[{order.id}] DONE via {route.tier} (reviewed by {rev_route.profile.model_id}) "
-                        f"receipt={receipt_path.name}"
+                        f"receipt={receipt_path.name} proofs={len(harvested_proofs)}"
                     )
                     return
 
@@ -533,11 +613,30 @@ class FactoryEngine:
                     record.reason = verdict.summary or "cold reviewer requested changes"
                     last_failure_reason = record.reason
 
-                self.ledger.record_lesson(
-                    signature=f"review:{record.reason[:120]}",
-                    file_globs=order.scope_files,
-                    lesson_text=f"Cold review feedback: {record.reason[:180]}",
+                rule_finding = next(
+                    (f for f in verdict.findings if f.rule_candidate or f.banned_pattern),
+                    None,
                 )
+                if rule_finding is not None:
+                    sig_review = (
+                        f"review:{rule_finding.rule_candidate}"
+                        if rule_finding.rule_candidate
+                        else f"review:{record.reason[:120]}"
+                    )
+                    self.ledger.record_lesson(
+                        signature=sig_review,
+                        file_globs=[rule_finding.file] if rule_finding.file else order.scope_files,
+                        lesson_text=f"Cold review feedback: {rule_finding.message or record.reason[:180]}",
+                        category="ban" if rule_finding.banned_pattern else "review",
+                        banned_pattern=rule_finding.banned_pattern,
+                        fix_guidance=rule_finding.fix_guidance or rule_finding.message,
+                    )
+                else:
+                    self.ledger.record_lesson(
+                        signature=f"review:{record.reason[:120]}",
+                        file_globs=order.scope_files,
+                        lesson_text=f"Cold review feedback: {record.reason[:180]}",
+                    )
                 findings_text = "\n".join(
                     f"- [{f.severity}] {f.file}:{f.line} {f.message}" for f in verdict.findings
                 )

@@ -293,6 +293,10 @@ class GateConfig:
     gate_timeout_s: int = 180
     rattle_guard: bool = False
     fastlane_guard: bool = False
+    ban_guard: bool = True
+    ban_packs: tuple[str, ...] = ("agent-hygiene", "python-stdlib", "ts-react")
+    rules_file: str = ".factory/rules.toml"
+    diff_weakening_guard: bool = True
 
 
 @dataclass
@@ -406,6 +410,8 @@ class FactoryConfig:
             max_helium_attempts=int(budget_tbl.get("max_helium_attempts", 2)),
             max_parallel=int(budget_tbl.get("max_parallel", 2)),
         )
+        raw_packs = gates_tbl.get("ban_packs", ("agent-hygiene", "python-stdlib", "ts-react"))
+        ban_packs = tuple(str(p) for p in raw_packs) if isinstance(raw_packs, (list, tuple)) else ("agent-hygiene",)
         gates = GateConfig(
             lint_cmd=str(gates_tbl.get("lint_cmd", "")),
             typecheck_cmd=str(gates_tbl.get("typecheck_cmd", "")),
@@ -414,6 +420,10 @@ class FactoryConfig:
             gate_timeout_s=int(gates_tbl.get("gate_timeout_s", 180)),
             rattle_guard=bool(gates_tbl.get("rattle_guard", False)),
             fastlane_guard=bool(gates_tbl.get("fastlane_guard", False)),
+            ban_guard=bool(gates_tbl.get("ban_guard", True)),
+            ban_packs=ban_packs,
+            rules_file=str(gates_tbl.get("rules_file", ".factory/rules.toml")),
+            diff_weakening_guard=bool(gates_tbl.get("diff_weakening_guard", True)),
         )
         return cls(
             mode=str(factory_tbl.get("mode", "light")).lower(),
@@ -454,6 +464,10 @@ class FactoryConfig:
             f'lint_cmd = "{_toml_escape(self.gates.lint_cmd)}"',
             f'typecheck_cmd = "{_toml_escape(self.gates.typecheck_cmd)}"',
             f'test_cmd = "{_toml_escape(self.gates.test_cmd)}"',
+            f"ban_guard = {'true' if self.gates.ban_guard else 'false'}",
+            "ban_packs = [" + ", ".join(f'"{_toml_escape(p)}"' for p in self.gates.ban_packs) + "]",
+            f'rules_file = "{_toml_escape(self.gates.rules_file)}"',
+            f"diff_weakening_guard = {'true' if self.gates.diff_weakening_guard else 'false'}",
         ]
         if self.gates.rattle_guard:
             lines.append("rattle_guard = true")

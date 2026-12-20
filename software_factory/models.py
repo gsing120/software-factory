@@ -86,19 +86,66 @@ class GateResult:
 
 
 @dataclass
+class ProofArtifact:
+    kind: str
+    label: str
+    path: str
+    mime_type: str
+    sha256: str
+    size_bytes: int
+    summary: str
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "label": self.label,
+            "path": self.path,
+            "mime_type": self.mime_type,
+            "sha256": self.sha256,
+            "size_bytes": self.size_bytes,
+            "summary": self.summary,
+            "metrics": dict(self.metrics),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ProofArtifact:
+        return cls(
+            kind=str(data.get("kind", "artifact")),
+            label=str(data.get("label", "")),
+            path=str(data.get("path", "")),
+            mime_type=str(data.get("mime_type", "application/octet-stream")),
+            sha256=str(data.get("sha256", "")),
+            size_bytes=int(data.get("size_bytes", 0)),
+            summary=str(data.get("summary", "")),
+            metrics=dict(data.get("metrics") or {}),
+        )
+
+
+@dataclass
 class ReviewFinding:
     file: str = ""
     line: int = 0
     severity: str = "medium"
     message: str = ""
+    rule_candidate: str = ""
+    banned_pattern: str = ""
+    fix_guidance: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "file": self.file,
             "line": self.line,
             "severity": self.severity,
             "message": self.message,
         }
+        if self.rule_candidate:
+            data["rule_candidate"] = self.rule_candidate
+        if self.banned_pattern:
+            data["banned_pattern"] = self.banned_pattern
+        if self.fix_guidance:
+            data["fix_guidance"] = self.fix_guidance
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ReviewFinding:
@@ -107,6 +154,9 @@ class ReviewFinding:
             line=int(data.get("line", 0) or 0),
             severity=str(data.get("severity", "medium")),
             message=str(data.get("message", "")),
+            rule_candidate=str(data.get("rule_candidate", "")),
+            banned_pattern=str(data.get("banned_pattern", "")),
+            fix_guidance=str(data.get("fix_guidance", "")),
         )
 
 
@@ -193,7 +243,9 @@ class WorkOrder:
     acceptance_criteria: list[str] = field(default_factory=list)
     acceptance_cmd: str = ""
     holdout_cmd: str = ""
+    proof_cmds: list[str] = field(default_factory=list)
     sealed_files: list[str] = field(default_factory=list)
+    weakening_allowance: str = ""
     complexity: float = 0.3
     tags: list[str] = field(default_factory=list)
     priority: int = 10
@@ -204,6 +256,7 @@ class WorkOrder:
     commit_sha: str = ""
     merge_sha: str = ""
     receipt_path: str = ""
+    proof_card_path: str = ""
     error: str = ""
 
     def total_usage(self) -> TokenUsage:
@@ -224,7 +277,9 @@ class WorkOrder:
             "acceptance_criteria": list(self.acceptance_criteria),
             "acceptance_cmd": self.acceptance_cmd,
             "holdout_cmd": self.holdout_cmd,
+            "proof_cmds": list(self.proof_cmds),
             "sealed_files": list(self.sealed_files),
+            "weakening_allowance": self.weakening_allowance,
             "complexity": round(float(self.complexity), 3),
             "tags": list(self.tags),
             "priority": self.priority,
@@ -235,6 +290,7 @@ class WorkOrder:
             "commit_sha": self.commit_sha,
             "merge_sha": self.merge_sha,
             "receipt_path": self.receipt_path,
+            "proof_card_path": self.proof_card_path,
             "error": self.error,
         }
 
@@ -249,7 +305,9 @@ class WorkOrder:
             acceptance_criteria=[str(x) for x in data.get("acceptance_criteria", [])],
             acceptance_cmd=str(data.get("acceptance_cmd", "")),
             holdout_cmd=str(data.get("holdout_cmd", "")),
+            proof_cmds=[str(x) for x in data.get("proof_cmds", [])],
             sealed_files=[str(x) for x in data.get("sealed_files", [])],
+            weakening_allowance=str(data.get("weakening_allowance", "")),
             complexity=float(data.get("complexity", 0.3)),
             tags=[str(x) for x in data.get("tags", [])],
             priority=int(data.get("priority", 10)),
@@ -260,6 +318,7 @@ class WorkOrder:
             commit_sha=str(data.get("commit_sha", "")),
             merge_sha=str(data.get("merge_sha", "")),
             receipt_path=str(data.get("receipt_path", "")),
+            proof_card_path=str(data.get("proof_card_path", "")),
             error=str(data.get("error", "")),
         )
 
@@ -279,6 +338,9 @@ class Receipt:
     review: ReviewVerdict | None
     usage: TokenUsage
     sealed_files_verified: list[str]
+    proofs: list[ProofArtifact] = field(default_factory=list)
+    proof_card_path: str = ""
+    proof_dir: str = ""
     created_at: str = field(default_factory=utc_now_iso)
     payload_sha256: str = ""
     signature_hmac_sha256: str = ""
@@ -298,6 +360,9 @@ class Receipt:
             "review": self.review.to_dict() if self.review else None,
             "usage": self.usage.to_dict(),
             "sealed_files_verified": list(self.sealed_files_verified),
+            "proofs": [p.to_dict() for p in self.proofs],
+            "proof_card_path": self.proof_card_path,
+            "proof_dir": self.proof_dir,
             "created_at": self.created_at,
         }
 
@@ -317,6 +382,13 @@ class FailureLesson:
     lesson: str
     created_at: str = field(default_factory=utc_now_iso)
     hit_count: int = 1
+    category: str = ""
+    status: str = "observed"  # observed | proposed_check | enforced_rule | enforced_test | dismissed
+    check_id: str = ""
+    sample_bad_snippet: str = ""
+    fix_guidance: str = ""
+    banned_pattern: str = ""
+    blocks_prevented: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -326,6 +398,13 @@ class FailureLesson:
             "lesson": self.lesson,
             "created_at": self.created_at,
             "hit_count": self.hit_count,
+            "category": self.category,
+            "status": self.status,
+            "check_id": self.check_id,
+            "sample_bad_snippet": self.sample_bad_snippet,
+            "fix_guidance": self.fix_guidance,
+            "banned_pattern": self.banned_pattern,
+            "blocks_prevented": self.blocks_prevented,
         }
 
     @classmethod
@@ -337,6 +416,13 @@ class FailureLesson:
             lesson=str(data.get("lesson", "")),
             created_at=str(data.get("created_at", utc_now_iso())),
             hit_count=int(data.get("hit_count", 1)),
+            category=str(data.get("category", "")),
+            status=str(data.get("status", "observed")),
+            check_id=str(data.get("check_id", "")),
+            sample_bad_snippet=str(data.get("sample_bad_snippet", "")),
+            fix_guidance=str(data.get("fix_guidance", "")),
+            banned_pattern=str(data.get("banned_pattern", "")),
+            blocks_prevented=int(data.get("blocks_prevented", 0)),
         )
 
 

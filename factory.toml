@@ -16,6 +16,10 @@ max_parallel = 2
 lint_cmd = ""
 typecheck_cmd = ""
 test_cmd = "python3 -m unittest discover -s tests -v"
+ban_guard = true
+ban_packs = ["agent-hygiene", "python-stdlib", "ts-react"]
+rules_file = ".factory/rules.toml"
+diff_weakening_guard = true
 
 [models.orchestrator]
 tier = "orchestrator"

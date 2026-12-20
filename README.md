@@ -12,8 +12,11 @@ Open-source, zero-dependency Python 3.11+ autonomous **software factory** synthe
 - **One-Click Blueprints (`sf build`)**: builds the interactive [`rattle-arena`](https://github.com/gsing120/rattle-arena) killer demo end to end through the real `FactoryEngine` (git worktrees, escalation, Rattle contract guard, sealed hashes, cold review, signed receipts).
 - **Rattle Fastlane (`sf fast`)**: contract-first performance optimization harness converted from the Fast Anything workflow and written around Rattle — hotspot scan (12+ languages), `contracts/fast-anything.md`, verdict core in Rattle (`rattle-fastlane/src/lib.rt`), interleaved A/B verification where a win requires byte-identical output, >= 1.10x speedup clear of noise, and memory <= 1.25x. See [docs/FASTLANE-RATTLE.md](docs/FASTLANE-RATTLE.md).
 - **Rattle Mesh (`sf model`)**: agent-first 3D modeling lane converted from the Sculta pipe-DSL idea and written around Rattle — one line like `box(4, 2, 0.4) | bevel(0.08)` or `box(3, 2, 1.5) | shell(0.12)` produces a watertight, contract-checked mesh with deterministic STL/OBJ export; CSG routes to the external Sculta engine (GPL-3.0, never bundled). See [docs/MESH-RATTLE.md](docs/MESH-RATTLE.md).
-- **Self-Learning, Self-Healing (`sf heal`)**: many agent loops (coder, cold-review, fastlane, mesh, learning), people steering. Failures classify into a fixed heal taxonomy, safe heals auto-apply (context shrink, scope split, gate rerun, tier escalation), contract/tamper/auth go to a human steering queue, and recurring lessons promote to company-wide rules every loop reads. Verdict core in Rattle (`rattle-heal/src/lib.rt`). See [docs/SELF-HEALING.md](docs/SELF-HEALING.md).
-- **Rattle Recall (`sf recall`)**: Moss-style semantic search inside the agent runtime, independent implementation, no hosted service or API key. Indexes contracts, docs, lessons, and code; hybrid TF-IDF/trigram/synonym ranking; median query measured under the 10 ms contract budget (1.55 ms on this repo). Wired into the core: coder prompts, cold review standards, and heal precedents all recall relevant memory automatically. See [docs/RECALL-RATTLE.md](docs/RECALL-RATTLE.md).
+- **Self-Learning, Self-Healing & Correction-to-Check (`sf heal`)**: many agent loops (coder, cold-review, fastlane, mesh, learning), people steering. Failures classify into a fixed heal taxonomy; recurring lessons (`hit_count >= 2`) auto-generate self-tested diff-scoped ban rules in `.factory/rules.toml` or unittest regression stubs and retire from `.factory/LESSONS.md` prose once enforced. Human steering decisions (`sf heal graduate|steer|correct`) feed straight back into executable checks. Verdict core in Rattle (`rattle-heal/src/lib.rt`). See [docs/SELF-HEALING.md](docs/SELF-HEALING.md).
+- **Ban Guard & Monotonic Ratchets (`sf rules`)**: diff-scoped AST, comment-lexer (`tokenize` / JS-TS scanner), and regex ban rules loaded from built-in packs and `.factory/rules.toml`. Rejects silent `except`/`pass`, shipped `TODO`/`FIXME` comments, explanatory workaround comments, and `setTimeout`/`useEffect` in JS/TS with root-cause lint messages in <10 ms before tests run. Supports downward `repo_ratchet` burn-down (`sf rules ratchet`). See [docs/BANS-AND-PROOFS.md](docs/BANS-AND-PROOFS.md).
+- **Ecosystem Diff-Weakening Gate (`software_factory/ecosystem.py`)**: optional-first delegation to `rattle-kit review` with a zero-dependency internal fallback catching `assert-removed`, `skip-added`, `deleted-test-file`, `threshold-lowered`, and contract/evidence weakening.
+- **Signed Proof Bundles & Proof-First Cold Review (`sf proof`)**: every completed work order harvests verified behavioral proofs (test counts, ban/ratchet status, diff/symbol summary, Fastlane/Mesh stats + SVG wireframes, `$SF_PROOF_DIR` artifacts with magic-byte validation) under `.factory/proofs/<order-id>/` with a 1-screen `PROOF.md` card, bound into **Receipt v2.0** SHA-256 digests (`sf verify-receipt <file> --verify-proofs`). Cold review prompts lead with the Verified Proof Manifest ahead of the diff while remaining strictly isolated from coder traces. See [docs/BANS-AND-PROOFS.md](docs/BANS-AND-PROOFS.md).
+- **Rattle Recall (`sf recall`)**: Moss-style semantic search inside the agent runtime, independent implementation, no hosted service or API key. Indexes contracts, docs, lessons, and code; hybrid TF-IDF/trigram/synonym ranking; median query measured under the 10 ms contract budget. Wired into the core: coder prompts, cold review standards, and heal precedents all recall relevant memory automatically. See [docs/RECALL-RATTLE.md](docs/RECALL-RATTLE.md).
 
 ## Features
 
@@ -21,10 +24,10 @@ Open-source, zero-dependency Python 3.11+ autonomous **software factory** synthe
 - **Isolated Git Worktrees & Serialized Merge Lock** (`gastown` + `symphony` + `ccpm`): one branch & worktree per work order, clean merge/abort in `dark` mode, draft PR handoff in `light` mode.
 - **Rule-of-Two Env Sanitization** (`agentrail-co/software-factory` + `gh-aw`): strips write/cloud credentials from coder subprocesses.
 - **Three Brakes**:
-  1. Deterministic gates (`lint`, `typecheck`, `test`, `acceptance_cmd`)
+  1. Deterministic gates (`ban_guard`, `diff_weakening_guard`, `rattle_contract_guard`, `lint`, `typecheck`, `test`, `acceptance_cmd`)
   2. Sealed pre-implementation holdout hashing (`attractor` + `loki-mode`) — coder tampering fails immediately
-  3. Cold independent reviewer (`vercel-labs/eve-software-factory-template`) — sees only spec, diff, gates, and standards (never coder reasoning)
-- **Offline-Verifiable Signed Receipts**: canonical SHA-256 digest (plus optional HMAC-SHA256 via `SF_RECEIPT_KEY`) written to `.factory/receipts/<wo-id>.json`.
+  3. Proof-first cold independent reviewer (`vercel-labs/eve-software-factory-template`) — sees the Verified Proof Manifest, spec, targeted diff, gates, and standards (never coder reasoning)
+- **Offline-Verifiable Signed Receipts (v2.0) & Proof Bundles**: canonical SHA-256 digest (plus optional HMAC-SHA256 via `SF_RECEIPT_KEY`) written to `.factory/receipts/<wo-id>.json`, binding SHA-256 hashes of every harvested proof artifact under `.factory/proofs/<wo-id>/` and its `PROOF.md` card.
 - **Token-Efficient Context Packing**: AST repo map, scoped file packing, diff-only retry compression, budget circuit breaker, and deduplicated failure memory (`.factory/memory.jsonl`).
 - **Zero Runtime Dependencies**: Python 3.11+ standard library + `git`.
 
@@ -54,10 +57,24 @@ sf model demo
 sf model eval 'box(4, 2, 0.4) | bevel(0.08)' --out flange.stl
 sf model doctor
 
-# Self-healing factory: lessons, heal actions, human steering queue
+# Ban guard & monotonic ratchets (.factory/rules.toml)
+sf rules test --repo .
+sf rules check --repo .
+sf rules ratchet --repo .
+
+# Self-healing factory: lessons, check graduation, steering feedback
 sf heal demo
 sf heal report --repo .
 sf heal promote --repo .
+sf heal graduate <lesson-id> --repo .
+sf heal steer <item-id> --decision enforce_rule --repo .
+
+# Deterministic brakes benchmark (zero tokens)
+sf bench --repo .
+
+# Verify signed Receipt v2.0 + every proof artifact offline, or view PROOF.md
+sf proof show WO-01 --repo /path/to/repo
+sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json --verify-proofs
 
 # Semantic search over factory memory, in-process
 sf recall demo --repo .
@@ -90,14 +107,18 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 | `sf build <target>` | One-click build a built-in blueprint (`rattle-arena`) or `spec.md` with ICM spine & receipts |
 | `sf fast scan\|plan\|verify\|demo` | Rattle Fastlane performance harness: hotspot scan, Rattle contract + `.rt` scaffold, A/B equivalence/noise/memory verdict |
 | `sf model eval\|demo\|plan\|doctor` | Rattle Mesh 3D lane: pipe DSL, watertight contract check, STL/OBJ export, Sculta engine routing |
-| `sf heal demo\|report\|promote\|plan` | Self-learning factory: heal taxonomy, lesson promotion, human steering queue |
+| `sf heal demo\|report\|promote\|graduate\|steer\|correct\|plan` | Self-learning factory: heal taxonomy, auto-graduation to `.factory/rules.toml`/tests, steering feedback |
+| `sf rules init\|test\|check\|ratchet` | Deterministic diff-scoped ban guard and monotonic ratchets in `.factory/rules.toml` |
+| `sf proof show <wo-id>` | Print a work order's 1-screen `PROOF.md` card (or `--json` proof manifest) |
+| `sf bench` | Run `FactoryBench` deterministic brakes benchmark (zero tokens; `--write` updates `docs/BENCH.md`) |
+| `sf dogfood` | Run optional-first ecosystem tools (`rattle-kit`, `skill-scan`, `agentmd-lint`) on a repo |
 | `sf recall query\|bench\|demo\|plan` | In-process semantic search over contracts, docs, lessons, code |
 | `sf doctor` | Score repository readiness 0–100 (plus optional `spine_score`) with actionable fixes |
 | `sf models` | Print routing table (`--preset antigravity\|hybrid-claude\|claude`) |
 | `sf plan <spec.md>` | Decompose a spec into a validated DAG (`--offline` uses deterministic markdown parser) |
 | `sf run` | Execute the autonomous DAG (`--resume`, `--mode light\|dark`, `--runner agy\|cmd\|mock`) |
 | `sf status` | Show DAG status table, routing trace, token/cost totals, and receipt paths |
-| `sf verify-receipt <file>` | Verify receipt SHA-256 digest (and optional HMAC) offline |
+| `sf verify-receipt <file>` | Verify Receipt v1/v2 SHA-256 digest, optional HMAC, and `--verify-proofs` artifact hashes offline |
 | `sf issues` | Import labeled GitHub issues (`factory-ready`) as work orders |
 | `sf demo` | Run an offline E2E demo showing Neon planning, parallel Helium coding, Carbon escalation, holdout gate, cold review & signed receipts |
 
@@ -106,7 +127,9 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 - [Top 20 Open-Source Software Factories & Synthesis](docs/TOP-20-FACTORIES.md)
 - [Skills Catalog (Installed & Rejected)](docs/SKILLS-CATALOG.md)
 - [Architecture & Token Economics](docs/ARCHITECTURE.md)
-- [Rattle Fastlane](docs/FASTLANE-RATTLE.md) · [Rattle Mesh](docs/MESH-RATTLE.md) · [Self-Healing Factory](docs/SELF-HEALING.md)
+- [Ban Guard, Ecosystem Gates & Proof Bundles](docs/BANS-AND-PROOFS.md)
+- [FactoryBench Published Numbers](docs/BENCH.md)
+- [Rattle Fastlane](docs/FASTLANE-RATTLE.md) · [Rattle Mesh](docs/MESH-RATTLE.md) · [Self-Healing Factory](docs/SELF-HEALING.md) · [Rattle Recall](docs/RECALL-RATTLE.md) · [Rattle Trace](docs/TRACE-RATTLE.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## Tests
