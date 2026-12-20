@@ -2365,7 +2365,7 @@ def _cmd_delusional_lane(args: argparse.Namespace) -> int:
               "inventory": m.completeness_inventory}[cmd]
     elif lane == "cloth":
         from . import cloth as m
-        fn = {"demo": m.demo_cloth, "bench": m.bench_cloth, "inventory": m.completeness_inventory}[cmd]
+        fn = {"demo": m.demo_cloth, "bench": lambda: {"xpbd": m.bench_cloth(), "neural": m.bench_neural_corrector()}, "inventory": m.completeness_inventory}[cmd]
     elif lane == "rune":
         from . import rune_ui as m
         fn = {"demo": m.demo_rune_ui, "bench": lambda: m.bench_rune_ui(60),

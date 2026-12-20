@@ -17,8 +17,12 @@ copied; this is a clean-room CPU-raster equivalent of that *workflow*:
 - screenshot diff + visual gate (overflow, contrast, target size, duplicates);
 - physics springs (stiffness/damping/mass) and easings for animation.
 
-Honest limits are enumerated by :func:`completeness_inventory`: there is no GPU,
-no real text shaping (a built-in 3x5 bitmap font), no IME, and no OS window.
+GPU-optional path detection (:mod:`software_factory.gpu`) probes for GPU
+hardware/drivers and honestly falls back to the CPU raster path -- no GPU
+renderer ships in this lane yet, and a detected GPU is reported, never
+claimed as used. Honest limits are enumerated by
+:func:`completeness_inventory`: no real text shaping (a built-in 3x5 bitmap
+font), no IME, and no OS window.
 """
 
 from __future__ import annotations
@@ -32,6 +36,8 @@ import time
 import zlib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+from .gpu import detect_gpu, select_render_backend
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 RUNE_UI_SCHEMA_VERSION = "1.0"
@@ -899,6 +905,22 @@ def render_png(root: Element, width: int = 800, height: int = 600,
     return render_framebuffer(layout(root, width, height), width, height, bg, state).to_png()
 
 
+def render_png_with_backend(root: Element, width: int = 800, height: int = 600,
+                            bg: Any = "#ffffff", state: Optional[dict] = None,
+                            *, backend: str = "auto") -> tuple[bytes, dict[str, Any]]:
+    """GPU-optional render: detect, honestly fall back to CPU raster, report.
+
+    Returns ``(png_bytes, backend_report)`` where the report names the
+    requested backend, the backend that actually ran (always the CPU
+    stdlib raster today), whether a GPU was used (False), and why.
+    """
+    selection = select_render_backend(backend, cpu_backend="cpu-stdlib-raster")
+    png = render_png(root, width, height, bg, state)
+    selection["png_sha256"] = hashlib.sha256(png).hexdigest()
+    selection["png_bytes"] = len(png)
+    return png, selection
+
+
 def render_svg(root: Element, width: int = 800, height: int = 600,
                bg: Any = "#ffffff", state: Optional[dict] = None) -> str:
     node = layout(root, width, height)
@@ -1475,7 +1497,8 @@ def completeness_inventory() -> dict[str, Any]:
         ("screenshot diff + visual gate", "implemented"),
         ("scroll container (offset + wheel)", "partial"),  # no clipping/momentum
         ("accessibility tree", "partial"),  # roles/labels only, no OS bridge
-        ("GPU renderer (wgpu/Metal/Vulkan)", "missing"),  # CPU raster by design
+        ("GPU renderer (wgpu/Metal/Vulkan)", "missing"),  # detection + CPU fallback only
+        ("GPU-optional detection + honest CPU fallback", "implemented"),
         ("real text shaping / font loading / IME", "missing"),  # 3x5 bitmap font
         ("OS windows / native packaging / hot reload", "missing"),
         ("image decoding (png/jpeg in <image>)", "missing"),  # placeholder plate
@@ -1545,6 +1568,7 @@ def bench_rune_ui(n: int = 200, width: int = 520, height: int = 400) -> dict[str
         "fast_render_s": round(fast_render_s, 6), "naive_render_s": round(naive_render_s, 6),
         "render_speedup": round(naive_render_s / max(fast_render_s, 1e-9), 2),
         "png_bytes": len(fast_fb.to_png()), "png_sha256": fast_fb.sha256(),
+        "gpu": detect_gpu(),
     }
 
 
@@ -1554,7 +1578,7 @@ def rattle_rune_ui_contract_text() -> str:
 ## Requires
 - effects: none
 - A declarative element tree built with row/col/grid/text/button/input/checkbox/slider builders, laid out in a positive viewport.
-- Rendering runs exclusively on the Python 3.11+ standard library; no GPU, window, network, or third-party dependency is required.
+- Rendering runs on the Python 3.11+ standard library; GPU-optional detection probes hardware/drivers/env and honestly falls back to the CPU raster path (no GPU renderer ships yet, a detected GPU is reported, never claimed as used); no window, network, or third-party dependency is required.
 
 ## Ensures
 - Layout is deterministic: flex grow, justify, align, gap, padding, and grid fr columns produce identical bounds on every run for the same tree and viewport.
@@ -1571,7 +1595,7 @@ def rattle_rune_ui_contract_text() -> str:
 - Overflow, contrast, duplicate-key, or over-budget screenshot diff: verdict rejected, UI cannot ship.
 
 ## Assumptions
-- CPU rasterisation with a built-in bitmap font stands in for a GPU renderer and real text shaping; completeness_inventory enumerates the gaps honestly.
+- CPU rasterisation with a built-in bitmap font stands in for a GPU renderer and real text shaping; GPU detection is probe-only until a real GPU backend lands; completeness_inventory enumerates the gaps honestly.
 - @assumed(review-by: 2027-01-20) Rattle .rt scaffold is not yet compiled by the research-preview toolchain.
 """
 
@@ -1664,4 +1688,5 @@ def demo_rune_ui() -> dict[str, Any]:
     return {"state": dict(app.state), "clock": app.clock, "log": app.log,
             "diff": diff_pngs(before, after), "gate_verdict": gate["verdict"],
             "inspection": inspect_text(app.node),
+            "gpu": detect_gpu(),
             "completeness": completeness_inventory()["counts"]}

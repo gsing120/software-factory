@@ -433,6 +433,16 @@ class TestImageGridAndViewerAndBackends(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 render.render_pack_views(parts, mats, cams, render.LightRig(), Path(tmp), backend="tier1-cycles")
 
+            # GPU-optional: detection reported, honest CPU fallback, never claimed
+            self.assertIn("gpu", info)
+            self.assertFalse(info["gpu"]["gpu_usable_by_this_lane"])
+            gpu_outs = render.render_pack_views(
+                parts, mats, cams, render.LightRig(), Path(tmp), backend="gpu")
+            for out in gpu_outs:
+                self.assertEqual(out.backend, "tier0-stdlib-pbr")
+                self.assertFalse(out.metadata["gpu_used"])
+                self.assertIn("gpu_fallback_reason", out.metadata)
+
             with self.assertRaises(ValueError):
                 render.render_pack_views(parts, mats, cams, render.LightRig(), Path(tmp), backend="nonexistent-backend")
 

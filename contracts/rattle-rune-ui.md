@@ -3,7 +3,7 @@
 ## Requires
 - effects: none
 - A declarative element tree built with row/col/grid/text/button/input/checkbox/slider builders, laid out in a positive viewport.
-- Rendering runs exclusively on the Python 3.11+ standard library; no GPU, window, network, or third-party dependency is required.
+- Rendering runs on the Python 3.11+ standard library; GPU-optional detection probes hardware/drivers/env and honestly falls back to the CPU raster path (no GPU renderer ships yet, a detected GPU is reported, never claimed as used); no window, network, or third-party dependency is required.
 
 ## Ensures
 - Layout is deterministic: flex grow, justify, align, gap, padding, and grid fr columns produce identical bounds on every run for the same tree and viewport.
@@ -20,5 +20,5 @@
 - Overflow, contrast, duplicate-key, or over-budget screenshot diff: verdict rejected, UI cannot ship.
 
 ## Assumptions
-- CPU rasterisation with a built-in bitmap font stands in for a GPU renderer and real text shaping; completeness_inventory enumerates the gaps honestly.
+- CPU rasterisation with a built-in bitmap font stands in for a GPU renderer and real text shaping; GPU detection is probe-only until a real GPU backend lands; completeness_inventory enumerates the gaps honestly.
 - @assumed(review-by: 2027-01-20) Rattle .rt scaffold is not yet compiled by the research-preview toolchain.

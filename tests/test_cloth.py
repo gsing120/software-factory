@@ -5,6 +5,9 @@ from pathlib import Path
 
 from software_factory.cloth import (
     CORRECTOR_KIND,
+    CorrectionSample,
+    RidgeCorrector,
+    bench_neural_corrector,
     ClothConfig,
     LearnedCorrector,
     PatternPiece,
@@ -141,25 +144,81 @@ class GarmentTests(unittest.TestCase):
 
 
 class CorrectorTests(unittest.TestCase):
-    def test_ridge_corrector_fits_own_samples_and_labels_honestly(self) -> None:
-        samples = collect_correction_samples(winds=(0.0, 2.0, -2.0), steps=15)
+    def test_mlp_corrector_is_real_neural_net_trained_from_scratch(self) -> None:
+        samples = collect_correction_samples(
+            winds=(-3.0, -1.0, 0.0, 1.0, 3.0), wind_xs=(0.0,), steps=30)
         corrector = LearnedCorrector.fit(samples)
         description = corrector.describe()
         self.assertEqual(description["kind"], CORRECTOR_KIND)
-        self.assertFalse(description["is_neural_network"])
+        self.assertTrue(description["is_neural_network"])
+        self.assertTrue(description["trained_from_scratch"])
         self.assertFalse(description["pretrained_weights"])
-        self.assertEqual(description["sample_count"], 3)
-        self.assertGreaterEqual(corrector.train_rmse, 0.0)
+        self.assertFalse(description["external_training_data"])
+        self.assertEqual(description["architecture"], [24, 16, 3])
+        self.assertGreater(description["parameter_count"], 400)
+        self.assertLess(description["final_loss"], description["initial_loss"])
+        self.assertEqual(description["sample_count"], len(samples))
         cloth = make_grid_cloth(6, 6, pin="top")
         delta = corrector.apply(cloth, max_shift=0.01)
         self.assertLessEqual(sum(d * d for d in delta) ** 0.5, 0.01 + 1e-12)
-        self.assertEqual(len(extract_features(cloth)), 8)
+        self.assertEqual(len(extract_features(cloth)), 24)
+        # Serialization round-trip preserves predictions exactly.
+        clone = LearnedCorrector.from_dict(corrector.to_dict())
+        self.assertEqual(clone.predict(samples[0].features),
+                         corrector.predict(samples[0].features))
+        # Deterministic: same seed + samples -> identical weights.
+        again = LearnedCorrector.fit(samples)
+        self.assertEqual(again.weights, corrector.weights)
+
+    def test_mlp_backprop_gradient_matches_finite_difference(self) -> None:
+        samples = [
+            CorrectionSample(features=(float(i), float(i * i) / 10.0, 1.0),
+                             target_delta=(0.001 * i, -0.002 * i, 0.0005 * i))
+            for i in range(-3, 4)
+        ]
+        net = LearnedCorrector.fit(samples, hidden_layers=(5,), epochs=3)
+        xs = [net._standardize(s.features) for s in samples]
+        ys = [tuple((s.target_delta[a] - net.target_mean[a]) / net.target_std[a]
+                    for a in range(3)) for s in samples]
+        grad_w, _ = net._gradients(xs, ys, 0.08)
+        eps = 1e-6
+        original = net.weights[0][2][1]
+        net.weights[0][2][1] = original + eps
+        plus = net._loss(xs, ys, 0.08)
+        net.weights[0][2][1] = original - eps
+        minus = net._loss(xs, ys, 0.08)
+        net.weights[0][2][1] = original
+        self.assertAlmostEqual(grad_w[0][2][1], (plus - minus) / (2 * eps), places=5)
+
+    def test_ridge_baseline_still_available_and_labelled(self) -> None:
+        samples = collect_correction_samples(
+            winds=(-2.0, 0.0, 2.0), wind_xs=(0.0,), steps=20)
+        ridge = RidgeCorrector.fit(samples)
+        self.assertFalse(ridge.describe()["is_neural_network"])
+        self.assertEqual(len(ridge.predict(samples[0].features)), 3)
+
+    def test_neural_bench_heldout_helps_vs_coarse_xpbd_only(self) -> None:
+        result = bench_neural_corrector(
+            train_winds=(-4.0, -2.0, 0.0, 2.0, 4.0), wind_xs=(-1.5, 1.5),
+            heldout_winds=(-3.0, 1.0), heldout_wind_xs=(0.0,),
+            steps=30, epochs=250, repeats=1)
+        rmse = result["heldout_centroid_rmse_m"]
+        self.assertTrue(result["mlp_helps"], result)
+        self.assertLess(rmse["coarse_plus_mlp"], rmse["coarse_xpbd_only"])
+        self.assertGreater(result["mlp_error_reduction_vs_coarse_only"], 0.3)
+        self.assertGreater(result["speedup_vs_fine"], 1.5)
+        self.assertLess(result["final_loss"], result["initial_loss"])
+        ok, errors = verify_cloth_receipt(result["receipt"])
+        self.assertTrue(ok, errors)
 
     def test_corrector_rejects_empty_and_unfitted(self) -> None:
         with self.assertRaises(ValueError):
             LearnedCorrector.fit([])
         with self.assertRaises(ValueError):
-            LearnedCorrector().predict((1.0,) * 8)
+            LearnedCorrector().predict((1.0,) * 24)
+        with self.assertRaises(ValueError):
+            LearnedCorrector.fit(
+                [CorrectionSample((1.0, 2.0), (0.0, 0.0, 0.0))], hidden_layers=())
 
 
 class ReplayReceiptBenchTests(unittest.TestCase):
@@ -200,15 +259,15 @@ class ReplayReceiptBenchTests(unittest.TestCase):
             receipt_verified=True, tamper_detected=True,
         ))
         inventory = completeness_inventory()
-        self.assertFalse(inventory["is_neural_network"])
-        self.assertTrue(any("neural" in item for item in inventory["missing_by_design"]))
+        self.assertTrue(inventory["is_neural_network"])
+        self.assertTrue(any("pretrained" in item for item in inventory["missing_by_design"]))
         self.assertTrue(any("self_collision" in item for item in inventory["missing_by_design"]))
 
     def test_demo_wins(self) -> None:
         demo = demo_cloth()
         self.assertEqual(demo["verdict"], "win")
         self.assertTrue(demo["replay"]["identical"])
-        self.assertFalse(demo["corrector"]["is_neural_network"])
+        self.assertTrue(demo["corrector"]["is_neural_network"])
         self.assertLess(demo["soft_body"]["metrics"]["volume_error"], 0.15)
 
     def test_contract_and_rattle_scaffold_present(self) -> None:

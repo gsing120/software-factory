@@ -44,6 +44,7 @@ from .mesh import (
     compute_vertex_normals,
     orient_outward,
 )
+from .gpu import detect_gpu, select_render_backend
 from .scene import check_offline_safe
 
 _PI = math.pi
@@ -3343,6 +3344,7 @@ def detect_tier1_backends() -> dict[str, Any]:
             "available": bool(ffmpeg_path),
             "path": ffmpeg_path,
         },
+        "gpu": detect_gpu(),
         "preferred_backend": "tier0-stdlib-pbr",
     }
 
@@ -3543,6 +3545,20 @@ def render_pack_views(
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
     mode = (backend or "auto").strip().lower()
+
+    if mode in ("gpu", "gpu-optional"):
+        # GPU-optional: detect, then honestly fall back to tier0 CPU PBR.
+        selection = select_render_backend(mode, cpu_backend="tier0-stdlib-pbr")
+        outputs = render_pack_views(
+            parts, materials, cameras, rig, dest, backend="tier0-stdlib-pbr",
+            glb_path=glb_path, shadows=shadows, textures=textures,
+        )
+        for out in outputs:
+            out.metadata["requested_backend"] = mode
+            out.metadata["gpu_used"] = False
+            out.metadata["gpu_fallback_reason"] = selection["fallback_reason"]
+            out.metadata["gpu_detection"] = selection["detection"]
+        return outputs
 
     if mode in ("auto", "tier0", "tier0-stdlib-pbr"):
         outputs: list[RenderOutput] = []

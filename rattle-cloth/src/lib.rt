@@ -5,7 +5,8 @@
 // code or weights copied): a run wins only when strain and volume error stay
 // within budget, no residual penetration remains, deterministic replay is
 // identical, and the receipt verifies while tampering is detected. The
-// learned corrector is deterministic ridge regression, not a neural network.
+// learned corrector is a small MLP trained from scratch in stdlib;
+// no pretrained weights or external training data.
 
 #[total]
 pub fn cloth_is_win(
@@ -62,14 +63,14 @@ pub fn corrector_is_honest(
 ) -> bool
     ensures honest_labelling {
         result ≡ true →
-            is_neural_network ≡ false ∧
+            is_neural_network ≡ true ∧
             pretrained_weights ≡ false ∧
             external_training_data ≡ false ∧
             sample_count > 0
     }
-    ensures no_neural_claim {
-        is_neural_network ≡ true ∨ pretrained_weights ≡ true → result ≡ false
+    ensures no_pretrained_claim {
+        pretrained_weights ≡ true ∨ external_training_data ≡ true → result ≡ false
     }
 {
-    !is_neural_network && !pretrained_weights && !external_training_data && sample_count > 0
+    is_neural_network && !pretrained_weights && !external_training_data && sample_count > 0
 }
