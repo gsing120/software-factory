@@ -368,6 +368,24 @@ def run_bench(repo: Path) -> dict[str, Any]:
         ms,
     )
 
+    from .teardown import demo_teardown
+    teardown_demo, ms = _timed(lambda: demo_teardown(repo))
+    td_p = teardown_demo["proof_numbers"]
+    td_c = teardown_demo["checks"]
+    task(
+        "teardown:fastlane-dissect-and-rebuild",
+        teardown_demo["verdict"] == "win"
+        and td_c["receipt_verified"]
+        and td_c["tamper_detected"]
+        and td_c["contract_guard_passed"]
+        and td_c["work_order_valid"]
+        and td_c["clean_room_verified"],
+        f"files={td_p['matched_files']} symbols={td_p['symbols']} "
+        f"edges={td_p['call_graph_edges']}({td_p['resolved_call_edges']} resolved) "
+        f"flow={td_p['data_flow_hops']} clean_room=True",
+        ms,
+    )
+
     # ------------------------------------------------------------------
     # Measured Speed Proofs vs Naive Baselines (interleaved, zero-sleep)
     # ------------------------------------------------------------------

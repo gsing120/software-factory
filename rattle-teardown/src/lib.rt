@@ -1,0 +1,56 @@
+#![targets("x86_64-linux")]
+
+// Rattle Teardown verdict core, written in Rattle (.rt).
+// Clean-room feature dissection and contract-first rebuild: a teardown ships
+// only when files, entry points, and symbols are mapped with proof, zero
+// proprietary source lines are copied, and receipt verification succeeds.
+
+#[total]
+pub fn teardown_is_win(
+    matched_files: u32,
+    entry_points: u32,
+    symbols: u32,
+    copied_source_lines: u32,
+    receipt_verified: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            matched_files > 0 ∧
+            entry_points > 0 ∧
+            symbols > 0 ∧
+            copied_source_lines ≡ 0 ∧
+            receipt_verified ≡ true
+    }
+    ensures default_deny_empty {
+        matched_files ≡ 0 ∨ entry_points ≡ 0 ∨ symbols ≡ 0 → result ≡ false
+    }
+    ensures clean_room_enforced {
+        copied_source_lines > 0 → result ≡ false
+    }
+    ensures receipt_required {
+        receipt_verified ≡ false → result ≡ false
+    }
+{
+    matched_files > 0 && entry_points > 0 && symbols > 0 && copied_source_lines == 0 && receipt_verified
+}
+
+#[total]
+pub fn rebuild_is_clean_room(
+    has_contract: bool,
+    has_acceptance_cmd: bool,
+    copied_source_lines: u32,
+    receipt_verified: bool,
+) -> bool
+    ensures valid_rebuild {
+        result ≡ true →
+            has_contract ≡ true ∧
+            has_acceptance_cmd ≡ true ∧
+            copied_source_lines ≡ 0 ∧
+            receipt_verified ≡ true
+    }
+    ensures deny_copied_source {
+        copied_source_lines > 0 → result ≡ false
+    }
+{
+    has_contract && has_acceptance_cmd && copied_source_lines == 0 && receipt_verified
+}

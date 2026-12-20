@@ -149,6 +149,17 @@ def _tool_scene_render(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tool_teardown_analyze(args: dict[str, Any]) -> dict[str, Any]:
+    from .teardown import analyze_feature
+
+    repo = Path(str(args.get("repo") or ".")).resolve()
+    return analyze_feature(
+        repo,
+        str(args["feature"]),
+        max_files=int(args.get("max_files") or 2000),
+    )
+
+
 TOOLS: dict[str, dict[str, Any]] = {
     "recall_query": {
         "description": "Semantic search over a repo's contracts, docs, lessons and code, in-process under a 10ms budget. Ask in your own words before editing.",
@@ -236,6 +247,15 @@ TOOLS: dict[str, dict[str, Any]] = {
             "skill": {"type": "string", "default": ""}},
             "required": ["sentence"]},
         "handler": _tool_scene_render,
+    },
+    "teardown_analyze": {
+        "description": "Rattle Teardown clean-room feature dissection: maps entry points, files, symbols, call graph edges (Python AST + JS/TS regex), data flow, and external deps with an offline-verifiable SHA-256 receipt. Analyze only code you have legal rights to inspect.",
+        "inputSchema": {"type": "object", "properties": {
+            "feature": {"type": "string"},
+            "repo": {"type": "string", "default": "."},
+            "max_files": {"type": "integer", "default": 2000}},
+            "required": ["feature"]},
+        "handler": _tool_teardown_analyze,
     },
 }
 

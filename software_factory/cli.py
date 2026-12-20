@@ -1082,6 +1082,131 @@ def _cmd_scene(args: argparse.Namespace) -> int:
         )
     return 0 if result["verdict"] == "win" else 1
 
+def _cmd_teardown(args: argparse.Namespace) -> int:
+    from .teardown import (
+        analyze_feature,
+        build_rebuild_work_order,
+        demo_teardown,
+        extract_contract,
+        scaffold_teardown,
+    )
+
+    if args.teardown_cmd == "plan":
+        written = scaffold_teardown(Path(args.repo))
+        print(
+            json.dumps({"scaffolded": [str(p) for p in written]}, indent=2)
+            if args.json
+            else f"Rattle Teardown plan: scaffolded {[str(p) for p in written] or 'already current'}"
+        )
+        return 0
+
+    if args.teardown_cmd == "demo":
+        repo_arg = Path(args.repo).resolve() if getattr(args, "repo", "") else None
+        result = demo_teardown(repo=repo_arg)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            p = result["proof_numbers"]
+            c = result["checks"]
+            print(
+                f"Rattle Teardown demo ({result['demo']}): verdict={result['verdict']} | "
+                f"files={p['matched_files']} ({p['primary_files']} primary) | "
+                f"entry_points={p['entry_points']} | symbols={p['symbols']} | "
+                f"call_edges={p['call_graph_edges']} ({p['resolved_call_edges']} resolved) | "
+                f"data_flow={p['data_flow_hops']} | third_party_deps={p['third_party_deps']} | "
+                f"time={p['analysis_ms']}ms"
+            )
+            print(
+                f"  checks: receipt_verified={c['receipt_verified']} "
+                f"tamper_detected={c['tamper_detected']} "
+                f"contract_guard={c['contract_guard_passed']} "
+                f"work_order_valid={c['work_order_valid']} "
+                f"clean_room={c['clean_room_verified']}"
+            )
+            print(f"  work_order={result['work_order_id']} contract={result['contract_path']} sha256={result['receipt_sha256'][:16]}...")
+        return 0 if result["verdict"] == "win" else 1
+
+    repo = Path(args.repo).resolve()
+    try:
+        feature_map = analyze_feature(
+            repo,
+            args.feature,
+            max_files=getattr(args, "max_files", 2000),
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.teardown_cmd == "analyze":
+        if args.out:
+            out_path = Path(args.out).resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(feature_map, indent=2), encoding="utf-8")
+        if args.json:
+            print(json.dumps(feature_map, indent=2))
+        else:
+            m = feature_map["metrics"]
+            print(
+                f"Rattle Teardown analyze [{feature_map['feature']}]: verdict={feature_map['verdict']} | "
+                f"files={m['matched_files']} entry_points={m['entry_points_count']} "
+                f"symbols={m['symbols_count']} call_edges={m['call_edges_count']} "
+                f"({m['resolved_edges_count']} resolved) data_flow={m['data_flow_edges_count']} "
+                f"third_party={m['external_third_party_count']} ({m['analysis_ms']}ms)"
+            )
+            for f in feature_map["files"][:10]:
+                print(f"  [{f['role']:<10}] {f['path']} ({f['language']}, {f['symbol_count']} symbols, sha256={f['sha256'][:12]}...)")
+            for ep in feature_map["entry_points"][:10]:
+                print(f"  entry [{ep['kind']}] {ep['name']} -> {ep['file']}:{ep['line']}")
+            print(f"  receipt={feature_map['receipt']['payload_sha256'][:16]}... | {feature_map['license_notice']}")
+        return 0 if feature_map["verdict"] == "win" else 1
+
+    if feature_map["verdict"] != "win":
+        err_payload = {
+            "tool": "rattle-teardown",
+            "verdict": "rejected",
+            "feature": args.feature,
+            "reasons": feature_map["reasons"],
+        }
+        if getattr(args, "json", False) or args.teardown_cmd == "rebuild":
+            print(json.dumps(err_payload, indent=2))
+        else:
+            print(f"error: teardown rejected: {'; '.join(feature_map['reasons'])}", file=sys.stderr)
+        return 1
+
+    if args.teardown_cmd == "contract":
+        contract = extract_contract(
+            feature_map,
+            target_project=args.target_project,
+        )
+        if args.out:
+            out_path = Path(args.out).resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if out_path.suffix.lower() == ".json":
+                out_path.write_text(json.dumps(contract, indent=2), encoding="utf-8")
+            else:
+                out_path.write_text(contract["contract_markdown"], encoding="utf-8")
+        if args.json:
+            print(json.dumps(contract, indent=2))
+        else:
+            print(contract["contract_markdown"], end="")
+        return 0
+
+    # rebuild: emit factory work order JSON consumable by `sf run --orders`
+    rebuild = build_rebuild_work_order(
+        feature_map,
+        target_module=args.target_module,
+        target_test=args.target_test,
+        order_id=args.order_id,
+    )
+    rendered = json.dumps(rebuild, indent=2)
+    if args.out:
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0 if rebuild["verdict"] == "win" else 1
+
+
 def _cmd_trace(args: argparse.Namespace) -> int:
     from .trace import demo_trace, scaffold_trace, trace_report
     if args.trace_cmd == "plan":
@@ -1388,6 +1513,40 @@ def build_parser() -> argparse.ArgumentParser:
     psc_demo.add_argument("--out", default="", help="Optional output directory for demo artifacts")
     psc_demo.add_argument("--json", action="store_true")
     p_scene.set_defaults(func=_cmd_scene)
+
+    p_teardown = sub.add_parser("teardown", help="Rattle Teardown: clean-room feature dissection, contract draft, and rebuild work order")
+    td_sub = p_teardown.add_subparsers(dest="teardown_cmd", required=True)
+    ptd_analyze = td_sub.add_parser("analyze", help="Dissect a feature into entry points, files, symbols, AST/regex call graph, data flow, external deps")
+    ptd_analyze.add_argument("repo", nargs="?", default=".", help="Target repository directory")
+    ptd_analyze.add_argument("--feature", required=True, help="Feature name or slug to dissect")
+    ptd_analyze.add_argument("--max-files", type=int, default=2000)
+    ptd_analyze.add_argument("--out", default="", help="Optional output JSON path")
+    ptd_analyze.add_argument("--json", action="store_true")
+
+    ptd_contract = td_sub.add_parser("contract", help="Extract a clean-room Rattle contract draft from feature behavior")
+    ptd_contract.add_argument("repo", nargs="?", default=".", help="Target repository directory")
+    ptd_contract.add_argument("--feature", required=True, help="Feature name or slug to dissect")
+    ptd_contract.add_argument("--target-project", default="", help="Optional destination project name")
+    ptd_contract.add_argument("--out", default="", help="Optional output path (.md or .json)")
+    ptd_contract.add_argument("--json", action="store_true")
+
+    ptd_rebuild = td_sub.add_parser("rebuild", help="Emit factory work order JSON to rebuild feature clean-room under contract")
+    ptd_rebuild.add_argument("repo", nargs="?", default=".", help="Target repository directory")
+    ptd_rebuild.add_argument("--feature", required=True, help="Feature name or slug to dissect")
+    ptd_rebuild.add_argument("--target-module", default="", help="Target implementation module path")
+    ptd_rebuild.add_argument("--target-test", default="", help="Target test file path")
+    ptd_rebuild.add_argument("--order-id", default="", help="Optional explicit WorkOrder ID")
+    ptd_rebuild.add_argument("--out", default="", help="Optional output path for work order JSON")
+    ptd_rebuild.add_argument("--json", action="store_true")
+
+    ptd_demo = td_sub.add_parser("demo", help="Self-teardown proof: dissect factory Fastlane feature with proof numbers")
+    ptd_demo.add_argument("--repo", default="", help="Optional repo path (defaults to software-factory repo)")
+    ptd_demo.add_argument("--json", action="store_true")
+
+    ptd_plan = td_sub.add_parser("plan", help="Scaffold Rattle teardown contract + .rt verdict core")
+    ptd_plan.add_argument("--repo", default=".")
+    ptd_plan.add_argument("--json", action="store_true")
+    p_teardown.set_defaults(func=_cmd_teardown)
 
     p_trace = sub.add_parser("trace", help="Rattle Trace: unified logs/metrics/traces/errors for factory runs")
     trace_sub = p_trace.add_subparsers(dest="trace_cmd", required=True)
