@@ -1,0 +1,456 @@
+"""Command-line interface for ``software-factory`` (``sf``)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Sequence
+
+from .config import FactoryConfig
+from .doctor import audit_repo
+from .engine import FactoryEngine
+from .gates import verify_receipt_file
+from .intake import fetch_github_issues, parse_markdown_spec
+from .ledger import FactoryLedger, validate_dag
+from .models import FactoryState, WorkOrder
+from .runners import AgentRunner, AgyRunner, CommandRunner, MockRunner
+
+STARTER_AGENTS_MD = """# AGENTS.md
+
+Command-first instructions for autonomous coding agents.
+
+## Verification
+
+- Test command: `python3 -m unittest discover -s tests -v`
+
+## Rules
+
+- Keep changes minimal and scoped to the assigned work order.
+- Do not modify sealed holdout tests.
+- Ensure all deterministic gates pass before finishing.
+"""
+
+
+def _build_runner(cfg: FactoryConfig) -> AgentRunner:
+    if cfg.runner == "agy":
+        return AgyRunner(cfg.agy_bin)
+    if cfg.runner == "cmd":
+        return CommandRunner(cfg.cmd_template)
+    return MockRunner()
+
+
+def _cmd_models(args: argparse.Namespace) -> int:
+    cfg = FactoryConfig.load(repo_root=Path(args.repo).resolve() if args.repo else None)
+    data = {tier: profile.to_dict() for tier, profile in cfg.models.items()}
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    print(f"{'TIER':<14} {'MODEL ID':<26} {'EFFORT':<8} {'MAX TOK':>8} {'IN $/1M':>8} {'OUT $/1M':>9}")
+    print("-" * 79)
+    for tier, p in cfg.models.items():
+        print(
+            f"{tier:<14} {p.model_id:<26} {p.effort:<8} "
+            f"{p.max_prompt_tokens:>8} {p.input_cost_per_1m:>8.2f} {p.output_cost_per_1m:>9.2f}"
+        )
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).resolve()
+    repo.mkdir(parents=True, exist_ok=True)
+    cfg = FactoryConfig(mode=args.mode, runner=args.runner, base_branch=args.base_branch)
+
+    toml_path = repo / "factory.toml"
+    if not toml_path.exists() or args.force:
+        toml_path.write_text(cfg.to_toml(), encoding="utf-8")
+        print(f"wrote {toml_path}")
+    else:
+        print(f"exists {toml_path} (use --force to overwrite)")
+
+    agents_path = repo / "AGENTS.md"
+    if not agents_path.exists():
+        agents_path.write_text(STARTER_AGENTS_MD, encoding="utf-8")
+        print(f"wrote {agents_path}")
+
+    factory_dir = repo / ".factory"
+    factory_dir.mkdir(parents=True, exist_ok=True)
+    fi_gi = factory_dir / ".gitignore"
+    fi_gi.write_text("worktrees/\nstate.json\nevents.jsonl\nreceipts/\nmemory.jsonl\n", encoding="utf-8")
+    print(f"initialized {factory_dir}")
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).resolve()
+    cfg = FactoryConfig.load(repo_root=repo)
+    report = audit_repo(repo, cfg)
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(f"software-factory doctor: {report.repo_root} -> {report.score}/{report.max_score}")
+        for chk in report.checks:
+            mark = "PASS" if chk.passed else "FAIL"
+            print(f"  [{mark}] {chk.name:<18} {chk.points:>2}/{chk.max_points:<2}  {chk.detail}")
+            if not chk.passed and chk.fix:
+                print(f"         fix: {chk.fix}")
+    if report.score < args.fail_under:
+        return 1
+    return 0
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).resolve()
+    spec_path = Path(args.spec).resolve()
+    if not spec_path.is_file():
+        print(f"error: spec file not found: {spec_path}", file=sys.stderr)
+        return 1
+    spec_text = spec_path.read_text(encoding="utf-8")
+    cfg = FactoryConfig.load(repo_root=repo)
+    if args.runner:
+        cfg.runner = args.runner
+    ledger = FactoryLedger(repo / ".factory")
+
+    if args.offline:
+        orders = parse_markdown_spec(spec_text)
+        validate_dag(orders)
+        state = FactoryState(
+            run_id=f"run-{uuid.uuid4().hex[:8]}",
+            repo_root=str(repo),
+            base_branch=cfg.base_branch,
+            mode=cfg.mode,
+            orders=orders,
+            status="planned",
+        )
+        ledger.save_state(state)
+    else:
+        engine = FactoryEngine(repo, cfg, _build_runner(cfg), ledger=ledger, log_fn=print)
+        state = engine.plan_from_spec(spec_text)
+
+    print(f"planned {len(state.orders)} work order(s) in run {state.run_id} -> {ledger.state_path}")
+    for o in state.orders:
+        deps = f" depends_on={o.depends_on}" if o.depends_on else ""
+        print(f"  - {o.id}: {o.title} (complexity={o.complexity:.2f}{deps})")
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).resolve()
+    cfg = FactoryConfig.load(repo_root=repo)
+    if args.mode:
+        cfg.mode = args.mode
+    if args.runner:
+        cfg.runner = args.runner
+    if args.max_tokens is not None:
+        cfg.budget.max_total_tokens = args.max_tokens
+    if args.max_parallel is not None:
+        cfg.budget.max_parallel = args.max_parallel
+    cfg.validate()
+
+    ledger = FactoryLedger(repo / ".factory")
+    if args.orders:
+        raw = json.loads(Path(args.orders).read_text(encoding="utf-8"))
+        items = raw["orders"] if isinstance(raw, dict) else raw
+        orders = [WorkOrder.from_dict(x) for x in items]
+        validate_dag(orders)
+        state = FactoryState(
+            run_id=f"run-{uuid.uuid4().hex[:8]}",
+            repo_root=str(repo),
+            base_branch=cfg.base_branch,
+            mode=cfg.mode,
+            orders=orders,
+            status="planned",
+        )
+        ledger.save_state(state)
+    else:
+        state = None
+
+    engine = FactoryEngine(repo, cfg, _build_runner(cfg), ledger=ledger, log_fn=print)
+    final = engine.run(state=state, resume=args.resume)
+    print(
+        f"run {final.run_id}: {final.status} | "
+        f"tokens={final.total_usage.total_tokens} cost=${final.total_usage.cost_usd:.4f}"
+    )
+    return 0 if final.status == "completed" else 1
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).resolve()
+    ledger = FactoryLedger(repo / ".factory")
+    state = ledger.load_state()
+    if state is None:
+        print("No factory state found.", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(state.to_dict(), indent=2))
+        return 0
+    print(
+        f"run={state.run_id} status={state.status} mode={state.mode} "
+        f"tokens={state.total_usage.total_tokens} cost=${state.total_usage.cost_usd:.4f}"
+    )
+    print(f"{'ID':<10} {'STATUS':<10} {'TIER':<12} {'ATT':>3} {'TOKENS':>8} {'RECEIPT'}")
+    print("-" * 74)
+    for o in state.orders:
+        rec_name = Path(o.receipt_path).name if o.receipt_path else "-"
+        print(
+            f"{o.id:<10} {o.status:<10} {(o.assigned_tier or '-'):<12} "
+            f"{len(o.attempts):>3} {o.total_usage().total_tokens:>8} {rec_name}"
+        )
+    return 0
+
+
+def _cmd_verify_receipt(args: argparse.Namespace) -> int:
+    key = args.key if args.key is not None else os.environ.get("SF_RECEIPT_KEY", "")
+    ok, errors = verify_receipt_file(Path(args.receipt), signing_key=key)
+    if args.json:
+        print(json.dumps({"valid": ok, "errors": errors}, indent=2))
+    else:
+        if ok:
+            print(f"VALID: {args.receipt}")
+        else:
+            print(f"INVALID: {args.receipt}")
+            for err in errors:
+                print(f"  - {err}")
+    return 0 if ok else 1
+
+
+def _cmd_issues(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).resolve()
+    cfg = FactoryConfig.load(repo_root=repo)
+    orders = fetch_github_issues(repo, label=args.label, limit=args.limit)
+    ledger = FactoryLedger(repo / ".factory")
+    state = FactoryState(
+        run_id=f"gh-{uuid.uuid4().hex[:8]}",
+        repo_root=str(repo),
+        base_branch=cfg.base_branch,
+        mode=cfg.mode,
+        orders=orders,
+        status="planned",
+    )
+    ledger.save_state(state)
+    print(f"imported {len(orders)} GitHub issue(s) with label '{args.label}' -> {ledger.state_path}")
+    return 0
+
+
+def _run_demo_git(args: list[str], cwd: Path) -> None:
+    subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True)
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    """Run a zero-token E2E demonstration in a real temporary git repository."""
+    if args.dir:
+        demo_root = Path(args.dir).resolve()
+        demo_root.mkdir(parents=True, exist_ok=True)
+        temp_ctx = None
+    else:
+        temp_ctx = tempfile.TemporaryDirectory(prefix="sf-demo-")
+        demo_root = Path(temp_ctx.name)
+
+    try:
+        # Initialize demo git repository with a sealed holdout test
+        _run_demo_git(["init", "-b", "main"], demo_root)
+        _run_demo_git(["config", "user.name", "Demo User"], demo_root)
+        _run_demo_git(["config", "user.email", "demo@example.com"], demo_root)
+        (demo_root / "AGENTS.md").write_text(STARTER_AGENTS_MD, encoding="utf-8")
+        (demo_root / "calc.py").write_text("def add(a, b):\n    return 0\n", encoding="utf-8")
+        (demo_root / "strings.py").write_text("def slugify(text):\n    return ''\n", encoding="utf-8")
+        (demo_root / "tests").mkdir(exist_ok=True)
+        (demo_root / "tests" / "test_demo.py").write_text(
+            "import unittest\n"
+            "from calc import add\n"
+            "from strings import slugify\n"
+            "class DemoTest(unittest.TestCase):\n"
+            "    def test_add(self): self.assertEqual(add(2, 3), 5)\n"
+            "    def test_slugify(self): self.assertEqual(slugify('Hello World'), 'hello-world')\n",
+            encoding="utf-8",
+        )
+        (demo_root / "tests" / "holdout_crypto.py").write_text(
+            "import unittest\n"
+            "from parser_core import parse_expr\n"
+            "class HoldoutTest(unittest.TestCase):\n"
+            "    def test_precedence(self): self.assertEqual(parse_expr('2 + 3 * 4'), 14)\n",
+            encoding="utf-8",
+        )
+        (demo_root / ".gitignore").write_text(".factory/\n__pycache__/\n", encoding="utf-8")
+        _run_demo_git(["add", "."], demo_root)
+        _run_demo_git(["commit", "-m", "initial demo repo"], demo_root)
+
+        plan_orders = [
+            {
+                "id": "WO-01",
+                "title": "Implement add()",
+                "description": "Implement integer addition in calc.py.",
+                "depends_on": [],
+                "scope_files": ["calc.py"],
+                "acceptance_cmd": "python3 -c \"from calc import add; assert add(2, 3) == 5\"",
+                "complexity": 0.2,
+                "priority": 10,
+            },
+            {
+                "id": "WO-02",
+                "title": "Implement slugify()",
+                "description": "Lowercase and hyphenate words in strings.py.",
+                "depends_on": [],
+                "scope_files": ["strings.py"],
+                "acceptance_cmd": "python3 -c \"from strings import slugify; assert slugify('Hello World') == 'hello-world'\"",
+                "complexity": 0.25,
+                "priority": 10,
+            },
+            {
+                "id": "WO-03",
+                "title": "Implement expression evaluator",
+                "description": "Evaluate arithmetic expressions with operator precedence.",
+                "depends_on": ["WO-01", "WO-02"],
+                "scope_files": ["parser_core.py"],
+                "sealed_files": ["tests/holdout_crypto.py"],
+                "acceptance_cmd": "python3 -c \"from parser_core import parse_expr; assert parse_expr('1+2') == 3\"",
+                "holdout_cmd": "python3 -m unittest tests/holdout_crypto.py",
+                "complexity": 0.55,
+                "priority": 20,
+            },
+        ]
+
+        def demo_coder(meta: dict, workdir: Path, profile, prompt: str) -> tuple[bool, str]:
+            oid = meta["order_id"]
+            attempt = meta["attempt"]
+            if oid == "WO-01":
+                (workdir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+                return True, "implemented add()"
+            if oid == "WO-02":
+                (workdir / "strings.py").write_text(
+                    "def slugify(text):\n    return '-'.join(text.lower().split())\n",
+                    encoding="utf-8",
+                )
+                return True, "implemented slugify()"
+            if oid == "WO-03":
+                if attempt < 3:
+                    # Simulate Helium missing operator precedence so it escalates to Carbon
+                    (workdir / "parser_core.py").write_text(
+                        "def parse_expr(expr):\n    parts = expr.split('+')\n    return sum(int(p.strip()) for p in parts if p.strip().isdigit())\n",
+                        encoding="utf-8",
+                    )
+                    return True, f"naive parser attempt {attempt}"
+                # Carbon solves operator precedence cleanly
+                (workdir / "parser_core.py").write_text(
+                    "import ast\n"
+                    "def parse_expr(expr):\n"
+                    "    node = ast.parse(expr, mode='eval').body\n"
+                    "    def _eval(n):\n"
+                    "        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)): return n.value\n"
+                    "        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add): return _eval(n.left) + _eval(n.right)\n"
+                    "        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult): return _eval(n.left) * _eval(n.right)\n"
+                    "        raise ValueError('unsupported')\n"
+                    "    return _eval(node)\n",
+                    encoding="utf-8",
+                )
+                return True, "AST precedence evaluator implemented by Carbon"
+            return True, "done"
+
+        cfg = FactoryConfig(mode=args.mode, runner="mock", base_branch="main")
+        cfg.gates.test_cmd = ""
+        cfg.budget.max_helium_attempts = 2
+        cfg.budget.max_parallel = 2
+
+        runner = MockRunner(plan_orders=plan_orders, coder_handler=demo_coder)
+        ledger = FactoryLedger(demo_root / ".factory")
+        engine = FactoryEngine(demo_root, cfg, runner, ledger=ledger, log_fn=print)
+
+        print(f"=== software-factory demo ({args.mode} mode) ===")
+        state = engine.plan_from_spec("Demo: build calc, strings, and precedence parser")
+        final = engine.run(state=state)
+
+        print("\n=== Summary ===")
+        all_valid = True
+        for o in final.orders:
+            route = " -> ".join(f"{r.tier}({r.outcome})" for r in o.attempts)
+            valid, _ = verify_receipt_file(Path(o.receipt_path)) if o.receipt_path else (False, ["missing"])
+            all_valid = all_valid and valid
+            print(f"  {o.id}: {o.status} | route: {route} | receipt_valid={valid}")
+        lessons = ledger.load_lessons()
+        print(
+            f"  status={final.status} | total_tokens={final.total_usage.total_tokens} | "
+            f"est_cost=${final.total_usage.cost_usd:.4f} | failure_lessons={len(lessons)}"
+        )
+        return 0 if (final.status == "completed" and all_valid) else 1
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sf",
+        description="Open-source autonomous software factory (Neon orchestrator, Helium coder, Carbon hard escalation).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize factory.toml and starter AGENTS.md")
+    p_init.add_argument("--repo", default=".")
+    p_init.add_argument("--mode", choices=["light", "dark"], default="light")
+    p_init.add_argument("--runner", choices=["agy", "cmd", "mock"], default="agy")
+    p_init.add_argument("--base-branch", default="main")
+    p_init.add_argument("--force", action="store_true")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_doc = sub.add_parser("doctor", help="Audit repository readiness (0-100)")
+    p_doc.add_argument("--repo", default=".")
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.add_argument("--fail-under", type=int, default=0)
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_models = sub.add_parser("models", help="Show 3-tier model routing table")
+    p_models.add_argument("--repo", default="")
+    p_models.add_argument("--json", action="store_true")
+    p_models.set_defaults(func=_cmd_models)
+
+    p_plan = sub.add_parser("plan", help="Decompose a spec file into a validated DAG")
+    p_plan.add_argument("spec")
+    p_plan.add_argument("--repo", default=".")
+    p_plan.add_argument("--runner", choices=["agy", "cmd", "mock"], default="")
+    p_plan.add_argument("--offline", action="store_true")
+    p_plan.set_defaults(func=_cmd_plan)
+
+    p_run = sub.add_parser("run", help="Execute planned DAG work orders")
+    p_run.add_argument("--repo", default=".")
+    p_run.add_argument("--resume", action="store_true")
+    p_run.add_argument("--mode", choices=["light", "dark"], default="")
+    p_run.add_argument("--runner", choices=["agy", "cmd", "mock"], default="")
+    p_run.add_argument("--orders", default="", help="Optional JSON file with pre-built work orders")
+    p_run.add_argument("--max-tokens", type=int, default=None)
+    p_run.add_argument("--max-parallel", type=int, default=None)
+    p_run.set_defaults(func=_cmd_run)
+
+    p_status = sub.add_parser("status", help="Show DAG status, routing trace, and token usage")
+    p_status.add_argument("--repo", default=".")
+    p_status.add_argument("--json", action="store_true")
+    p_status.set_defaults(func=_cmd_status)
+
+    p_ver = sub.add_parser("verify-receipt", help="Verify a signed receipt offline")
+    p_ver.add_argument("receipt")
+    p_ver.add_argument("--key", default=None)
+    p_ver.add_argument("--json", action="store_true")
+    p_ver.set_defaults(func=_cmd_verify_receipt)
+
+    p_issues = sub.add_parser("issues", help="Import labeled GitHub issues as work orders")
+    p_issues.add_argument("--repo", default=".")
+    p_issues.add_argument("--label", default="factory-ready")
+    p_issues.add_argument("--limit", type=int, default=20)
+    p_issues.set_defaults(func=_cmd_issues)
+
+    p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
+    p_demo.add_argument("--dir", default="")
+    p_demo.add_argument("--mode", choices=["light", "dark"], default="dark")
+    p_demo.set_defaults(func=_cmd_demo)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))

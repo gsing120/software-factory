@@ -1,0 +1,72 @@
+[factory]
+mode = "light"
+runner = "agy"
+base_branch = "main"
+keep_failed_worktrees = true
+
+[budget]
+max_total_tokens = 250000
+max_cost_usd = 5.0
+max_wall_seconds = 1800
+max_attempts_per_order = 4
+max_helium_attempts = 2
+max_parallel = 2
+
+[gates]
+lint_cmd = ""
+typecheck_cmd = ""
+test_cmd = "python3 -m unittest discover -s tests -v"
+
+[models.orchestrator]
+tier = "orchestrator"
+model_id = "gemini-4-neon-high"
+effort = "high"
+max_prompt_tokens = 24000
+input_cost_per_1m = 1.25
+output_cost_per_1m = 10.0
+cache_read_cost_per_1m = 0.31
+
+[models.coder]
+tier = "coder"
+model_id = "gemini-helium-medium"
+effort = "medium"
+max_prompt_tokens = 12000
+input_cost_per_1m = 0.35
+output_cost_per_1m = 2.5
+cache_read_cost_per_1m = 0.09
+
+[models.coder_retry]
+tier = "coder_retry"
+model_id = "gemini-helium-high"
+effort = "high"
+max_prompt_tokens = 14000
+input_cost_per_1m = 0.50
+output_cost_per_1m = 3.5
+cache_read_cost_per_1m = 0.12
+
+[models.hard]
+tier = "hard"
+model_id = "gemini-4-carbon-high"
+effort = "high"
+max_prompt_tokens = 24000
+input_cost_per_1m = 2.50
+output_cost_per_1m = 15.0
+cache_read_cost_per_1m = 0.62
+
+[models.reviewer]
+tier = "reviewer"
+model_id = "gemini-4-neon-high"
+effort = "high"
+max_prompt_tokens = 16000
+input_cost_per_1m = 1.25
+output_cost_per_1m = 10.0
+cache_read_cost_per_1m = 0.31
+
+[models.triage]
+tier = "triage"
+model_id = "gemini-4-hydrogen-low"
+effort = "low"
+max_prompt_tokens = 6000
+input_cost_per_1m = 0.10
+output_cost_per_1m = 0.40
+cache_read_cost_per_1m = 0.025

@@ -1,0 +1,37 @@
+name: "Software Factory Audit"
+description: "Run software-factory readiness doctor or verify signed receipts in CI."
+inputs:
+  command:
+    description: "Subcommand to run: doctor or verify-receipt"
+    required: false
+    default: "doctor"
+  repo:
+    description: "Repository path to audit"
+    required: false
+    default: "."
+  fail-under:
+    description: "Minimum readiness score (0-100) for doctor"
+    required: false
+    default: "70"
+  receipt:
+    description: "Receipt JSON path when command is verify-receipt"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+    - name: Install software-factory
+      shell: bash
+      run: pip install --no-deps "${{ github.action_path }}"
+    - name: Run software-factory
+      shell: bash
+      run: |
+        if [ "${{ inputs.command }}" = "verify-receipt" ]; then
+          sf verify-receipt "${{ inputs.receipt }}"
+        else
+          sf doctor --repo "${{ inputs.repo }}" --fail-under "${{ inputs.fail-under }}"
+        fi

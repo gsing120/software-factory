@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Configure git identity for worktree tests
+        run: |
+          git config --global user.name "CI Bot"
+          git config --global user.email "ci@example.com"
+      - name: Run unit and E2E tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Run offline demo
+        run: python3 -m software_factory demo
+      - name: Run readiness doctor
+        run: python3 -m software_factory doctor --fail-under 80

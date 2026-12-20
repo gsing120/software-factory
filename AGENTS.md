@@ -1,0 +1,30 @@
+# AGENTS.md
+
+Command-first operating guide for coding agents working in `software-factory`.
+
+## Commands
+
+- Run tests: `python3 -m unittest discover -s tests -v`
+- Run demo: `python3 -m software_factory demo`
+- Repo readiness audit: `python3 -m software_factory doctor --fail-under 80`
+- Show model routing table: `python3 -m software_factory models`
+- Verify a signed receipt: `python3 -m software_factory verify-receipt <path>`
+
+## Architecture Rules
+
+- Python 3.11+ standard library only (zero third-party runtime dependencies).
+- Keep modules deep and cohesive under `software_factory/`:
+  - `config.py`, `models.py`, `router.py`, `context.py`, `ledger.py`,
+    `worktree.py`, `gates.py`, `runners.py`, `engine.py`, `doctor.py`,
+    `intake.py`, `cli.py`.
+- Model routing defaults: **Neon** (`gemini-4-neon-high`) orchestrates and performs routine cold reviews; **Helium** (`gemini-helium-medium` -> `gemini-helium-high`) codes routine work orders; **Carbon** (`gemini-4-carbon-high`) handles hard work orders and escalations.
+- Never pass coder reasoning traces into `pack_cold_review_prompt`.
+- Never leak write/cloud secrets into coder subprocess environments (`sanitized_env`).
+- Never modify sealed holdout files from a coder run; integrity hashing must reject tampering.
+- Never hardcode user-specific home paths or API keys.
+
+## Definition of Done
+
+1. `python3 -m unittest discover -s tests -v` passes with 0 errors.
+2. `python3 -m software_factory demo` exits 0 and verifies signed receipts.
+3. No secrets, temp directories, or `.factory/worktrees/` artifacts are committed.
