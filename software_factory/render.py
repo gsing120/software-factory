@@ -18,10 +18,13 @@ import hashlib
 import html as html_lib
 import json
 import math
+import multiprocessing
+import os
 import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1444,103 +1447,36 @@ def _shade_cornea_part(
     return drawn
 
 
-def render_parts_to_rgba(
-    parts: list[MeshPart],
-    materials: dict[str, Any],
-    cam: CameraSpec,
-    lights: LightRig | None = None,
-    *,
-    shadows: bool = True,
-    textures: dict[str, bytes] | None = None,
-) -> tuple[bytes, bytearray, dict[str, Any]]:
-    """Pure-stdlib PBR software rasterizer with smooth normals, GGX, skin SSS,
-    anisotropic hair, cornea dual catchlights, coarse key shadow map, and ACES Filmic.
+_TIER0_FORK_CTX: dict[str, Any] = {}
 
-    Returns ``(rgba_bytes, fg_mask, stats_dict)``.
-    """
-    t0 = time.perf_counter()
-    rig = lights or LightRig()
-    light_data = light_rig_lights(rig)
-    basis = camera_basis(cam)
 
-    w = int(cam.width)
-    h = int(cam.height)
-    total = w * h
+def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes, int]:
+    """Shade a horizontal row band [y0, y1) of the visibility buffer (fork-safe)."""
+    y0, y1 = band
+    ctx = _TIER0_FORK_CTX
+    w: int = ctx["w"]
+    h: int = ctx["h"]
+    vis_part = ctx["vis_part"]
+    vis_tri = ctx["vis_tri"]
+    vis_w0 = ctx["vis_w0"]
+    vis_w1 = ctx["vis_w1"]
+    opaque_parts = ctx["opaque_parts"]
+    part_albedo_tex = ctx["part_albedo_tex"]
+    light_data = ctx["light_data"]
+    shadow_map = ctx["shadow_map"]
+    shadow_params = ctx["shadow_params"]
+    basis = ctx["basis"]
+    cam = ctx["cam"]
+    has_ground_shadow = ctx["has_ground_shadow"]
+    foot_cx = ctx["foot_cx"]
+    foot_cy = ctx["foot_cy"]
+    foot_rad2 = ctx["foot_rad2"]
+    dx2_arr = ctx["dx2_arr"]
 
-    # Decode any referenced PNG textures once
-    decoded_tex: dict[str, tuple[int, int, bytes]] = {}
-    if textures:
-        for tname, tbytes in textures.items():
-            if isinstance(tbytes, (bytes, bytearray)) and len(tbytes) > 8:
-                try:
-                    decoded_tex[tname] = decode_png_rgba(bytes(tbytes))
-                except ValueError:
-                    continue
+    band_px = (y1 - y0) * w
+    rgba = bytearray(band_px * 4)
+    fg_mask = bytearray(band_px)
 
-    # Partition into opaque and transparent/cornea parts, ensuring smooth normals
-    opaque_parts: list[tuple[list[Vec], list[Vec], list[tuple[int, int, int]], list[tuple[float, float]], _ShadeMat]] = []
-    cornea_parts: list[tuple[list[Vec], list[Vec], list[tuple[int, int, int]], _ShadeMat]] = []
-
-    for part in parts:
-        mesh = part.mesh
-        if not mesh.vertices or not mesh.triangles:
-            continue
-        mat_obj = materials.get(part.material)
-        smat = _extract_material(mat_obj, part.material)
-        verts = mesh.vertices
-        tris = mesh.triangles
-        norms = part.normals if len(part.normals) == len(verts) else compute_vertex_normals(mesh)
-        if smat.is_cornea:
-            cornea_parts.append((verts, norms, tris, smat))
-        else:
-            uvs = part.uvs if len(part.uvs) == len(verts) else []
-            opaque_parts.append((verts, norms, tris, uvs, smat))
-
-    # Optional 128x128 key-light shadow map
-    shadow_map: array.array | None = None
-    shadow_params: tuple[float, ...] | None = None
-    if shadows and opaque_parts:
-        sm_res = _build_shadow_map(
-            [(v, t) for v, _, t, _, _ in opaque_parts],
-            light_data["key"]["direction"],
-            size=128,
-        )
-        if sm_res is not None:
-            shadow_map, shadow_params = sm_res
-
-    # Pass 1: Visibility buffer rasterization for all opaque parts
-    zbuf = array.array("f", [1e9]) * total
-    vis_part = array.array("h", [-1]) * total
-    vis_tri = array.array("i", [0]) * total
-    vis_w0 = array.array("f", [0.0]) * total
-    vis_w1 = array.array("f", [0.0]) * total
-
-    triangles_drawn = 0
-    for pi, (verts, _norms, tris, uvs, smat) in enumerate(opaque_parts):
-        double_sided = smat.alpha_mode == "MASK"
-        at_dec = decoded_tex.get(smat.alpha_tex) if smat.alpha_tex else None
-        triangles_drawn += _rasterize_opaque_to_vbuffer(
-            pi,
-            verts,
-            tris,
-            uvs,
-            double_sided,
-            at_dec,
-            smat.alpha_cutoff,
-            cam,
-            basis,
-            zbuf,
-            vis_part,
-            vis_tri,
-            vis_w0,
-            vis_w1,
-        )
-
-    # Pass 2: Deferred PBR shading (once per visible foreground pixel) + Studio cyclorama backdrop
-    rgba = bytearray(total * 4)
-    fg_mask = bytearray(total)
-
-    # Backdrop colors (pre-calibrated sRGB for smooth studio cyclorama radial vignette)
     bg_cr, bg_cg, bg_cb = light_data["backdrop_center_srgb"]
     bg_er, bg_eg, bg_eb = light_data["backdrop_edge_srgb"]
     bg_dr = bg_er - bg_cr
@@ -1548,48 +1484,18 @@ def render_parts_to_rgba(
     bg_db = bg_eb - bg_cb
     is_daylight = light_data["preset"] == "daylight"
 
-    # Ground contact shadow plane info (subtle studio floor shadow around z=0 when visible)
     right, cam_up, forward = basis
     rx, ry, rz = right
     ux, uy, uz = cam_up
     fx, fy, fz = forward
     cpx, cpy, cpz = cam.position
     is_ortho = cam.projection == "orthographic"
-    inv_w = 1.0 / max(w, 1)
     inv_h = 1.0 / max(h, 1)
     half_w = w * 0.5
     half_h = h * 0.5
     ortho_inv_scale = cam.ortho_height / max(h, 1)
     persp_inv_f = max(cam.sensor_width_mm, 1e-6) / (max(cam.focal_mm, 1e-6) * max(w, 1))
 
-    # Compute character XY ground footprint for subtle studio floor contact shadow
-    has_ground_shadow = False
-    foot_cx = 0.0
-    foot_cy = 0.0
-    foot_rad2 = 0.06
-    if shadows and opaque_parts:
-        min_z = 1e9
-        for verts, _, _, _, _ in opaque_parts:
-            for _, _, vz in verts:
-                if vz < min_z:
-                    min_z = vz
-        if min_z <= 0.08:
-            xs_low: list[float] = []
-            ys_low: list[float] = []
-            for verts, _, _, _, _ in opaque_parts:
-                for vx, vy, vz in verts:
-                    if vz <= min_z + 0.12:
-                        xs_low.append(vx)
-                        ys_low.append(vy)
-            if xs_low:
-                foot_cx = 0.5 * (min(xs_low) + max(xs_low))
-                foot_cy = 0.5 * (min(ys_low) + max(ys_low))
-                span_x = max(0.18, 0.72 * (max(xs_low) - min(xs_low)))
-                span_y = max(0.18, 0.72 * (max(ys_low) - min(ys_low)))
-                foot_rad2 = max(span_x, span_y) ** 2
-                has_ground_shadow = True
-
-    # Light constants unpacked into locals
     klx, kly, klz = light_data["key"]["direction"]
     kcr, kcg, kcb = light_data["key"]["color"]
     flx, fly, flz = light_data["fill"]["direction"]
@@ -1621,18 +1527,9 @@ def render_parts_to_rgba(
     hi_last = _TONEMAP_HI_LAST
     srgb_to_lin = _SRGB_BYTE_TO_LIN
     sqrt = math.sqrt
-    sin = math.sin
-    cos = math.cos
     inv_pi = _INV_PI
     pi = _PI
 
-    # Pre-resolve albedo textures per opaque part
-    part_albedo_tex: list[tuple[int, int, bytes] | None] = [
-        decoded_tex.get(smat.albedo_tex) if smat.albedo_tex else None
-        for _, _, _, _, smat in opaque_parts
-    ]
-
-    # Cached material/part locals for fast scanline coherence
     last_pi = -2
     p_verts: list[Vec] = []
     p_norms: list[Vec] = []
@@ -1650,15 +1547,12 @@ def render_parts_to_rgba(
     has_sss = has_pores = has_cc = has_aniso = has_sheen = False
 
     fg_count = 0
-    # Precompute normalized x^2 for backdrop radial vignette
-    dx2_arr = [((x + 0.5) * inv_w * 2.0 - 1.0) ** 2 for x in range(w)]
-
-    idx = 0
+    local_idx = 0
     p4 = 0
-    for y in range(h):
+    for y in range(y0, y1):
+        idx = y * w
         ny_ndc = (y + 0.5) * inv_h * 2.0 - 1.0
         dy2 = ny_ndc * ny_ndc
-        # For ortho camera, check if this row intersects near z=0 for subtle floor shadow
         row_has_floor_shadow = False
         if has_ground_shadow:
             if is_ortho:
@@ -1671,7 +1565,6 @@ def render_parts_to_rgba(
         for x in range(w):
             pi_cur = vis_part[idx]
             if pi_cur < 0:
-                # Studio cyclorama backdrop (smooth radial vignette or soft sky gradient)
                 if is_daylight:
                     t_bg = (y + 0.5) * inv_h * 0.72 + (dx2_arr[x] * 0.14)
                 else:
@@ -1701,7 +1594,6 @@ def render_parts_to_rgba(
                                     bg_b = int(bg_b * att)
                                     bb_b = int(bb_b * att)
                         else:
-                            # Horizontal ortho camera: subtle soft shadow strip just below z=0
                             gx = ox - foot_cx
                             d2_fl = gx * gx + (oz * 3.5) ** 2
                             if d2_fl < foot_rad2 and oz <= 0.02:
@@ -1719,7 +1611,7 @@ def render_parts_to_rgba(
                                 rdx = fx + sx_n * rx + sy_n * ux
                                 rdy = fy + sx_n * ry + sy_n * uy
                                 gx = cpx + t_fl * rdx - foot_cx
-                                gy = cpy + t_fl * rdy - foot_cy
+                                gy = oy_tmp = cpy + t_fl * rdy - foot_cy
                                 d2_fl = gx * gx + gy * gy
                                 if d2_fl < foot_rad2:
                                     att = 0.78 + 0.22 * (d2_fl / foot_rad2)
@@ -1732,11 +1624,12 @@ def render_parts_to_rgba(
                 rgba[p4 + 2] = bb_b
                 rgba[p4 + 3] = 255
                 idx += 1
+                local_idx += 1
                 p4 += 4
                 continue
 
             fg_count += 1
-            fg_mask[idx] = 1
+            fg_mask[local_idx] = 1
 
             if pi_cur != last_pi:
                 last_pi = pi_cur
@@ -1800,7 +1693,6 @@ def render_parts_to_rgba(
             w1 = vis_w1[idx]
             w2 = 1.0 - w0 - w1
 
-            # Interpolate world position and smooth vertex normal
             v0x, v0y, v0z = p_verts[i0]
             v1x, v1y, v1z = p_verts[i1]
             v2x, v2y, v2z = p_verts[i2]
@@ -1815,13 +1707,16 @@ def render_parts_to_rgba(
             ny = w0 * n0y + w1 * n1y + w2 * n2y
             nz = w0 * n0z + w1 * n1z + w2 * n2z
 
-            # Gentle high-frequency procedural skin pore micro-normal modulation
+            # Fast trig-free micro-pore bump modulation on skin
             if has_pores:
-                p1 = sin(wx * 430.0 + wy * 310.0) * cos(wz * 450.0 - wx * 290.0)
-                p2 = sin(wy * 510.0 - wz * 390.0) * cos(wx * 370.0 + wz * 410.0)
-                nx += p1 * 0.026
-                ny += p2 * 0.018
-                nz += (p1 - p2) * 0.022
+                u_p1 = (wx * 68.4 + wy * 49.3) % 1.0 - 0.5
+                u_p2 = (wz * 71.6 - wx * 46.1) % 1.0 - 0.5
+                p1 = (1.0 - 4.0 * abs(u_p1)) * (1.0 - 4.0 * abs(u_p2))
+                u_p3 = (wy * 81.2 - wz * 62.1) % 1.0 - 0.5
+                p2 = 1.0 - 4.0 * abs(u_p3)
+                nx += p1 * 0.024
+                ny += p2 * 0.016
+                nz += (p1 - p2) * 0.018
 
             nl = sqrt(nx * nx + ny * ny + nz * nz)
             if nl > 1e-12:
@@ -1830,7 +1725,6 @@ def render_parts_to_rgba(
                 ny *= inv_nl
                 nz *= inv_nl
 
-            # Albedo (base color or sampled texture)
             if p_tex is not None:
                 u0, v0 = p_uvs[i0]
                 u1, v1 = p_uvs[i1]
@@ -1863,7 +1757,6 @@ def render_parts_to_rgba(
                 f0_g = m_f0_g
                 f0_b = m_f0_b
 
-            # View vector V
             if is_ortho:
                 vx = -fx
                 vy = -fy
@@ -1891,7 +1784,6 @@ def render_parts_to_rgba(
             gv = ndotv / (ndotv * m_omk + m_k)
             om_met_inv_pi = (1.0 - m_metal) * inv_pi
 
-            # Hemisphere sky/ground IBL ambient + gentle grazing rim reflection
             hemi = 0.5 + 0.5 * nz
             om_hemi = 1.0 - hemi
             amb_r = gnd_r * om_hemi + sky_r * hemi
@@ -1905,9 +1797,7 @@ def render_parts_to_rgba(
             out_g = al_g * amb_g * (1.0 - m_metal * 0.55) + (f0_g + (1.0 - f0_g) * fres_v) * sky_g * env_spec
             out_b = al_b * amb_b * (1.0 - m_metal * 0.55) + (f0_b + (1.0 - f0_b) * fres_v) * sky_b * env_spec
 
-            # Precompute anisotropic strand tangent along -Z if hair/anisotropic
             if has_aniso:
-                # T = normalize((0, 0, -1) - N * (-nz))
                 tx_h = nx * nz
                 ty_h = ny * nz
                 tz_h = nz * nz - 1.0
@@ -1936,7 +1826,7 @@ def render_parts_to_rgba(
             else:
                 t1x = t1y = t1z = t2x = t2y = t2z = 0.0
 
-            # --- Key Light (with optional 2x2 PCF shadow map) ---
+            # --- Key Light ---
             raw_ndl = nx * klx + ny * kly + nz * klz
             ndl = raw_ndl if raw_ndl > 0.0 else 0.0
             vis = 1.0
@@ -1951,13 +1841,13 @@ def render_parts_to_rgba(
                     sd_b = sd - bias
                     base_s = iy_s * ssize + ix_s
                     lit_c = 0
-                    if sd_b <= shadow_map[base_s]:  # type: ignore[index]
+                    if sd_b <= shadow_map[base_s]:
                         lit_c += 1
-                    if sd_b <= shadow_map[base_s + 1]:  # type: ignore[index]
+                    if sd_b <= shadow_map[base_s + 1]:
                         lit_c += 1
-                    if sd_b <= shadow_map[base_s + ssize]:  # type: ignore[index]
+                    if sd_b <= shadow_map[base_s + ssize]:
                         lit_c += 1
-                    if sd_b <= shadow_map[base_s + ssize + 1]:  # type: ignore[index]
+                    if sd_b <= shadow_map[base_s + ssize + 1]:
                         lit_c += 1
                     vis = shadow_floor + (1.0 - shadow_floor) * (lit_c * 0.25)
 
@@ -1977,8 +1867,7 @@ def render_parts_to_rgba(
                     dr = (ndl * om_s + wr_r * mix_s) * al_r * om_met_inv_pi
                     dg = (ndl * om_s + wr_g * mix_s) * al_g * om_met_inv_pi
                     db = (ndl * om_s + wr_b * mix_s) * al_b * om_met_inv_pi
-                    # Subsurface bleed tint near terminator
-                    bleed = (wr_r - ndl)
+                    bleed = wr_r - ndl
                     if bleed > 0.0:
                         bt = bleed * m_sss_w * 0.28
                         dr += m_sss_r * bt
@@ -2155,7 +2044,6 @@ def render_parts_to_rgba(
                     out_b += db * rcb
 
                 if has_sss:
-                    # Back-scatter rim translucency (ears, nose wings, cheeks)
                     back_v = vx * (-rlx + nx * 0.35) + vy * (-rly + ny * 0.35) + vz * (-rlz + nz * 0.35)
                     if back_v > 0.0:
                         trans_s = (back_v * back_v * back_v) * 0.16 * m_sss_w * (0.35 + 0.65 * rim_g)
@@ -2163,7 +2051,6 @@ def render_parts_to_rgba(
                         out_g += m_sss_g * rcg * trans_s
                         out_b += m_sss_b * rcb * trans_s
 
-            # ACES Filmic + sRGB via two-tier LUT
             lr = out_r * exposure
             lg = out_g * exposure
             lb = out_b * exposure
@@ -2197,7 +2084,212 @@ def render_parts_to_rgba(
             rgba[p4 + 2] = bb
             rgba[p4 + 3] = 255
             idx += 1
+            local_idx += 1
             p4 += 4
+
+    return (y0, y1, bytes(rgba), bytes(fg_mask), fg_count)
+
+
+def render_parts_to_rgba(
+    parts: list[MeshPart],
+    materials: dict[str, Any],
+    cam: CameraSpec,
+    lights: LightRig | None = None,
+    *,
+    shadows: bool = True,
+    textures: dict[str, bytes] | None = None,
+) -> tuple[bytes, bytearray, dict[str, Any]]:
+    """Pure-stdlib PBR software rasterizer with smooth normals, GGX, skin SSS,
+    anisotropic hair, cornea dual catchlights, coarse key shadow map, and ACES Filmic.
+
+    Returns ``(rgba_bytes, fg_mask, stats_dict)``.
+    """
+    t0 = time.perf_counter()
+    rig = lights or LightRig()
+    light_data = light_rig_lights(rig)
+    basis = camera_basis(cam)
+
+    w = int(cam.width)
+    h = int(cam.height)
+    total = w * h
+
+    # Decode any referenced PNG textures once
+    decoded_tex: dict[str, tuple[int, int, bytes]] = {}
+    if textures:
+        for tname, tbytes in textures.items():
+            if isinstance(tbytes, (bytes, bytearray)) and len(tbytes) > 8:
+                try:
+                    decoded_tex[tname] = decode_png_rgba(bytes(tbytes))
+                except ValueError:
+                    continue
+
+    # Partition into opaque and transparent/cornea parts, ensuring smooth normals
+    opaque_parts: list[tuple[list[Vec], list[Vec], list[tuple[int, int, int]], list[tuple[float, float]], _ShadeMat]] = []
+    cornea_parts: list[tuple[list[Vec], list[Vec], list[tuple[int, int, int]], _ShadeMat]] = []
+
+    for part in parts:
+        mesh = part.mesh
+        if not mesh.vertices or not mesh.triangles:
+            continue
+        mat_obj = materials.get(part.material)
+        smat = _extract_material(mat_obj, part.material)
+        verts = mesh.vertices
+        tris = mesh.triangles
+        norms = part.normals if len(part.normals) == len(verts) else compute_vertex_normals(mesh)
+        if smat.is_cornea:
+            cornea_parts.append((verts, norms, tris, smat))
+        else:
+            uvs = part.uvs if len(part.uvs) == len(verts) else []
+            opaque_parts.append((verts, norms, tris, uvs, smat))
+
+    # Optional 128x128 key-light shadow map
+    shadow_map: array.array | None = None
+    shadow_params: tuple[float, ...] | None = None
+    if shadows and opaque_parts:
+        sm_res = _build_shadow_map(
+            [(v, t) for v, _, t, _, _ in opaque_parts],
+            light_data["key"]["direction"],
+            size=128,
+        )
+        if sm_res is not None:
+            shadow_map, shadow_params = sm_res
+
+    # Pass 1: Visibility buffer rasterization for all opaque parts
+    zbuf = array.array("f", [1e9]) * total
+    vis_part = array.array("h", [-1]) * total
+    vis_tri = array.array("i", [0]) * total
+    vis_w0 = array.array("f", [0.0]) * total
+    vis_w1 = array.array("f", [0.0]) * total
+
+    triangles_drawn = 0
+    for pi, (verts, _norms, tris, uvs, smat) in enumerate(opaque_parts):
+        double_sided = smat.alpha_mode == "MASK"
+        at_dec = decoded_tex.get(smat.alpha_tex) if smat.alpha_tex else None
+        triangles_drawn += _rasterize_opaque_to_vbuffer(
+            pi,
+            verts,
+            tris,
+            uvs,
+            double_sided,
+            at_dec,
+            smat.alpha_cutoff,
+            cam,
+            basis,
+            zbuf,
+            vis_part,
+            vis_tri,
+            vis_w0,
+            vis_w1,
+        )
+
+    # Pass 2: Deferred PBR shading (once per visible foreground pixel) + Studio cyclorama backdrop
+    rgba = bytearray(total * 4)
+    fg_mask = bytearray(total)
+
+    # Backdrop colors (pre-calibrated sRGB for smooth studio cyclorama radial vignette)
+    bg_cr, bg_cg, bg_cb = light_data["backdrop_center_srgb"]
+    bg_er, bg_eg, bg_eb = light_data["backdrop_edge_srgb"]
+    bg_dr = bg_er - bg_cr
+    bg_dg = bg_eg - bg_cg
+    bg_db = bg_eb - bg_cb
+    is_daylight = light_data["preset"] == "daylight"
+
+    # Ground contact shadow plane info (subtle studio floor shadow around z=0 when visible)
+    right, cam_up, forward = basis
+    rx, ry, rz = right
+    ux, uy, uz = cam_up
+    fx, fy, fz = forward
+    cpx, cpy, cpz = cam.position
+    is_ortho = cam.projection == "orthographic"
+    inv_w = 1.0 / max(w, 1)
+    inv_h = 1.0 / max(h, 1)
+    half_w = w * 0.5
+    half_h = h * 0.5
+    ortho_inv_scale = cam.ortho_height / max(h, 1)
+    persp_inv_f = max(cam.sensor_width_mm, 1e-6) / (max(cam.focal_mm, 1e-6) * max(w, 1))
+
+    # Compute character XY ground footprint for subtle studio floor contact shadow
+    has_ground_shadow = False
+    foot_cx = 0.0
+    foot_cy = 0.0
+    foot_rad2 = 0.06
+    if shadows and opaque_parts:
+        min_z = 1e9
+        for verts, _, _, _, _ in opaque_parts:
+            for _, _, vz in verts:
+                if vz < min_z:
+                    min_z = vz
+        if min_z <= 0.08:
+            xs_low: list[float] = []
+            ys_low: list[float] = []
+            for verts, _, _, _, _ in opaque_parts:
+                for vx, vy, vz in verts:
+                    if vz <= min_z + 0.12:
+                        xs_low.append(vx)
+                        ys_low.append(vy)
+            if xs_low:
+                foot_cx = 0.5 * (min(xs_low) + max(xs_low))
+                foot_cy = 0.5 * (min(ys_low) + max(ys_low))
+                span_x = max(0.18, 0.72 * (max(xs_low) - min(xs_low)))
+                span_y = max(0.18, 0.72 * (max(ys_low) - min(ys_low)))
+                foot_rad2 = max(span_x, span_y) ** 2
+                has_ground_shadow = True
+
+    # Pre-resolve albedo textures per opaque part
+    part_albedo_tex: list[tuple[int, int, bytes] | None] = [
+        decoded_tex.get(smat.albedo_tex) if smat.albedo_tex else None
+        for _, _, _, _, smat in opaque_parts
+    ]
+    dx2_arr = [((x + 0.5) * inv_w * 2.0 - 1.0) ** 2 for x in range(w)]
+
+    _TIER0_FORK_CTX.clear()
+    _TIER0_FORK_CTX.update({
+        "w": w,
+        "h": h,
+        "vis_part": vis_part,
+        "vis_tri": vis_tri,
+        "vis_w0": vis_w0,
+        "vis_w1": vis_w1,
+        "opaque_parts": opaque_parts,
+        "part_albedo_tex": part_albedo_tex,
+        "light_data": light_data,
+        "shadow_map": shadow_map,
+        "shadow_params": shadow_params,
+        "basis": basis,
+        "cam": cam,
+        "has_ground_shadow": has_ground_shadow,
+        "foot_cx": foot_cx,
+        "foot_cy": foot_cy,
+        "foot_rad2": foot_rad2,
+        "dx2_arr": dx2_arr,
+    })
+
+    fg_count = 0
+    n_workers = min(4, os.cpu_count() or 1)
+    use_fork = (
+        total >= 100000
+        and n_workers > 1
+        and os.name == "posix"
+        and "fork" in multiprocessing.get_all_start_methods()
+        and threading.active_count() == 1
+    )
+    try:
+        if use_fork:
+            step = (h + n_workers - 1) // n_workers
+            bands = [(y, min(h, y + step)) for y in range(0, h, step)]
+            ctx = multiprocessing.get_context("fork")
+            with ctx.Pool(processes=len(bands)) as pool:
+                results = pool.map(_tier0_shade_row_band, bands)
+            for y0_b, y1_b, b_rgba, b_fg, b_cnt in results:
+                rgba[y0_b * w * 4 : y1_b * w * 4] = b_rgba
+                fg_mask[y0_b * w : y1_b * w] = b_fg
+                fg_count += b_cnt
+        else:
+            _, _, b_rgba, b_fg, fg_count = _tier0_shade_row_band((0, h))
+            rgba[:] = b_rgba
+            fg_mask[:] = b_fg
+    finally:
+        _TIER0_FORK_CTX.clear()
 
     # Pass 3: Transparent / Cornea domes rendered AFTER opaque parts
     for verts, norms, tris, smat in cornea_parts:
@@ -3233,6 +3325,10 @@ def detect_tier1_backends() -> dict[str, Any]:
             "available": True,
             "backend": "tier0-stdlib-pbr",
         },
+        "rattle_pathtrace": {
+            "available": True,
+            "backend": "rattle-pathtrace",
+        },
         "blender": {
             "available": bool(blender_path),
             "path": blender_path,
@@ -3489,4 +3585,88 @@ def render_pack_views(
             )
         return outputs
 
+    if mode in ("rattle-pathtrace", "pathtrace", "rattle-render"):
+        from .rattle_render import PathTraceConfig, RenderBVH, render_pathtrace
+
+        outputs = []
+        pt_cfg = PathTraceConfig(shadows=shadows)
+        shared_bvh = RenderBVH(parts, materials)
+        for cam in cameras:
+            out_path = dest / f"{cam.name}.png"
+            pt_res = render_pathtrace(
+                parts,
+                materials,
+                cam,
+                rig,
+                config=pt_cfg,
+                bvh=shared_bvh,
+            )
+            png_bytes = encode_png_rgba(cam.width, cam.height, pt_res.rgba)
+            out_path.write_bytes(png_bytes)
+            outputs.append(
+                RenderOutput(
+                    camera=cam.name,
+                    backend="rattle-pathtrace",
+                    png_path=out_path,
+                    png_sha256=hashlib.sha256(png_bytes).hexdigest(),
+                    width=cam.width,
+                    height=cam.height,
+                    render_seconds=float(pt_res.stats["render_seconds"]),
+                    metadata=pt_res.stats,
+                )
+            )
+        return outputs
+
     raise ValueError(f"Unsupported render backend: {backend!r}")
+
+
+# ---------------------------------------------------------------------------
+# 8. Rattle Render Upgrade Re-Exports (PEP 562 lazy re-export, zero circular
+#    import regardless of import order between render and rattle_render)
+# ---------------------------------------------------------------------------
+
+_RATTLE_RENDER_EXPORTS = frozenset({
+    "HDRIEnvironment",
+    "HairCurveSegment",
+    "HairStrand",
+    "PathTraceConfig",
+    "PathTraceResult",
+    "ProgressivePass",
+    "ProgressiveRenderResult",
+    "RATTLE_RENDER_SCHEMA_VERSION",
+    "RATTLE_RENDER_TOOL",
+    "RenderBVH",
+    "SceneCache",
+    "SceneGraph",
+    "aces_fitted",
+    "benchmark_markdown",
+    "build_human_bust_benchmark_scene",
+    "build_rattle_render_receipt",
+    "burley_diffusion_profile",
+    "compare_rgba_metrics",
+    "demo_rattle_render",
+    "denoise_atrous",
+    "eval_hair_bsdf",
+    "eval_sss_skin_diffuse",
+    "generate_scalp_hair_strands",
+    "generate_spiral_tiles",
+    "rattle_render_contract_text",
+    "rattle_render_doctor",
+    "rattle_render_is_win",
+    "rattle_render_readme_text",
+    "rattle_render_source_text",
+    "render_pathtrace",
+    "render_progressive",
+    "run_rattle_render_benchmark",
+    "scaffold_render_contracts",
+    "tonemap_linear_to_rgba",
+    "verify_rattle_render_receipt",
+})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _RATTLE_RENDER_EXPORTS:
+        from . import rattle_render as _rr
+
+        return getattr(_rr, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

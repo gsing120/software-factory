@@ -1,0 +1,50 @@
+#![targets("x86_64-linux")]
+
+// Total verdict predicate for Rattle Render (BVH path tracer + denoiser + cache-first scene graph).
+// Ships ONLY when BVH exactness, BVH speedup, denoiser SNR gain, tiled multi-core determinism,
+// cache-first reuse, hair/SSS activity, image quality, and offline safety all hold simultaneously.
+
+#[total]
+pub fn rattle_render_is_win(
+    bvh_hit_exact: bool,
+    bvh_speedup_ok: bool,
+    denoiser_improved_snr: bool,
+    tiled_deterministic: bool,
+    cache_hit_ok: bool,
+    hair_and_sss_active: bool,
+    image_quality_ok: bool,
+    offline_safe: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            bvh_hit_exact ≡ true ∧
+            bvh_speedup_ok ≡ true ∧
+            denoiser_improved_snr ≡ true ∧
+            tiled_deterministic ≡ true ∧
+            cache_hit_ok ≡ true ∧
+            hair_and_sss_active ≡ true ∧
+            image_quality_ok ≡ true ∧
+            offline_safe ≡ true
+    }
+    ensures deny_broken_tracer_or_nondeterminism {
+        (bvh_hit_exact ≡ false ∨
+         bvh_speedup_ok ≡ false ∨
+         denoiser_improved_snr ≡ false ∨
+         tiled_deterministic ≡ false) → result ≡ false
+    }
+    ensures deny_cache_or_quality_or_security_failure {
+        (cache_hit_ok ≡ false ∨
+         hair_and_sss_active ≡ false ∨
+         image_quality_ok ≡ false ∨
+         offline_safe ≡ false) → result ≡ false
+    }
+{
+    bvh_hit_exact
+        && bvh_speedup_ok
+        && denoiser_improved_snr
+        && tiled_deterministic
+        && cache_hit_ok
+        && hair_and_sss_active
+        && image_quality_ok
+        && offline_safe
+}

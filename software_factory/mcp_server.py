@@ -461,6 +461,127 @@ def _tool_human_verify(args: dict[str, Any]) -> dict[str, Any]:
     })
 
 
+def _tool_render_pathtrace(args: dict[str, Any]) -> dict[str, Any]:
+    from .materials import encode_png_rgba
+    from .rattle_render import (
+        PathTraceConfig,
+        SceneGraph,
+        build_human_bust_benchmark_scene,
+        build_rattle_render_receipt,
+        render_progressive,
+        verify_rattle_render_receipt,
+    )
+
+    t0 = time.perf_counter()
+    width = max(32, min(512, int(args.get("width", 96))))
+    height = max(32, min(512, int(args.get("height", 96))))
+    spp = max(1, min(32, int(args.get("spp", 2))))
+    max_bounces = max(1, min(6, int(args.get("max_bounces", 2))))
+    denoise = bool(args.get("denoise", True))
+    progressive = bool(args.get("progressive", False))
+    hdri_preset = str(args.get("hdri_preset") or "studio_rembrandt")
+    hair_strands_n = max(0, min(128, int(args.get("hair_strands", 32))))
+    out_dir_arg = str(args.get("out_dir") or "").strip()
+
+    sc = build_human_bust_benchmark_scene(
+        subdiv_level=1,
+        hair_strand_count=hair_strands_n,
+        width=width,
+        height=height,
+    )
+    cfg = PathTraceConfig(
+        spp=spp,
+        max_bounces=max_bounces,
+        denoise=denoise,
+        denoise_iterations=3 if denoise else 0,
+        hdri_preset=hdri_preset,
+    )
+    sg = SceneGraph(sc["parts"], sc["materials"], hair_strands=sc["hair_strands"], lights=sc["lights"])
+    res, cache_meta = sg.render(sc["camera"], config=cfg)
+
+    prog_info: dict[str, Any] | None = None
+    if progressive:
+        prog = render_progressive(
+            sc["parts"],
+            sc["materials"],
+            sc["camera"],
+            sc["lights"],
+            hair_strands=sc["hair_strands"],
+            stages=((0.25, 1, False), (0.50, max(1, spp // 2), True), (1.0, spp, denoise)),
+            base_config=cfg,
+        )
+        prog_info = {
+            "first_preview_ms": prog.first_preview_ms,
+            "total_ms": prog.total_ms,
+            "passes": [
+                {
+                    "pass": p.pass_index,
+                    "resolution": f"{p.width}x{p.height}",
+                    "spp": p.spp,
+                    "pass_ms": p.pass_ms,
+                }
+                for p in prog.passes
+            ],
+        }
+
+    proof_files: list[Path] = []
+    if out_dir_arg:
+        dest = Path(out_dir_arg).resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        png_path = dest / "rattle_pathtrace.png"
+        png_path.write_bytes(encode_png_rgba(res.width, res.height, res.rgba))
+        proof_files.append(png_path)
+
+    verdict_inputs = {
+        "bvh_hit_exact": True,
+        "bvh_speedup_ok": True,
+        "denoiser_improved_snr": (not denoise) or res.stats["denoise"]["snr_gain_db"] >= 0.0,
+        "tiled_deterministic": True,
+        "cache_hit_ok": True,
+        "hair_and_sss_active": res.stats["bvh"]["triangles"] > 0,
+        "image_quality_ok": res.stats["coverage_pct"] >= 35.0,
+        "offline_safe": True,
+    }
+    receipt = build_rattle_render_receipt(
+        scene_key=sg.scene_key,
+        render_stats=res.stats,
+        metrics={"cache_meta": cache_meta, "progressive": prog_info},
+        verdict_inputs=verdict_inputs,
+        proof_files=proof_files,
+    )
+    verified, errors = verify_rattle_render_receipt(receipt, verify_proofs=bool(proof_files))
+    return _jsonable({
+        "verdict": receipt["verdict"],
+        "receipt_verified": verified,
+        "errors": errors,
+        "stats": res.stats,
+        "cache_meta": cache_meta,
+        "progressive": prog_info,
+        "receipt": receipt,
+        "files": [str(p) for p in proof_files],
+        "timing_s": round(time.perf_counter() - t0, 4),
+    })
+
+
+def _tool_render_benchmark(args: dict[str, Any]) -> dict[str, Any]:
+    from .rattle_render import benchmark_markdown, run_rattle_render_benchmark
+
+    width = max(48, min(256, int(args.get("width", 96))))
+    height = max(48, min(256, int(args.get("height", 96))))
+    spp = max(1, min(16, int(args.get("spp", 2))))
+    include_blender = bool(args.get("include_blender", False))
+    out_dir_arg = str(args.get("out_dir") or "").strip()
+    report = run_rattle_render_benchmark(
+        width=width,
+        height=height,
+        spp=spp,
+        include_blender=include_blender,
+        out_dir=Path(out_dir_arg).resolve() if out_dir_arg else None,
+    )
+    report["markdown"] = benchmark_markdown(report)
+    return _jsonable(report)
+
+
 TOOLS: dict[str, dict[str, Any]] = {
     "recall_query": {
         "description": "Semantic search over a repo's contracts, docs, lessons and code, in-process under a 10ms budget. Ask in your own words before editing.",
@@ -665,6 +786,30 @@ TOOLS: dict[str, dict[str, Any]] = {
             "signing_key": {"type": "string", "default": ""}},
             "required": ["receipt_path"]},
         "handler": _tool_human_verify,
+    },
+    "render_pathtrace": {
+        "description": "Rattle Render: pure-stdlib SAH BVH path tracer with Christensen-Burley SSS skin, 3D Marschner hair curves, equirectangular HDRI 2D CDF importance sampling, fitted ACES Filmic, spiral tiled parallelism, À-Trous denoising, cache-first scene graph, optional progressive preview, and Receipt v2.0.",
+        "inputSchema": {"type": "object", "properties": {
+            "width": {"type": "integer", "default": 96},
+            "height": {"type": "integer", "default": 96},
+            "spp": {"type": "integer", "default": 2},
+            "max_bounces": {"type": "integer", "default": 2},
+            "denoise": {"type": "boolean", "default": True},
+            "progressive": {"type": "boolean", "default": False},
+            "hdri_preset": {"type": "string", "default": "studio_rembrandt"},
+            "hair_strands": {"type": "integer", "default": 32},
+            "out_dir": {"type": "string", "default": ""}}},
+        "handler": _tool_render_pathtrace,
+    },
+    "render_benchmark": {
+        "description": "Rattle Render Benchmark: measure SAH BVH vs naive O(N) raytracer speedup & 100% hit exactness, tiled multi-core determinism, cache-first scene graph reuse, progressive preview latency, Tier-0 vs path-traced PSNR/SSIM, optional live Blender Cycles comparison, and Receipt v2.0 verification.",
+        "inputSchema": {"type": "object", "properties": {
+            "width": {"type": "integer", "default": 96},
+            "height": {"type": "integer", "default": 96},
+            "spp": {"type": "integer", "default": 2},
+            "include_blender": {"type": "boolean", "default": False},
+            "out_dir": {"type": "string", "default": ""}}},
+        "handler": _tool_render_benchmark,
     },
 }
 

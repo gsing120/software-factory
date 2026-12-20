@@ -609,6 +609,68 @@ def run_bench(repo: Path) -> dict[str, Any]:
             mcp_ms,
         )
 
+    # Rattle Render: BVH path tracing, À-Trous denoising, SSS skin, 3D hair curves,
+    # HDRI, ACES, spiral tiled parallelism, progressive preview, cache-first graph & Receipt v2.0
+    from .rattle_render import run_rattle_render_benchmark
+    render_bench, render_bench_ms = _timed(
+        lambda: run_rattle_render_benchmark(
+            width=64,
+            height=64,
+            spp=2,
+            subdiv_level=1,
+            hair_strands_count=32,
+            ray_bench_count=144,
+            include_blender=False,
+        )
+    )
+    rb_bvh = render_bench["bvh_vs_naive"]
+    rb_pt = render_bench["pathtracer_tiled"]
+    rb_cf = render_bench["cache_first_scene_graph"]
+    rb_pp = render_bench["progressive_preview"]
+    task(
+        "render:bvh-pathtrace-denoise-receipt",
+        render_bench["verdict"] == "win"
+        and bool(render_bench["receipt_verified"])
+        and rb_bvh["hit_match_pct"] == 100.0
+        and rb_pt["pixel_identical_1w_vs_nw"] is True
+        and rb_pt["denoise"]["snr_gain_db"] > 0.0
+        and rb_cf["warm_orbit_bvh_cache_hit"] is True
+        and rb_cf["warm_frame_cache_hit"] is True,
+        f"verdict={render_bench['verdict']} bvh={rb_bvh['speedup']}x ({rb_bvh['hit_match_pct']}% match) "
+        f"snr=+{rb_pt['denoise']['snr_gain_db']}dB preview={rb_pp['first_preview_ms']}ms "
+        f"cache={rb_cf['frame_cache_speedup']}x",
+        render_bench_ms,
+    )
+
+    mcp_render_res, mcp_render_ms = _timed(
+        lambda: handle_message({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "render_pathtrace",
+                "arguments": {
+                    "width": 48,
+                    "height": 48,
+                    "spp": 2,
+                    "denoise": True,
+                    "hair_strands": 16,
+                },
+            },
+        })
+    )
+    mcp_rsc = (mcp_render_res or {}).get("result", {}).get("structuredContent") or {}
+    task(
+        "render:mcp-pathtrace",
+        bool(mcp_render_res)
+        and mcp_render_res["result"].get("isError") is False
+        and mcp_rsc.get("receipt_verified") is True
+        and mcp_rsc.get("verdict") == "win",
+        f"verdict={mcp_rsc.get('verdict')} verified={mcp_rsc.get('receipt_verified')} "
+        f"rays={((mcp_rsc.get('stats') or {}).get('rays_traced') or 0)}",
+        mcp_render_ms,
+    )
+
     # ------------------------------------------------------------------
     # Measured Speed Proofs vs Naive Baselines (interleaved, zero-sleep)
     # ------------------------------------------------------------------
@@ -820,6 +882,16 @@ def run_bench(repo: Path) -> dict[str, Any]:
         min_speedup=2.0,
     )
 
+    # Speed Proof 7: Rattle Render 8-bin SAH BVH vs naive O(N) unaccelerated raytracer
+    _record_speed(
+        "render-bvh-vs-naive-raytrace",
+        f"O(N) linear scan ({render_bench['scene']['total_primitives']:,} tris+hair primitives)",
+        rb_bvh["bvh_ms"],
+        rb_bvh["naive_ms"],
+        rb_bvh["hit_match_pct"] == 100.0,
+        min_speedup=15.0,
+    )
+
     # ------------------------------------------------------------------
     # Measured Accuracy Proof vs Adversarial Cheat & Vulnerability Corpus
     # ------------------------------------------------------------------
@@ -974,6 +1046,10 @@ def run_bench(repo: Path) -> dict[str, Any]:
         "human_demo_seconds": human_demo_seconds,
         "human_gate_catch_rate": human_gate_catch_rate,
         "human_triangles": human_triangles,
+        "render_bvh_speedup": rb_bvh["speedup"],
+        "render_denoise_snr_db": rb_pt["denoise"]["snr_gain_db"],
+        "render_cache_speedup": rb_cf["frame_cache_speedup"],
+        "render_first_preview_ms": rb_pp["first_preview_ms"],
         "speed_proofs": speed_proofs,
         "speedup_geomean": geo_speedup,
         "speedup_peak": max_speedup,
@@ -1008,6 +1084,7 @@ def bench_markdown(report: dict[str, Any]) -> str:
         f"- Rattle Anything differential migration: **4/4** pieces verified across **{report.get('anything_traces_matched', 0)}** recorded traces (buggy candidate rejected)",
         f"- Rattle Loops maker-checker verification: **{report.get('loops_criteria_verified', '5/5')}** criteria verified across **{report.get('loops_iterations', 3)}** chained iterations (half-done attempt rejected, **{report.get('loops_heal_lessons', 0)}** heal lessons recorded)",
         f"- Photoreal Human Factory: **{report.get('human_triangles', 0):,}** tris one-shot pack in **{report.get('human_demo_seconds', 0.0)}s** with **{report.get('human_gate_catch_rate', 0.0) * 100:.0f}%** adversarial G1-G7 gate catch rate (0% FPR) & offline MCP Receipt v2.0 verification",
+        f"- Rattle Render (BVH + Path Tracer + Denoiser + Cache-First): **{report.get('render_bvh_speedup', 0.0)}x** BVH speedup (100% exact hits), **+{report.get('render_denoise_snr_db', 0.0)} dB** denoiser SNR gain, **{report.get('render_first_preview_ms', 0.0)} ms** progressive Pass-0 preview, **{report.get('render_cache_speedup', 0.0)}x** frame cache speedup",
         f"- Speed proofs vs naive baselines: **{report.get('speedup_geomean', 1.0)}x** geometric mean, "
         f"**{report.get('speedup_peak', 1.0)}x** peak measured speedup",
         f"- Cheat & vulnerability accuracy: **{r_acc.get('tp', 0)}/{acc.get('hostile_cases', 0)} "

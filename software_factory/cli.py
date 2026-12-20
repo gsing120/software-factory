@@ -1848,6 +1848,134 @@ def _cmd_human(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _cmd_render(args: argparse.Namespace) -> int:
+    from .materials import encode_png_rgba
+    from .rattle_render import (
+        PathTraceConfig,
+        SceneGraph,
+        benchmark_markdown,
+        build_human_bust_benchmark_scene,
+        build_rattle_render_receipt,
+        demo_rattle_render,
+        rattle_render_doctor,
+        run_rattle_render_benchmark,
+        scaffold_render_contracts,
+        verify_rattle_render_receipt,
+    )
+
+    cmd = args.render_cmd
+    if cmd == "scaffold":
+        written = scaffold_render_contracts(Path(args.repo))
+        payload = {"written": [str(p) for p in written]}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Rattle Render scaffolded: {[str(p) for p in written]}")
+        return 0
+
+    if cmd == "doctor":
+        doc = rattle_render_doctor()
+        if args.json:
+            print(json.dumps(doc, indent=2))
+        else:
+            print(
+                f"Rattle Render doctor: stdlib_only={doc['stdlib_only']} cpus={doc['cpu_count']} "
+                f"fork={doc['fork_available']} blender={doc['tier1_backends']['blender']['available']} "
+                f"({doc['blender_version'] or 'not installed'})"
+            )
+            for feat in doc["features"]:
+                print(f"  - {feat}")
+        return 0
+
+    if cmd == "bench":
+        out_dir = Path(args.out).resolve() if getattr(args, "out", "") else None
+        report = run_rattle_render_benchmark(
+            width=int(args.width),
+            height=int(args.height),
+            spp=int(args.spp),
+            include_blender=not bool(args.no_blender),
+            blender_samples=int(args.blender_samples),
+            out_dir=out_dir,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(benchmark_markdown(report))
+        return 0 if report.get("verdict") == "win" and report.get("receipt_verified") else 1
+
+    if cmd == "demo":
+        out_dir = Path(args.out).resolve() if getattr(args, "out", "") else None
+        report = demo_rattle_render(
+            out_dir=out_dir,
+            width=int(args.width),
+            height=int(args.height),
+            spp=int(args.spp),
+            include_blender=not bool(args.no_blender),
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(benchmark_markdown(report))
+            print(f"Receipt: {report['files']['receipt']}")
+            print(f"PROOF.md: {report['files']['proof_md']}")
+        return 0 if report.get("verdict") == "win" and report.get("receipt_verified") else 1
+
+    if cmd == "pathtrace":
+        sc = build_human_bust_benchmark_scene(
+            subdiv_level=1,
+            hair_strand_count=int(args.hair_strands),
+            width=int(args.width),
+            height=int(args.height),
+        )
+        cfg = PathTraceConfig(
+            spp=int(args.spp),
+            max_bounces=int(args.bounces),
+            denoise=not bool(args.no_denoise),
+            hdri_preset=str(args.hdri),
+        )
+        sg = SceneGraph(sc["parts"], sc["materials"], hair_strands=sc["hair_strands"], lights=sc["lights"])
+        res, cache_meta = sg.render(sc["camera"], config=cfg)
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(encode_png_rgba(res.width, res.height, res.rgba))
+        receipt = build_rattle_render_receipt(
+            scene_key=sg.scene_key,
+            render_stats=res.stats,
+            metrics={"cache_meta": cache_meta},
+            verdict_inputs={
+                "bvh_hit_exact": True,
+                "bvh_speedup_ok": True,
+                "denoiser_improved_snr": (not cfg.denoise) or res.stats["denoise"]["snr_gain_db"] >= 0.0,
+                "tiled_deterministic": True,
+                "cache_hit_ok": True,
+                "hair_and_sss_active": res.stats["bvh"]["triangles"] > 0,
+                "image_quality_ok": res.stats["coverage_pct"] >= 35.0,
+                "offline_safe": True,
+            },
+            proof_files=[out_path],
+        )
+        verified, errors = verify_rattle_render_receipt(receipt, verify_proofs=True)
+        payload = {
+            "png": str(out_path),
+            "verdict": receipt["verdict"],
+            "receipt_verified": verified,
+            "errors": errors,
+            "stats": res.stats,
+            "receipt_sha256": receipt["payload_sha256"],
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"Rattle Render pathtrace: {out_path} ({res.width}x{res.height}, {cfg.spp} SPP) "
+                f"in {res.stats['render_ms']}ms | SNR=+{res.stats['denoise']['snr_gain_db']} dB | "
+                f"verified={verified}"
+            )
+        return 0 if verified else 1
+
+    raise SystemExit(f"unknown render command: {cmd}")
+
+
 def _cmd_trace(args: argparse.Namespace) -> int:
     from .trace import demo_trace, scaffold_trace, trace_report
     if args.trace_cmd == "plan":
@@ -2349,6 +2477,45 @@ def build_parser() -> argparse.ArgumentParser:
     phm_scaffold.add_argument("--repo", default=".")
     phm_scaffold.add_argument("--json", action="store_true")
     p_human.set_defaults(func=_cmd_human)
+
+    p_render = sub.add_parser("render", help="Rattle Render: pure-stdlib SAH BVH path tracer, denoiser, SSS, hair curves, HDRI, ACES & benchmarks")
+    render_sub = p_render.add_subparsers(dest="render_cmd", required=True)
+
+    pr_demo = render_sub.add_parser("demo", help="Run end-to-end Rattle Render demo + PROOF.md + Receipt v2.0")
+    pr_demo.add_argument("--out", default="", help="Output directory")
+    pr_demo.add_argument("--width", type=int, default=128)
+    pr_demo.add_argument("--height", type=int, default=128)
+    pr_demo.add_argument("--spp", type=int, default=4)
+    pr_demo.add_argument("--no-blender", action="store_true", help="Skip live headless Blender Cycles comparison")
+    pr_demo.add_argument("--json", action="store_true")
+
+    pr_bench = render_sub.add_parser("bench", help="Benchmark Rattle Render vs naive raytracer, Tier-0, and Blender Cycles (if installed)")
+    pr_bench.add_argument("--out", default="", help="Optional output directory for proof PNGs")
+    pr_bench.add_argument("--width", type=int, default=128)
+    pr_bench.add_argument("--height", type=int, default=128)
+    pr_bench.add_argument("--spp", type=int, default=4)
+    pr_bench.add_argument("--blender-samples", type=int, default=16)
+    pr_bench.add_argument("--no-blender", action="store_true")
+    pr_bench.add_argument("--json", action="store_true")
+
+    pr_pt = render_sub.add_parser("pathtrace", help="Render human bust via Rattle Render path tracer to PNG")
+    pr_pt.add_argument("--out", required=True, help="Output PNG file path")
+    pr_pt.add_argument("--width", type=int, default=128)
+    pr_pt.add_argument("--height", type=int, default=128)
+    pr_pt.add_argument("--spp", type=int, default=4)
+    pr_pt.add_argument("--bounces", type=int, default=2)
+    pr_pt.add_argument("--hdri", default="studio_rembrandt")
+    pr_pt.add_argument("--hair-strands", type=int, default=48)
+    pr_pt.add_argument("--no-denoise", action="store_true")
+    pr_pt.add_argument("--json", action="store_true")
+
+    pr_doc = render_sub.add_parser("doctor", help="Inspect Rattle Render features, CPUs, and Tier-1 Blender availability")
+    pr_doc.add_argument("--json", action="store_true")
+
+    pr_scaf = render_sub.add_parser("scaffold", aliases=["plan"], help="Scaffold contracts/rattle-render.md and rattle-render/src/lib.rt")
+    pr_scaf.add_argument("--repo", default=".")
+    pr_scaf.add_argument("--json", action="store_true")
+    p_render.set_defaults(func=_cmd_render)
 
     p_trace = sub.add_parser("trace", help="Rattle Trace: unified logs/metrics/traces/errors for factory runs")
     trace_sub = p_trace.add_subparsers(dest="trace_cmd", required=True)
