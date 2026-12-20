@@ -208,6 +208,7 @@ def rattle_recall_contract_text() -> str:
     return """# Contract: rattle-recall semantic search
 
 ## Requires
+- effects: none
 - Corpus is the factory's own contracts, docs, lessons, and code.
 - Search runs in the agent process: no network, no API key, no vector database.
 
@@ -216,6 +217,7 @@ def rattle_recall_contract_text() -> str:
 - Ranking is deterministic: same corpus and query always return the same hits in the same order.
 - Paraphrased queries still retrieve the governing contract or lesson (synonym + trigram features).
 - The index is rebuildable from source files at any time; it is a cache, never the truth.
+- Queries over an empty or unreadable corpus are rejected with default deny and no hits, never fabricated results.
 
 ## Failure modes
 - Median latency at or over 10 ms: verdict rejected, shrink corpus or features before shipping.
