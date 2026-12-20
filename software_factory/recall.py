@@ -123,6 +123,11 @@ class RecallIndex:
             chunk_tokens = set(self.chunks[idx]["tokens"])
             exact = sum(1 for t in query_tokens if t in chunk_tokens) / max(len(query_tokens), 1)
             score = cosine + 0.35 * exact
+            source = self.chunks[idx]["source"]
+            if source.startswith("contracts/") or source.startswith("docs/"):
+                score *= 1.25
+            elif source.startswith("tests/") or "/test_" in source:
+                score *= 0.55
             if score > 0:
                 scored.append((score, idx))
         scored.sort(key=lambda item: (-item[0], item[1]))

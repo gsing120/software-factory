@@ -714,6 +714,25 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
         return 0
     return serve()
 
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from .bench import bench_markdown, run_bench
+    report = run_bench(Path(args.repo))
+    if args.write:
+        out = Path(args.repo) / "docs" / "BENCH.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(bench_markdown(report), encoding="utf-8")
+        print(f"Wrote {out}")
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"FactoryBench: {report['passed']}/{report['tasks']} tasks passed "
+              f"({report['pass_rate'] * 100:.0f}%), recall median "
+              f"{report['recall_median_ms']}ms, fastlane {report['fastlane_speedup']}x, "
+              f"token cost 0")
+        for item in report["results"]:
+            print(f"  {'PASS' if item['passed'] else 'FAIL'} {item['name']}: {item['detail']}")
+    return 0 if report["passed"] == report["tasks"] else 1
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sf",
@@ -870,6 +889,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp = sub.add_parser("mcp", help="MCP server: factory brakes as tools for any agent (stdio)")
     p_mcp.add_argument("--list-tools", action="store_true", help="Print tool names and exit")
     p_mcp.set_defaults(func=_cmd_mcp)
+
+    p_bench = sub.add_parser("bench", help="FactoryBench: deterministic brakes benchmark, published numbers")
+    p_bench.add_argument("--repo", default=".")
+    p_bench.add_argument("--write", action="store_true", help="Write docs/BENCH.md")
+    p_bench.add_argument("--json", action="store_true")
+    p_bench.set_defaults(func=_cmd_bench)
 
     p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
     p_demo.add_argument("--dir", default="")
