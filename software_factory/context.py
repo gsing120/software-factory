@@ -180,6 +180,64 @@ def _read_agents_md(repo_root: Path, cap_tokens: int = 1500) -> str:
     return truncate_to_tokens(content, cap_tokens)
 
 
+def _assemble_budgeted(sections: list[tuple[int, str]], max_tokens: int) -> str:
+    """Priority budgeter: cut lowest-priority sections first, never tail-cut.
+
+    Priorities: 100 protected (order, scoped files, gate tail, review
+    feedback), 50 diff, 40 AGENTS.md, 30 lessons, 20 recall, 10 repo map.
+    """
+    items = [(pri, text) for pri, text in sections if text.strip()]
+    total = sum(estimate_tokens(text) for _pri, text in items)
+    if total <= max_tokens:
+        return "\n\n".join(text for _pri, text in items)
+    overflow = total - max_tokens
+    # shrink lowest priority first, down to a 60-token floor each
+    shrunk: dict[int, str] = {}
+    for idx in sorted(range(len(items)), key=lambda i: items[i][0]):
+        if overflow <= 0:
+            break
+        pri, text = items[idx]
+        if pri >= 100:
+            continue
+        current = estimate_tokens(text)
+        cut = min(overflow, max(0, current - 60))
+        if cut > 0:
+            shrunk[idx] = truncate_to_tokens(text, current - cut)
+            overflow -= cut
+    out = [shrunk.get(idx, text) for idx, (_pri, text) in enumerate(items)]
+    prompt = "\n\n".join(out)
+    if estimate_tokens(prompt) > max_tokens:
+        # last resort: protected sections alone exceed budget; keep head+tail
+        prompt = truncate_to_tokens(prompt, max_tokens)
+    return prompt
+
+
+def stable_prefix(repo_root: Path, max_tokens: int) -> str:
+    """L0 cache-first prefix: byte-identical across orders and attempts.
+
+    Preamble + AGENTS.md + promoted LESSONS.md + repo map. Provider prompt
+    caches match on prefix, so volatile per-order content must come after.
+    """
+    sections = [
+        "You are an autonomous coding agent executing one atomic work order inside an isolated git worktree.",
+        "Edit only what is required. Do NOT modify sealed/holdout test files. Verify before finishing.",
+    ]
+    agents_text = _read_agents_md(repo_root, cap_tokens=min(1500, max_tokens // 5))
+    if agents_text:
+        sections.append(f"## Repository Guidance (AGENTS.md)\n{agents_text}")
+    lessons_md = Path(repo_root) / ".factory" / "LESSONS.md"
+    if lessons_md.is_file():
+        text = lessons_md.read_text(encoding="utf-8", errors="ignore").strip()
+        if text:
+            sections.append(
+                f"## Promoted Company Lessons\n{truncate_to_tokens(text, 800)}")
+    if not has_icm_spine(repo_root):
+        repo_map = build_repo_map(repo_root, max_files=80)
+        sections.append(
+            f"## Repo Map\n{truncate_to_tokens(repo_map, max(400, max_tokens // 5))}")
+    return "\n\n".join(sections)
+
+
 def pack_coder_prompt(
     repo_root: Path,
     order: WorkOrder,
@@ -187,50 +245,37 @@ def pack_coder_prompt(
     max_tokens: int,
     retry_context: dict[str, str] | None = None,
 ) -> tuple[str, int]:
-    """Pack a token-budgeted prompt for a coder run.
+    """Cache-first prompt: L0 stable prefix, L1 order+files, L2 volatile.
 
-    On attempt 1 (``retry_context is None``), includes AGENTS.md, compact repo map,
-    scoped file contents, and matching failure lessons.
-
-    On retries (``retry_context`` provided), applies **diff-only compression**:
-    omits full unchanged source files and sends only the work order, diff stat,
-    bounded diff, failing gate tail, cold reviewer feedback, and lessons.
+    Retries apply diff-only compression. A priority budgeter cuts repo map,
+    recall, and lessons before ever touching scoped files, the gate tail,
+    or review feedback.
     """
     relevant_lessons = match_lessons(lessons, order.scope_files)
-    sections: list[str] = [
-        "You are an autonomous coding agent executing one atomic work order inside an isolated git worktree.",
-        "Edit only what is required. Do NOT modify sealed/holdout test files. Verify before finishing.",
-        _format_order_header(order),
-    ]
-
-    if relevant_lessons:
-        sections.append(_format_lessons(relevant_lessons))
-
-    recalled = _recalled_memory(
-        repo_root, order,
-        extra=(retry_context or {}).get("gate_failure", ""),
-    )
-    if recalled:
-        sections.append(recalled)
+    # L0 stable (cacheable) - split so budgeter can shrink map/agents only
+    prefix = stable_prefix(repo_root, max_tokens)
+    sections: list[tuple[int, str]] = [(40, prefix)]
+    # L1 per order
+    sections.append((100, _format_order_header(order)))
 
     if retry_context is not None:
-        # Diff-only compressed retry prompt
-        sections.append("## Retry Context (Diff-Only Compressed)")
+        if relevant_lessons:
+            sections.append((30, _format_lessons(relevant_lessons)))
+        recalled = _recalled_memory(
+            repo_root, order, extra=retry_context.get("gate_failure", ""))
+        if recalled:
+            sections.append((20, recalled))
+        sections.append((60, "## Retry Context (Diff-Only Compressed)"))
         if retry_context.get("diff_stat"):
-            sections.append(f"### Diff Stat\n{truncate_to_tokens(retry_context['diff_stat'], 400)}")
+            sections.append((50, f"### Diff Stat\n{truncate_to_tokens(retry_context['diff_stat'], 400)}"))
         if retry_context.get("diff"):
-            sections.append(f"### Current Diff\n```diff\n{truncate_to_tokens(retry_context['diff'], max(600, max_tokens // 3))}\n```")
+            sections.append((50, f"### Current Diff\n```diff\n{truncate_to_tokens(retry_context['diff'], max(600, max_tokens // 3))}\n```"))
         if retry_context.get("gate_failure"):
-            sections.append(f"### Failing Gate Output\n```\n{truncate_to_tokens(retry_context['gate_failure'], 1200)}\n```")
+            sections.append((100, f"### Failing Gate Output\n```\n{truncate_to_tokens(retry_context['gate_failure'], 1200)}\n```"))
         if retry_context.get("review_feedback"):
-            sections.append(f"### Cold Review Feedback\n{truncate_to_tokens(retry_context['review_feedback'], 1000)}")
-        prompt = truncate_to_tokens("\n\n".join(sections), max_tokens)
+            sections.append((100, f"### Cold Review Feedback\n{truncate_to_tokens(retry_context['review_feedback'], 1000)}"))
+        prompt = _assemble_budgeted(sections, max_tokens)
         return prompt, estimate_tokens(prompt)
-
-    # Attempt 1: compact guidance + ICM stage contract (when present) OR repo map + scoped files
-    agents_text = _read_agents_md(repo_root, cap_tokens=min(1500, max_tokens // 5))
-    if agents_text:
-        sections.append(f"## Repository Guidance (AGENTS.md)\n{agents_text}")
 
     if has_icm_spine(repo_root):
         stage_dir = detect_stage_for_order(repo_root, order)
@@ -239,19 +284,11 @@ def pack_coder_prompt(
                 repo_root, stage_dir, max_tokens=min(8_000, max(600, max_tokens // 2))
             )
             if bundle:
-                sections.append(
-                    f"## ICM Stage Contract (L2 + L3 References, <=8k Budget)\n{bundle}"
-                )
-    else:
-        repo_map = build_repo_map(repo_root, max_files=80)
-        sections.append(f"## Repo Map\n{truncate_to_tokens(repo_map, max(400, max_tokens // 5))}")
-
-    used_tokens = estimate_tokens("\n\n".join(sections))
-    remaining = max(0, max_tokens - used_tokens - 120)
+                sections.append((45, f"## ICM Stage Contract (L2 + L3 References, <=8k Budget)\n{bundle}"))
 
     root = Path(repo_root)
-    if order.scope_files and remaining > 200:
-        per_file_cap = max(250, remaining // len(order.scope_files))
+    if order.scope_files:
+        per_file_cap = max(250, (max_tokens // 2) // len(order.scope_files))
         file_blocks: list[str] = ["## Scoped File Contents"]
         for rel in order.scope_files:
             candidate = (root / rel).resolve()
@@ -263,12 +300,18 @@ def pack_coder_prompt(
                 body = candidate.read_text(encoding="utf-8", errors="ignore")
                 file_blocks.append(f"### {rel}\n```\n{truncate_to_tokens(body, per_file_cap)}\n```")
             else:
-                file_blocks.append(f"### {rel}\n(new file — does not exist yet)")
-        sections.append("\n\n".join(file_blocks))
+                file_blocks.append(f"### {rel}\n(new file \u2014 does not exist yet)")
+        sections.append((100, "\n\n".join(file_blocks)))
 
-    prompt = truncate_to_tokens("\n\n".join(sections), max_tokens)
+    # L2 volatile last
+    if relevant_lessons:
+        sections.append((30, _format_lessons(relevant_lessons)))
+    recalled = _recalled_memory(repo_root, order)
+    if recalled:
+        sections.append((20, recalled))
+
+    prompt = _assemble_budgeted(sections, max_tokens)
     return prompt, estimate_tokens(prompt)
-
 
 def pack_cold_review_prompt(
     order: WorkOrder,
@@ -286,23 +329,22 @@ def pack_cold_review_prompt(
         f"- [{ 'PASS' if g.passed else 'FAIL' }] {g.name} (exit={g.exit_code}, sha256={g.output_sha256[:12]})"
         for g in gate_results
     ]
-    sections = [
-        "You are an independent COLD code reviewer. You have NOT seen the coder's reasoning.",
-        "Review ONLY the diff against the work order spec, deterministic gate outcomes, and repo standards.",
-        "Respond with strict JSON: {\"decision\": \"approve|request_changes|escalate\", \"summary\": \"...\", \"findings\": [{\"file\": \"...\", \"line\": 0, \"severity\": \"low|medium|high\", \"message\": \"...\"}]}",
-        _format_order_header(order),
-        "## Deterministic Gate Results\n" + ("\n".join(gate_lines) if gate_lines else "(none)"),
+    # Cache-first: stable reviewer instructions + standards first, diff last.
+    sections: list[tuple[int, str]] = [
+        (40, "You are an independent COLD code reviewer. You have NOT seen the coder's reasoning.\n"
+             "Review ONLY the diff against the work order spec, deterministic gate outcomes, and repo standards.\n"
+             "Respond with strict JSON: {\"decision\": \"approve|request_changes|escalate\", \"summary\": \"...\", \"findings\": [{\"file\": \"...\", \"line\": 0, \"severity\": \"low|medium|high\", \"message\": \"...\"}]}"),
     ]
     if standards_text.strip():
-        sections.append(f"## Repository Standards\n{truncate_to_tokens(standards_text.strip(), 1200)}")
+        sections.append((40, f"## Repository Standards\n{truncate_to_tokens(standards_text.strip(), 1200)}"))
     if recalled_standards.strip():
-        sections.append(truncate_to_tokens(recalled_standards.strip(), 700))
-
-    used = estimate_tokens("\n\n".join(sections))
+        sections.append((20, truncate_to_tokens(recalled_standards.strip(), 700)))
+    sections.append((100, _format_order_header(order)))
+    sections.append((100, "## Deterministic Gate Results\n" + ("\n".join(gate_lines) if gate_lines else "(none)")))
+    used = sum(estimate_tokens(text) for _pri, text in sections)
     diff_budget = max(500, max_tokens - used - 120)
-    sections.append(f"## Unified Git Diff\n```diff\n{truncate_to_tokens(diff_text, diff_budget)}\n```")
-
-    prompt = truncate_to_tokens("\n\n".join(sections), max_tokens)
+    sections.append((90, f"## Unified Git Diff\n```diff\n{truncate_to_tokens(diff_text, diff_budget)}\n```"))
+    prompt = _assemble_budgeted(sections, max_tokens)
     return prompt, estimate_tokens(prompt)
 
 

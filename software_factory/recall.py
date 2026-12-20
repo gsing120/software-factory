@@ -177,7 +177,8 @@ def _repo_files(repo: Path) -> list[Path]:
             capture_output=True, text=True, timeout=10, check=True,
         ).stdout
         files = [repo / line for line in out.splitlines() if line.strip()]
-        files = [f for f in files if f.suffix in _INDEX_SUFFIXES and f.is_file()]
+        files = [f for f in files if f.suffix in _INDEX_SUFFIXES and f.is_file()
+                 and f.name not in {"bench.py", "BENCH.md"}]
         if files:
             return files[:2000]
     except (OSError, subprocess.SubprocessError):
@@ -187,7 +188,8 @@ def _repo_files(repo: Path) -> list[Path]:
         if any(part in {".git", ".factory", "node_modules", "__pycache__"}
                for part in path.parts):
             continue
-        if path.is_file() and path.suffix in _INDEX_SUFFIXES:
+        if (path.is_file() and path.suffix in _INDEX_SUFFIXES
+                and path.name not in {"bench.py", "BENCH.md"}):
             files.append(path)
     return files[:2000]
 
