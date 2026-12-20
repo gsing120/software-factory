@@ -10,6 +10,7 @@ Open-source, zero-dependency Python 3.11+ autonomous **software factory** synthe
   - `claude`: **Claude Sonnet 5.5** + **Claude Opus 5.5** end to end
 - **ICM Architect Spine (`icm-rattle`)**: synthesizes [`RinDig/icm-architect`](https://github.com/RinDig/icm-architect) (arXiv:2603.16021) fine-tuned for Rattle (`01_contracts` → `02_falsify` → `03_implement` → `04_verify` → `05_certify`), enforcing ≤ 60-line `AGENTS.md`, vendor pointers (`CLAUDE.md`, `GEMINI.md`), ≤ 8,000-token stage context loads, `output/check.md` gates, and an automated 7-check Walk Test (`sf spine audit`).
 - **One-Click Blueprints (`sf build`)**: builds the interactive [`rattle-arena`](https://github.com/gsing120/rattle-arena) killer demo end to end through the real `FactoryEngine` (git worktrees, escalation, Rattle contract guard, sealed hashes, cold review, signed receipts).
+- **Rattle Fastlane (`sf fast`)**: contract-first performance optimization harness converted from the Fast Anything workflow and written around Rattle — hotspot scan (12+ languages), `contracts/fast-anything.md`, verdict core in Rattle (`rattle-fastlane/src/lib.rt`), interleaved A/B verification where a win requires byte-identical output, >= 1.10x speedup clear of noise, and memory <= 1.25x. See [docs/FASTLANE-RATTLE.md](docs/FASTLANE-RATTLE.md).
 
 ## Features
 
@@ -39,6 +40,12 @@ sf spine audit --repo /path/to/repo --fail-under 100
 # One-click build the killer Rattle ecosystem demo app
 sf build rattle-arena --out ./rattle-arena --spine icm-rattle --preset hybrid-claude --mode dark
 
+# Rattle Fastlane: prove a speedup under contract (identical output or no win)
+sf fast demo
+sf fast scan --repo .
+sf fast plan --repo .
+sf fast verify --repo . --before "python3 slow.py" --after "python3 fast.py"
+
 # Run the zero-token end-to-end demo (real git repo + Helium -> Carbon escalation + signed receipts)
 sf demo
 
@@ -64,6 +71,7 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 | `sf init` | Write `factory.toml`, starter `AGENTS.md` (or `--spine icm-rattle`), and `--preset` routing |
 | `sf spine init\|audit` | Scaffold an ICM Architect spine (`icm` / `icm-rattle`) or run the 7-check Walk Test (0–100) |
 | `sf build <target>` | One-click build a built-in blueprint (`rattle-arena`) or `spec.md` with ICM spine & receipts |
+| `sf fast scan\|plan\|verify\|demo` | Rattle Fastlane performance harness: hotspot scan, Rattle contract + `.rt` scaffold, A/B equivalence/noise/memory verdict |
 | `sf doctor` | Score repository readiness 0–100 (plus optional `spine_score`) with actionable fixes |
 | `sf models` | Print routing table (`--preset antigravity\|hybrid-claude\|claude`) |
 | `sf plan <spec.md>` | Decompose a spec into a validated DAG (`--offline` uses deterministic markdown parser) |

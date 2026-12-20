@@ -21,6 +21,7 @@ from .config import (
 )
 from .doctor import audit_repo
 from .engine import FactoryEngine
+from .fastlane import benchmark_commands, demo_fastlane, plan_fastlane, scan_repo
 from .gates import verify_receipt_file
 from .intake import fetch_github_issues, parse_markdown_spec
 from .ledger import FactoryLedger, validate_dag
@@ -88,6 +89,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     )
     if args.spine == "icm-rattle":
         cfg.gates.rattle_guard = True
+        cfg.gates.fastlane_guard = True
 
     toml_path = repo / "factory.toml"
     if not toml_path.exists() or args.force:
@@ -161,6 +163,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
     )
     cfg.gates.test_cmd = ""
     cfg.gates.rattle_guard = args.spine == "icm-rattle"
+    cfg.gates.fastlane_guard = args.spine == "icm-rattle"
     cfg.budget.max_helium_attempts = 2
     cfg.budget.max_parallel = 2
     cfg.budget.max_total_tokens = 400_000
@@ -226,6 +229,49 @@ def _cmd_build(args: argparse.Namespace) -> int:
         f"tokens={final.total_usage.total_tokens} | est_cost=${final.total_usage.cost_usd:.4f}"
     )
     return 0 if (final.status == "completed" and all_valid) else 1
+
+
+def _cmd_fast(args: argparse.Namespace) -> int:
+    """Rattle Fastlane: scan hotspots, plan under contract, verify a win."""
+    repo = Path(args.repo).resolve()
+    if args.fast_cmd == "scan":
+        hotspots = scan_repo(repo, limit=args.limit)
+        if args.json:
+            print(json.dumps({"repo": str(repo), "hotspots": [h.to_dict() for h in hotspots]}, indent=2))
+        else:
+            print(f"Rattle Fastlane scan: {repo} ({len(hotspots)} hotspot hypothesis/hypotheses)")
+            for h in hotspots:
+                print(f"  {h.score:>4.1f}  {h.path}:{h.line} [{h.language}] {'; '.join(h.findings)}")
+            print("Confirm with a real workload profile before editing.")
+        return 0
+    if args.fast_cmd == "plan":
+        plan = plan_fastlane(repo, limit=args.limit)
+        print(json.dumps(plan, indent=2) if args.json else
+              f"Fastlane plan: {len(plan['hotspots'])} hotspot(s), scaffolded {plan['scaffolded']}, "
+              f"work order {plan['work_order']['id']} under {plan['work_order']['contract']}")
+        return 0
+    if args.fast_cmd == "verify":
+        verdict = benchmark_commands(
+            args.before, args.after, cwd=repo, runs=args.runs,
+            min_speedup=args.min_speedup, max_memory_ratio=args.max_memory_ratio,
+        )
+        receipt_dir = repo / ".factory"
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        (receipt_dir / "fastlane-receipt.json").write_text(
+            json.dumps(verdict.to_dict(), indent=2), encoding="utf-8")
+        if args.json:
+            print(json.dumps(verdict.to_dict(), indent=2))
+        else:
+            print(f"Fastlane verdict: {verdict.verdict} | {verdict.before_median_s*1000:.1f}ms -> "
+                  f"{verdict.after_median_s*1000:.1f}ms ({verdict.speedup:.2f}x) | "
+                  f"output_same={verdict.output_same} | {'; '.join(verdict.reasons)}")
+        return 0 if verdict.verdict == "win" else 1
+    result = demo_fastlane()
+    v = result["verdict"]
+    print(json.dumps(result, indent=2) if args.json else
+          f"Fastlane demo ({result['demo']}): {v['verdict']} {v['speedup']:.2f}x, "
+          f"output_same={v['output_same']}, {v['before_median_s']*1000:.1f}ms -> {v['after_median_s']*1000:.1f}ms")
+    return 0 if v["verdict"] == "win" else 1
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -608,6 +654,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_issues.add_argument("--label", default="factory-ready")
     p_issues.add_argument("--limit", type=int, default=20)
     p_issues.set_defaults(func=_cmd_issues)
+
+    p_fast = sub.add_parser("fast", help="Rattle Fastlane: contract-first performance optimization harness")
+    fast_sub = p_fast.add_subparsers(dest="fast_cmd", required=True)
+    pf_scan = fast_sub.add_parser("scan", help="Rank performance hotspot hypotheses (12+ languages)")
+    pf_scan.add_argument("--repo", default=".")
+    pf_scan.add_argument("--limit", type=int, default=20)
+    pf_scan.add_argument("--json", action="store_true")
+    pf_plan = fast_sub.add_parser("plan", help="Scaffold Rattle contract + .rt source and emit a work order")
+    pf_plan.add_argument("--repo", default=".")
+    pf_plan.add_argument("--limit", type=int, default=10)
+    pf_plan.add_argument("--json", action="store_true")
+    pf_verify = fast_sub.add_parser("verify", help="A/B benchmark: win only if identical output and gain clears noise")
+    pf_verify.add_argument("--repo", default=".")
+    pf_verify.add_argument("--before", required=True, help="Baseline workload command")
+    pf_verify.add_argument("--after", required=True, help="Optimized workload command")
+    pf_verify.add_argument("--runs", type=int, default=7)
+    pf_verify.add_argument("--min-speedup", type=float, default=1.10)
+    pf_verify.add_argument("--max-memory-ratio", type=float, default=1.25)
+    pf_verify.add_argument("--json", action="store_true")
+    pf_demo = fast_sub.add_parser("demo", help="One-click O(n^2) -> O(n) dedupe proof under contract")
+    pf_demo.add_argument("--repo", default=".")
+    pf_demo.add_argument("--json", action="store_true")
+    p_fast.set_defaults(func=_cmd_fast)
 
     p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
     p_demo.add_argument("--dir", default="")

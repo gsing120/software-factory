@@ -292,6 +292,7 @@ class GateConfig:
     extra_cmds: tuple[str, ...] = ()
     gate_timeout_s: int = 180
     rattle_guard: bool = False
+    fastlane_guard: bool = False
 
 
 @dataclass
@@ -412,6 +413,7 @@ class FactoryConfig:
             extra_cmds=tuple(str(c) for c in gates_tbl.get("extra_cmds", ())),
             gate_timeout_s=int(gates_tbl.get("gate_timeout_s", 180)),
             rattle_guard=bool(gates_tbl.get("rattle_guard", False)),
+            fastlane_guard=bool(gates_tbl.get("fastlane_guard", False)),
         )
         return cls(
             mode=str(factory_tbl.get("mode", "light")).lower(),
@@ -455,6 +457,8 @@ class FactoryConfig:
         ]
         if self.gates.rattle_guard:
             lines.append("rattle_guard = true")
+        if self.gates.fastlane_guard:
+            lines.append("fastlane_guard = true")
         lines.append("")
         for tier, profile in self.models.items():
             lines.extend(

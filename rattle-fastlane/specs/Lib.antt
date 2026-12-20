@@ -1,0 +1,4 @@
+-- Fastlane spec scaffold. Paste the standard AnTT import block
+-- from the official rattle skill before compiling with Bazel.
+-- Spec: a win requires identical output, passing checks,
+-- speedup >= 1100 permille, gain clear of noise, memory <= 1250 permille.

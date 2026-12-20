@@ -119,6 +119,20 @@ def check_rattle_contracts(worktree_path: Path, diff_text: str = "") -> GateResu
                 f"{current_file}: possible contract weakening ({len(removed_bullets)} bullet(s) removed vs {len(added_bullets)} added)"
             )
 
+    # Rattle .rt sources: contracts present, no proof-forcing escapes.
+    for rt in sorted(root.rglob("*.rt")):
+        if ".factory" in rt.parts:
+            continue
+        rel = rt.relative_to(root).as_posix()
+        text = rt.read_text(encoding="utf-8", errors="ignore")
+        if "ensures" not in text:
+            findings.append(f"{rel}: Rattle source has no ensures contract")
+        for bad in ("unproved", "axioms", "proved = False", "proved=False"):
+            if bad in text:
+                findings.append(f"{rel}: proof-forcing escape '{bad}' is forbidden")
+        if _TODO_RE.search(text):
+            findings.append(f"{rel}: unresolved TODO/FIXME/XXX in Rattle source")
+
     # Honor ICM stage check.md verdicts (first non-empty line must start with 'pass')
     for check_md in sorted(root.glob("[0-9][0-9]_*/output/check.md")):
         rel = check_md.relative_to(root).as_posix()
@@ -291,6 +305,23 @@ def run_all_gates(
         rattle_res = check_rattle_contracts(worktree_path, diff_text=diff_text)
         results.append(rattle_res)
         if not rattle_res.passed:
+            return False, results
+
+    # Fastlane brake: an optimization receipt that is not a proven win blocks.
+    fastlane_receipt = Path(worktree_path) / ".factory" / "fastlane-receipt.json"
+    if gate_config.fastlane_guard and fastlane_receipt.is_file():
+        try:
+            verdict = str(json.loads(fastlane_receipt.read_text(encoding="utf-8")).get("verdict", ""))
+        except (OSError, json.JSONDecodeError):
+            verdict = "unreadable"
+        passed = verdict == "win"
+        msg = f"Rattle Fastlane verdict: {verdict or 'missing'}"
+        results.append(GateResult(
+            name="rattle_fastlane", command="sf-fast-verify", exit_code=0 if passed else 1,
+            passed=passed, duration_s=0.0, output_tail=msg,
+            output_sha256=_sha256_bytes(msg.encode("utf-8")),
+        ))
+        if not passed:
             return False, results
 
     commands: list[tuple[str, str]] = []

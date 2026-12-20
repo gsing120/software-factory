@@ -9,6 +9,7 @@ Command-first operating guide for coding agents working in `software-factory`.
 - Repo readiness audit: `python3 -m software_factory doctor --fail-under 80`
 - Show model routing table: `python3 -m software_factory models`
 - Verify a signed receipt: `python3 -m software_factory verify-receipt <path>`
+- Rattle Fastlane demo: `python3 -m software_factory fast demo`
 
 ## Architecture Rules
 
@@ -16,7 +17,7 @@ Command-first operating guide for coding agents working in `software-factory`.
 - Keep modules deep and cohesive under `software_factory/`:
   - `config.py`, `models.py`, `router.py`, `context.py`, `ledger.py`,
     `worktree.py`, `gates.py`, `runners.py`, `engine.py`, `doctor.py`,
-    `intake.py`, `cli.py`.
+    `intake.py`, `cli.py`, `fastlane.py` (Rattle Fastlane perf harness).
 - Model routing defaults: **Neon** (`gemini-4-neon-high`) orchestrates and performs routine cold reviews; **Helium** (`gemini-helium-medium` -> `gemini-helium-high`) codes routine work orders; **Carbon** (`gemini-4-carbon-high`) handles hard work orders and escalations.
 - Never pass coder reasoning traces into `pack_cold_review_prompt`.
 - Never leak write/cloud secrets into coder subprocess environments (`sanitized_env`).

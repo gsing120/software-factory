@@ -13,6 +13,7 @@ Surveyed from `skills.sh` and upstream GitHub repositories on **2026-12-20**. Al
 | `snarktank-ralph` | `snarktank/ralph` (`skills/ralph/`, `skills/prd/`) | 1.1K | 100/100 clean | Fresh-context iteration loop & atomic story sizing rules |
 | `gastownhall-beads` | `gastownhall/beads` (`internal/templates/skills/beads/`) | 2.3K | 100/100 clean | Persistent DAG task ledger surviving crashes and restarts |
 | `icm-architect` | `RinDig/icm-architect` (`main`, MIT) | 641 | 100/100 clean (zero telemetry/beacons) | Interpretable Context Methodology (L0–L4 hierarchy, numbered stages, `CONTEXT.md` contracts, check-gated `check.md`, walk test) fine-tuned for Rattle (`icm-rattle` spine) |
+| `fast-anything` | `EL4CTEO/fast-anything` (`skills/fast-anything/`, MIT/Apache-2.0) | 255 | 100/100 clean | Profile real command, private-copy fix, identical-output + noise-clear verification; converted to Rattle Fastlane harness (`sf fast`, `.rt` verdict core), no upstream code copied |
 
 ## Top 20 Researched Skills (Including Related Patterns)
 

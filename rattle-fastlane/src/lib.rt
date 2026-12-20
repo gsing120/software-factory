@@ -1,0 +1,41 @@
+#![targets("x86_64-linux")]
+
+// Rattle Fastlane verdict core, written in Rattle (.rt).
+// The factory harness mirrors this decision in Python until the
+// research-preview Rattle toolchain is available in CI. A speedup is a
+// win only under the full contract: same output, checks pass, gain
+// clear of noise, memory inside budget. Never weaken these clauses
+// to make a benchmark pass.
+
+#[total]
+pub fn is_win(
+    output_same: bool,
+    checks_pass: bool,
+    speedup_permille: u32,
+    gain_clear_of_noise: bool,
+    memory_permille: u32,
+) -> bool
+    ensures win {
+        result ≡ true →
+            output_same ≡ true ∧ checks_pass ≡ true ∧
+            gain_clear_of_noise ≡ true ∧ 1100 ≤ speedup_permille ∧
+            memory_permille ≤ 1250
+    }
+    ensures lose {
+        output_same ≡ false → result ≡ false
+    }
+{
+    output_same
+        && checks_pass
+        && gain_clear_of_noise
+        && speedup_permille >= 1100
+        && memory_permille <= 1250
+}
+
+#[total]
+pub fn dedupe_count(total: u32, duplicates: u32) -> u32
+    requires { duplicates ≤ total }
+    ensures { result + duplicates ≡ total }
+{
+    total - duplicates
+}
