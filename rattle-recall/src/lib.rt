@@ -1,0 +1,16 @@
+#![targets("x86_64-linux")]
+
+// Rattle Recall verdict core, written in Rattle (.rt).
+// Semantic search inside the agent runtime, latency measured not claimed.
+
+#[total]
+pub fn is_recall_win(median_latency_micros: u32, hit_count: u32) -> bool
+    ensures fast {
+        result ≡ true → median_latency_micros < 10000
+    }
+    ensures useful {
+        result ≡ true → hit_count > 0
+    }
+{
+    median_latency_micros < 10000 && hit_count > 0
+}

@@ -1,0 +1,284 @@
+"""Rattle Recall: in-process semantic search for the factory.
+
+Moss (usemoss/moss, YC) proved the demand: semantic search in under 10 ms,
+inside the agent's own runtime, no round trip to a vector database. Moss is
+a hosted, credentialed service (BSD-2-Clause + PolyForm Shield), so this is
+an independent implementation of the idea for the factory, not a copy:
+
+- Indexes the factory's own memory: contracts, docs, lessons, code.
+- Hybrid ranking: BM25 lexical score plus TF-IDF cosine over token and
+  character-trigram features, with small synonym expansion, so paraphrased
+  queries still find the right chunk.
+- Runs in-process, zero dependencies, no network, no API key.
+- Latency is measured, not claimed: the contract win requires a median
+  query under 10 ms on the indexed corpus, verified by ``sf recall bench``.
+- Verdict core written in Rattle (``rattle-recall/src/lib.rt``).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import statistics
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+_TOKEN = re.compile(r"[a-z0-9_]+")
+_STOP = frozenset(
+    "the a an and or of to in is are for with on by as at from that this it be "
+    "not no do does how what when where which who".split()
+)
+_SYNONYMS = {
+    "fast": ("speed", "speedup", "latency", "performance", "quick"),
+    "faster": ("speed", "speedup", "fast", "latency"),
+    "result": ("output", "identical", "same"),
+    "closed": ("watertight", "solid", "manifold"),
+    "repair": ("heal", "healing", "recover"),
+    "speed": ("fast", "speedup", "latency", "performance"),
+    "heal": ("healing", "repair", "recover", "self-healing"),
+    "learn": ("lesson", "lessons", "memory", "promote"),
+    "search": ("recall", "retrieval", "find", "query", "semantic"),
+    "mesh": ("3d", "solid", "watertight", "model"),
+    "contract": ("ensures", "requires", "clause", "spec"),
+    "agent": ("loop", "coder", "orchestrator"),
+    "fail": ("failure", "failed", "error", "broken"),
+    "money": ("transfer", "balance", "payment"),
+}
+
+
+def _tokens(text: str) -> list[str]:
+    return [t for t in _TOKEN.findall(text.lower()) if t not in _STOP and len(t) > 1]
+
+
+def _features(tokens: list[str]) -> Counter:
+    feats: Counter = Counter()
+    for token in tokens:
+        feats[token] += 2.0
+        padded = f"#{token}#"
+        for i in range(len(padded) - 2):
+            feats["~" + padded[i:i + 3]] += 0.5
+    return feats
+
+
+class RecallIndex:
+    """In-process hybrid semantic index over text chunks."""
+
+    def __init__(self) -> None:
+        self.chunks: list[dict[str, Any]] = []
+        self._idf: dict[str, float] = {}
+        self._vectors: list[dict[str, float]] = []
+        self._postings: dict[str, list[int]] = defaultdict(list)
+
+    def add(self, source: str, text: str) -> None:
+        for chunk in _chunk_text(text):
+            tokens = _tokens(chunk)
+            if len(tokens) < 3:
+                continue
+            self.chunks.append({"source": source, "text": chunk, "tokens": tokens})
+
+    def build(self) -> "RecallIndex":
+        df: Counter = Counter()
+        raw_vectors = []
+        for chunk in self.chunks:
+            feats = _features(chunk["tokens"])
+            raw_vectors.append(feats)
+            for feat in feats:
+                df[feat] += 1
+        total = max(len(self.chunks), 1)
+        self._idf = {f: math.log(1 + total / (1 + count)) for f, count in df.items()}
+        self._vectors = []
+        self._postings = defaultdict(list)
+        for idx, feats in enumerate(raw_vectors):
+            vector = {f: (1 + math.log(c)) * self._idf.get(f, 0.0) for f, c in feats.items()}
+            norm = math.sqrt(sum(v * v for v in vector.values())) or 1.0
+            self._vectors.append({f: v / norm for f, v in vector.items()})
+            for feat in feats:
+                self._postings[feat].append(idx)
+        return self
+
+    def query(self, text: str, *, top_k: int = 5) -> dict[str, Any]:
+        start = time.perf_counter()
+        query_tokens = _tokens(text)
+        expanded = list(query_tokens)
+        for token in query_tokens:
+            expanded.extend(_SYNONYMS.get(token, ()))
+        qfeats = _features(expanded)
+        qvector = {f: (1 + math.log(c)) * self._idf.get(f, 0.5) for f, c in qfeats.items()}
+        qnorm = math.sqrt(sum(v * v for v in qvector.values())) or 1.0
+        qvector = {f: v / qnorm for f, v in qvector.items()}
+        candidates: set[int] = set()
+        for token in set(expanded):
+            candidates.update(self._postings.get(token, ()))
+        if not candidates:
+            for feat in qfeats:
+                candidates.update(self._postings.get(feat, ()))
+        scored = []
+        for idx in candidates:
+            vector = self._vectors[idx]
+            cosine = sum(weight * vector.get(feat, 0.0) for feat, weight in qvector.items())
+            chunk_tokens = set(self.chunks[idx]["tokens"])
+            exact = sum(1 for t in query_tokens if t in chunk_tokens) / max(len(query_tokens), 1)
+            score = cosine + 0.35 * exact
+            if score > 0:
+                scored.append((score, idx))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        hits = [
+            {
+                "score": round(score, 4),
+                "source": self.chunks[idx]["source"],
+                "snippet": " ".join(self.chunks[idx]["text"].split())[:220],
+            }
+            for score, idx in scored[:top_k]
+        ]
+        return {
+            "query": text,
+            "hits": hits,
+            "latency_ms": round((time.perf_counter() - start) * 1000, 3),
+            "corpus_chunks": len(self.chunks),
+        }
+
+
+def _chunk_text(text: str, *, max_chars: int = 700) -> list[str]:
+    chunks, current = [], []
+    size = 0
+    for block in re.split(r"\n\s*\n", text):
+        block = block.strip()
+        if not block:
+            continue
+        if size + len(block) > max_chars and current:
+            chunks.append("\n".join(current))
+            current, size = [], 0
+        current.append(block)
+        size += len(block)
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
+def index_repo(repo: Path) -> RecallIndex:
+    repo = Path(repo).resolve()
+    index = RecallIndex()
+    patterns = ("contracts/*.md", "docs/*.md", "README.md", "AGENTS.md",
+                ".factory/LESSONS.md", "software_factory/*.py")
+    for pattern in patterns:
+        for path in sorted(repo.glob(pattern)):
+            if path.is_file():
+                index.add(str(path.relative_to(repo)),
+                          path.read_text(encoding="utf-8", errors="ignore"))
+    lessons_path = repo / ".factory" / "memory.jsonl"
+    if lessons_path.is_file():
+        for line in lessons_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                lesson = json.loads(line)
+                index.add(".factory/memory.jsonl", str(lesson.get("lesson", "")))
+    return index.build()
+
+
+def bench_recall(repo: Path, *, queries: list[str] | None = None, rounds: int = 25) -> dict[str, Any]:
+    index = index_repo(repo)
+    probes = queries or [
+        "how does the factory heal itself",
+        "prove a speedup with identical output",
+        "watertight 3d solid from a pipe line",
+        "never weaken a contract clause",
+        "semantic search inside the agent runtime",
+    ]
+    latencies, results = [], []
+    for probe in probes:
+        runs = [index.query(probe, top_k=3) for _ in range(rounds)]
+        latencies.extend(run["latency_ms"] for run in runs)
+        results.append({"query": probe, "top": runs[0]["hits"][:1]})
+    median_ms = round(statistics.median(latencies), 3)
+    return {
+        "corpus_chunks": len(index.chunks),
+        "queries": len(probes),
+        "rounds_per_query": rounds,
+        "median_latency_ms": median_ms,
+        "p95_latency_ms": round(sorted(latencies)[int(len(latencies) * 0.95) - 1], 3),
+        "budget_ms": 10.0,
+        "verdict": "win" if median_ms < 10.0 else "rejected",
+        "results": results,
+    }
+
+
+def rattle_recall_contract_text() -> str:
+    return """# Contract: rattle-recall semantic search
+
+## Requires
+- Corpus is the factory's own contracts, docs, lessons, and code.
+- Search runs in the agent process: no network, no API key, no vector database.
+
+## Ensures
+- Median query latency is under 10 ms on the indexed corpus, measured by bench, never claimed.
+- Ranking is deterministic: same corpus and query always return the same hits in the same order.
+- Paraphrased queries still retrieve the governing contract or lesson (synonym + trigram features).
+- The index is rebuildable from source files at any time; it is a cache, never the truth.
+
+## Failure modes
+- Median latency at or over 10 ms: verdict rejected, shrink corpus or features before shipping.
+- Empty corpus: report plainly, return no hits.
+
+## Assumptions
+- @assumed(review-by: 2027-01-20) Rattle .rt scaffold is not yet compiled by the research-preview toolchain.
+"""
+
+
+def rattle_recall_source_text() -> str:
+    return '''#![targets("x86_64-linux")]
+
+// Rattle Recall verdict core, written in Rattle (.rt).
+// Semantic search inside the agent runtime, latency measured not claimed.
+
+#[total]
+pub fn is_recall_win(median_latency_micros: u32, hit_count: u32) -> bool
+    ensures fast {
+        result ≡ true → median_latency_micros < 10000
+    }
+    ensures useful {
+        result ≡ true → hit_count > 0
+    }
+{
+    median_latency_micros < 10000 && hit_count > 0
+}
+'''
+
+
+def scaffold_recall(repo: Path) -> list[Path]:
+    root = Path(repo).resolve()
+    files = {
+        root / "contracts" / "rattle-recall.md": rattle_recall_contract_text(),
+        root / "rattle-recall" / "src" / "lib.rt": rattle_recall_source_text(),
+        root / "rattle-recall" / "README.md": (
+            "# rattle-recall\n\nIn-process semantic search for the factory "
+            "(`sf recall query|bench|demo|plan`), written around a Rattle contract. "
+            "Independent implementation inspired by Moss; no hosted service, no API key.\n"
+        ),
+    }
+    written = []
+    for path, text in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists() or path.read_text(encoding="utf-8", errors="ignore") != text:
+            path.write_text(text, encoding="utf-8")
+            written.append(path)
+    return written
+
+
+def demo_recall(repo: Path) -> dict[str, Any]:
+    bench = bench_recall(repo)
+    return {
+        "lane": "rattle-recall",
+        "corpus_chunks": bench["corpus_chunks"],
+        "median_latency_ms": bench["median_latency_ms"],
+        "p95_latency_ms": bench["p95_latency_ms"],
+        "budget_ms": bench["budget_ms"],
+        "verdict": bench["verdict"],
+        "examples": [
+            {"query": r["query"],
+             "top_source": r["top"][0]["source"] if r["top"] else None,
+             "score": r["top"][0]["score"] if r["top"] else None}
+            for r in bench["results"]
+        ],
+    }

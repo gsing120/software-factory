@@ -26,6 +26,7 @@ from .gates import verify_receipt_file
 from .intake import fetch_github_issues, parse_markdown_spec
 from .learning import demo_learning, heal_report, promote_lessons, scaffold_heal
 from .ledger import FactoryLedger, validate_dag
+from .recall import bench_recall, demo_recall, index_repo, scaffold_recall
 from .mesh import (
     check_mesh_contract,
     demo_mesh,
@@ -371,6 +372,42 @@ def _cmd_heal(args: argparse.Namespace) -> int:
             print(f"  [{action['category']}] ({action['hit_count']}x) {action['heal_action']}"
                   f"{' (auto)' if action['auto_apply'] else ' (human steering)'}")
         print(report["rule"])
+    return 0
+
+
+def _cmd_recall(args: argparse.Namespace) -> int:
+    """Rattle Recall: in-process semantic search over factory memory."""
+    repo = Path(args.repo).resolve() if getattr(args, "repo", None) else Path(".").resolve()
+    if args.recall_cmd == "plan":
+        written = scaffold_recall(repo)
+        print(json.dumps({"scaffolded": [str(p) for p in written]}, indent=2) if args.json else
+              f"Recall plan: scaffolded {[str(p) for p in written] or 'already current'}")
+        return 0
+    if args.recall_cmd == "demo":
+        result = demo_recall(repo)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Recall demo: {result['corpus_chunks']} chunks, median {result['median_latency_ms']}ms, "
+                  f"p95 {result['p95_latency_ms']}ms, budget {result['budget_ms']}ms, verdict {result['verdict']}")
+            for ex in result["examples"]:
+                print(f"  {ex['query']!r} -> {ex['top_source']} ({ex['score']})")
+        return 0 if result["verdict"] == "win" else 1
+    if args.recall_cmd == "bench":
+        result = bench_recall(repo)
+        print(json.dumps(result, indent=2) if args.json else
+              f"Recall bench: {result['corpus_chunks']} chunks, median {result['median_latency_ms']}ms, "
+              f"p95 {result['p95_latency_ms']}ms, verdict {result['verdict']}")
+        return 0 if result["verdict"] == "win" else 1
+    index = index_repo(repo)
+    result = index.query(args.query, top_k=args.top_k)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"{result['latency_ms']}ms over {result['corpus_chunks']} chunks")
+        for hit in result["hits"]:
+            print(f"  {hit['score']}  {hit['source']}")
+            print(f"      {hit['snippet']}")
     return 0
 
 
@@ -809,6 +846,19 @@ def build_parser() -> argparse.ArgumentParser:
     ph_plan.add_argument("--repo", default=".")
     ph_plan.add_argument("--json", action="store_true")
     p_heal.set_defaults(func=_cmd_heal)
+
+    p_recall = sub.add_parser("recall", help="Rattle Recall: in-process semantic search over factory memory")
+    recall_sub = p_recall.add_subparsers(dest="recall_cmd", required=True)
+    pr_query = recall_sub.add_parser("query", help="Semantic query over contracts, docs, lessons, code")
+    pr_query.add_argument("query")
+    pr_query.add_argument("--repo", default=".")
+    pr_query.add_argument("--top-k", type=int, default=5)
+    pr_query.add_argument("--json", action="store_true")
+    for name, help_text in (("demo", "Bench + example queries"), ("bench", "Latency bench against 10ms budget"), ("plan", "Scaffold Rattle recall contract + .rt")):
+        pr = recall_sub.add_parser(name, help=help_text)
+        pr.add_argument("--repo", default=".")
+        pr.add_argument("--json", action="store_true")
+    p_recall.set_defaults(func=_cmd_recall)
 
     p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
     p_demo.add_argument("--dir", default="")

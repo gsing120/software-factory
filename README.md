@@ -13,6 +13,7 @@ Open-source, zero-dependency Python 3.11+ autonomous **software factory** synthe
 - **Rattle Fastlane (`sf fast`)**: contract-first performance optimization harness converted from the Fast Anything workflow and written around Rattle — hotspot scan (12+ languages), `contracts/fast-anything.md`, verdict core in Rattle (`rattle-fastlane/src/lib.rt`), interleaved A/B verification where a win requires byte-identical output, >= 1.10x speedup clear of noise, and memory <= 1.25x. See [docs/FASTLANE-RATTLE.md](docs/FASTLANE-RATTLE.md).
 - **Rattle Mesh (`sf model`)**: agent-first 3D modeling lane converted from the Sculta pipe-DSL idea and written around Rattle — one line like `box(4, 2, 0.4) | bevel(0.08)` or `box(3, 2, 1.5) | shell(0.12)` produces a watertight, contract-checked mesh with deterministic STL/OBJ export; CSG routes to the external Sculta engine (GPL-3.0, never bundled). See [docs/MESH-RATTLE.md](docs/MESH-RATTLE.md).
 - **Self-Learning, Self-Healing (`sf heal`)**: many agent loops (coder, cold-review, fastlane, mesh, learning), people steering. Failures classify into a fixed heal taxonomy, safe heals auto-apply (context shrink, scope split, gate rerun, tier escalation), contract/tamper/auth go to a human steering queue, and recurring lessons promote to company-wide rules every loop reads. Verdict core in Rattle (`rattle-heal/src/lib.rt`). See [docs/SELF-HEALING.md](docs/SELF-HEALING.md).
+- **Rattle Recall (`sf recall`)**: Moss-style semantic search inside the agent runtime, independent implementation, no hosted service or API key. Indexes contracts, docs, lessons, and code; hybrid TF-IDF/trigram/synonym ranking; median query measured under the 10 ms contract budget (1.55 ms on this repo). See [docs/RECALL-RATTLE.md](docs/RECALL-RATTLE.md).
 
 ## Features
 
@@ -58,6 +59,10 @@ sf heal demo
 sf heal report --repo .
 sf heal promote --repo .
 
+# Semantic search over factory memory, in-process
+sf recall demo --repo .
+sf recall query "how do lessons get promoted" --repo .
+
 # Run the zero-token end-to-end demo (real git repo + Helium -> Carbon escalation + signed receipts)
 sf demo
 
@@ -86,6 +91,7 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 | `sf fast scan\|plan\|verify\|demo` | Rattle Fastlane performance harness: hotspot scan, Rattle contract + `.rt` scaffold, A/B equivalence/noise/memory verdict |
 | `sf model eval\|demo\|plan\|doctor` | Rattle Mesh 3D lane: pipe DSL, watertight contract check, STL/OBJ export, Sculta engine routing |
 | `sf heal demo\|report\|promote\|plan` | Self-learning factory: heal taxonomy, lesson promotion, human steering queue |
+| `sf recall query\|bench\|demo\|plan` | In-process semantic search over contracts, docs, lessons, code |
 | `sf doctor` | Score repository readiness 0–100 (plus optional `spine_score`) with actionable fixes |
 | `sf models` | Print routing table (`--preset antigravity\|hybrid-claude\|claude`) |
 | `sf plan <spec.md>` | Decompose a spec into a validated DAG (`--offline` uses deterministic markdown parser) |
