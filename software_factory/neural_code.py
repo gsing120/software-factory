@@ -534,7 +534,7 @@ def _gen_fastlane_sample(rng: random.Random) -> tuple[str, int]:
         cost *= 3.0
     if recursive:
         cost *= 20.0
-    cost += 10.0  # fixed overhead: a lone io/sort call is not a hotspot
+    cost += 10.0  # constant term keeps lone io/sort calls below hotspot scale
     label = 1 if math.log10(cost) > 5.0 + rng.gauss(0.0, 0.35) else 0
     return source, label
 
