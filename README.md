@@ -17,6 +17,9 @@ Open-source, zero-dependency Python 3.11+ autonomous **software factory** synthe
 - **Ecosystem Diff-Weakening Gate (`software_factory/ecosystem.py`)**: optional-first delegation to `rattle-kit review` with a zero-dependency internal fallback catching `assert-removed`, `skip-added`, `deleted-test-file`, `threshold-lowered`, and contract/evidence weakening.
 - **Signed Proof Bundles & Proof-First Cold Review (`sf proof`)**: every completed work order harvests verified behavioral proofs (test counts, ban/ratchet status, diff/symbol summary, Fastlane/Mesh stats + SVG wireframes, `$SF_PROOF_DIR` artifacts with magic-byte validation) under `.factory/proofs/<order-id>/` with a 1-screen `PROOF.md` card, bound into **Receipt v2.0** SHA-256 digests (`sf verify-receipt <file> --verify-proofs`). Cold review prompts lead with the Verified Proof Manifest ahead of the diff while remaining strictly isolated from coder traces. See [docs/BANS-AND-PROOFS.md](docs/BANS-AND-PROOFS.md).
 - **Rattle Recall (`sf recall`)**: Moss-style semantic search inside the agent runtime, independent implementation, no hosted service or API key. Indexes contracts, docs, lessons, and code; hybrid TF-IDF/trigram/synonym ranking; median query measured under the 10 ms contract budget. Wired into the core: coder prompts, cold review standards, and heal precedents all recall relevant memory automatically. See [docs/RECALL-RATTLE.md](docs/RECALL-RATTLE.md).
+- **Rattle Decay (`sf decay`)**: Caudal-inspired context-pollution brake wired into Recall ranking and the context budgeter. Exponential half-life attention decay with logarithmic frequency reinforcement keeps active frequent topics warm while stale one-off threads fall out of prompts (`sf decay demo` proves >75% token savings at equal 100% recall accuracy). Governed by [contracts/rattle-decay.md](contracts/rattle-decay.md) and `rattle-decay/src/lib.rt`, exposed via MCP (`decay_context`).
+- **Rattle Sandbox (`sf sandbox`)**: Kiri-inspired fast isolated execution lane for coder runs. Combines ephemeral git worktrees/snapshots, kernel `rlimit` resource caps, Rule-of-Two env sanitization, active `sys.addaudithook` + optional Linux `unshare` network/filesystem effects contracts, warm pre-forked execution (`WarmSandboxPool`), and offline-verifiable SHA-256 receipts per run. Governed by [contracts/rattle-sandbox.md](contracts/rattle-sandbox.md) and `rattle-sandbox/src/lib.rt`, exposed via MCP (`sandbox_run`).
+- **Rattle Anything (`sf anything`)**: Rust-Anything-inspired incremental legacy migration lane. Records deterministic function behavior traces (`sf anything record`), extracts clean-room Rattle contracts + leaf-first topological order (`sf anything contract`), and verifies piece-by-piece replacements differentially against every recorded trace before a piece counts (`sf anything verify`, `sf anything demo`). Governed by [contracts/rattle-anything.md](contracts/rattle-anything.md) and `rattle-anything/src/lib.rt`, exposed via MCP (`anything_record`, `anything_verify`).
 
 ## Features
 
@@ -80,6 +83,18 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json --verify-proofs
 sf recall demo --repo .
 sf recall query "how do lessons get promoted" --repo .
 
+# Rattle Decay: attention-decay context-pollution proof (token savings at equal recall accuracy)
+sf decay demo
+sf decay status --repo .
+
+# Rattle Sandbox: fast isolated execution with effects contract + per-run receipt
+sf sandbox demo
+sf sandbox run "python3 -c 'print(1+1)'" --repo . --fs workspace --net none
+
+# Rattle Anything: record legacy module traces, extract contract, differentially verify migration
+sf anything demo
+sf anything record path/to/legacy.py --calls-file calls.json --out recording.json
+
 # Run the zero-token end-to-end demo (real git repo + Helium -> Carbon escalation + signed receipts)
 sf demo
 
@@ -113,6 +128,9 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 | `sf bench` | Run `FactoryBench` deterministic brakes benchmark (zero tokens; `--write` updates `docs/BENCH.md`) |
 | `sf dogfood` | Run optional-first ecosystem tools (`rattle-kit`, `skill-scan`, `agentmd-lint`) on a repo |
 | `sf recall query\|bench\|demo\|plan` | In-process semantic search over contracts, docs, lessons, code |
+| `sf decay demo\|status\|prune\|plan` | Rattle Decay: attention-decay ranking & context budgeting proving token savings at equal recall accuracy |
+| `sf sandbox run\|demo\|doctor\|plan` | Rattle Sandbox: fast isolated worktree execution with resource limits, FS/network effects contract & receipts |
+| `sf anything record\|contract\|verify\|demo\|plan` | Rattle Anything: behavior trace recording, contract extraction & differential piece-by-piece migration |
 | `sf doctor` | Score repository readiness 0–100 (plus optional `spine_score`) with actionable fixes |
 | `sf models` | Print routing table (`--preset antigravity\|hybrid-claude\|claude`) |
 | `sf plan <spec.md>` | Decompose a spec into a validated DAG (`--offline` uses deterministic markdown parser) |

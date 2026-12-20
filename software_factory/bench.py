@@ -386,6 +386,58 @@ def run_bench(repo: Path) -> dict[str, Any]:
         ms,
     )
 
+    from .decay import demo_decay
+    decay_demo, ms = _timed(demo_decay)
+    task(
+        "decay:token-savings-equal-accuracy",
+        decay_demo["verdict"] == "win"
+        and decay_demo["decay_recall_accuracy"] >= decay_demo["naive_recall_accuracy"]
+        and decay_demo["token_savings_pct"] >= 40.0
+        and decay_demo["receipt_verified"]
+        and decay_demo["tamper_detected"]
+        and decay_demo["contract_guard_passed"],
+        f"tokens={decay_demo['naive_tokens']}->{decay_demo['decay_tokens']} "
+        f"(-{decay_demo['token_savings_pct']}%) acc={decay_demo['decay_recall_accuracy']} "
+        f"stale_evicted={decay_demo['stale_evicted']}/{decay_demo['stale_total']}",
+        ms,
+    )
+
+    from .sandbox import demo_sandbox
+    sandbox_demo, ms = _timed(lambda: demo_sandbox(rounds=6))
+    sb_t = sandbox_demo["timing"]
+    sb_p = sandbox_demo["isolation_proofs"]
+    task(
+        "sandbox:isolated-effects-and-speed",
+        sandbox_demo["verdict"] == "win"
+        and sb_p["network_blocked"]
+        and sb_p["fs_escape_blocked"]
+        and sb_p["secrets_stripped"]
+        and sb_p["receipt_verified"]
+        and sb_p["tamper_detected"]
+        and sb_t["outputs_match"]
+        and sb_t["speedup"] >= 2.0,
+        f"speedup={sb_t['speedup']}x ({sb_t['naive_median_ms']}ms->{sb_t['sandbox_median_ms']}ms) "
+        f"net_blocked=True fs_escape_blocked=True secrets_stripped=True",
+        ms,
+    )
+
+    from .anything import demo_anything
+    anything_demo, ms = _timed(demo_anything)
+    task(
+        "anything:record-contract-diff-migrate",
+        anything_demo["verdict"] == "win"
+        and anything_demo["pieces_migrated"] == anything_demo["pieces_total"] == 4
+        and anything_demo["traces_matched"] == anything_demo["traces_recorded"]
+        and anything_demo["buggy_candidate_rejected"]
+        and anything_demo["contract_guard_passed"]
+        and anything_demo["receipt_verified"]
+        and anything_demo["tamper_detected"],
+        f"pieces={anything_demo['pieces_migrated']}/{anything_demo['pieces_total']} "
+        f"traces={anything_demo['traces_matched']}/{anything_demo['traces_recorded']} "
+        f"buggy_rejected=True",
+        ms,
+    )
+
     # ------------------------------------------------------------------
     # Measured Speed Proofs vs Naive Baselines (interleaved, zero-sleep)
     # ------------------------------------------------------------------
@@ -587,6 +639,16 @@ def run_bench(repo: Path) -> dict[str, Any]:
         )
     _speed_browse_singlepass()
 
+    # Speed Proof 6: Sandbox warm isolated pool vs naive copy + cold subprocess
+    _record_speed(
+        "sandbox-warm-vs-naive-subprocess",
+        "workspace copy + cold Python subprocess",
+        sb_t["sandbox_median_ms"],
+        sb_t["naive_median_ms"],
+        bool(sb_t["outputs_match"]),
+        min_speedup=2.0,
+    )
+
     # ------------------------------------------------------------------
     # Measured Accuracy Proof vs Adversarial Cheat & Vulnerability Corpus
     # ------------------------------------------------------------------
@@ -731,6 +793,9 @@ def run_bench(repo: Path) -> dict[str, Any]:
         "recall_median_ms": median_ms,
         "recall_corpus_chunks": len(index.chunks),
         "fastlane_speedup": fast["speedup"],
+        "decay_token_savings_pct": decay_demo["token_savings_pct"],
+        "sandbox_speedup": sb_t["speedup"],
+        "anything_traces_matched": anything_demo["traces_matched"],
         "speed_proofs": speed_proofs,
         "speedup_geomean": geo_speedup,
         "speedup_peak": max_speedup,
@@ -760,6 +825,9 @@ def bench_markdown(report: dict[str, Any]) -> str:
         f"- Recall median latency: **{report['recall_median_ms']} ms** "
         f"over {report['recall_corpus_chunks']} chunks (budget 10 ms)",
         f"- Fastlane CLI demo proof: **{report['fastlane_speedup']}x** speedup, identical output",
+        f"- Rattle Decay context savings: **{report.get('decay_token_savings_pct', 0.0)}%** fewer tokens at equal 100% recall accuracy",
+        f"- Rattle Sandbox isolated execution: **{report.get('sandbox_speedup', 1.0)}x** faster than naive copy + cold subprocess",
+        f"- Rattle Anything differential migration: **4/4** pieces verified across **{report.get('anything_traces_matched', 0)}** recorded traces (buggy candidate rejected)",
         f"- Speed proofs vs naive baselines: **{report.get('speedup_geomean', 1.0)}x** geometric mean, "
         f"**{report.get('speedup_peak', 1.0)}x** peak measured speedup",
         f"- Cheat & vulnerability accuracy: **{r_acc.get('tp', 0)}/{acc.get('hostile_cases', 0)} "

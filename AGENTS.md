@@ -16,6 +16,9 @@ Command-first operating guide for coding agents working in `software-factory`.
 - Rattle Mesh demo: `python3 -m software_factory model demo`
 - Self-healing demo: `python3 -m software_factory heal demo`
 - Rattle Recall demo: `python3 -m software_factory recall demo --repo .`
+- Rattle Decay demo: `python3 -m software_factory decay demo`
+- Rattle Sandbox demo: `python3 -m software_factory sandbox demo`
+- Rattle Anything demo: `python3 -m software_factory anything demo`
 
 ## Architecture Rules
 
@@ -31,6 +34,9 @@ Command-first operating guide for coding agents working in `software-factory`.
     `mesh.py` (Rattle Mesh 3D lane; Sculta is GPL external only),
     `learning.py` (correction-to-check graduation + human steering feedback),
     `recall.py` (in-process semantic search; Moss is hosted external only),
+    `decay.py` (Caudal attention-decay context-pollution brake wired into Recall + context budgeter),
+    `sandbox.py` (Kiri-style fast isolated execution lane with worktree, rlimits, FS/network effects contract & receipts),
+    `anything.py` (Rust-Anything behavior recording, contract extraction & differential piece-by-piece migration),
     `trace.py` (correlated observability).
 - Model routing defaults: **Neon** (`gemini-4-neon-high`) orchestrates and performs routine cold reviews; **Helium** (`gemini-helium-medium` -> `gemini-helium-high`) codes routine work orders; **Carbon** (`gemini-4-carbon-high`) handles hard work orders and escalations.
 - Never pass coder reasoning traces into `pack_cold_review_prompt` (proof-first, strictly isolated).

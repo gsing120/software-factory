@@ -1,0 +1,69 @@
+#![targets("x86_64-linux")]
+
+// Rattle Decay verdict core, written in Rattle (.rt).
+// Attention decay prevents multi-turn context pollution: stale distractors
+// are evicted and tokens are saved only when recall accuracy does not
+// regress, frequent active topics are retained, and receipt verification holds.
+
+#[total]
+pub fn decay_is_win(
+    naive_tokens: u32,
+    decay_tokens: u32,
+    naive_accuracy_bps: u32,
+    decay_accuracy_bps: u32,
+    frequent_retained: u32,
+    frequent_total: u32,
+    stale_evicted: u32,
+    receipt_verified: bool,
+    tamper_detected: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            decay_tokens < naive_tokens ∧
+            decay_accuracy_bps >= naive_accuracy_bps ∧
+            frequent_total > 0 ∧
+            frequent_retained ≡ frequent_total ∧
+            stale_evicted > 0 ∧
+            receipt_verified ≡ true ∧
+            tamper_detected ≡ true
+    }
+    ensures no_accuracy_regression {
+        decay_accuracy_bps < naive_accuracy_bps → result ≡ false
+    }
+    ensures must_save_tokens {
+        decay_tokens >= naive_tokens → result ≡ false
+    }
+    ensures preserve_frequent {
+        frequent_total ≡ 0 ∨ frequent_retained < frequent_total → result ≡ false
+    }
+    ensures must_evict_stale {
+        stale_evicted ≡ 0 → result ≡ false
+    }
+    ensures receipt_required {
+        receipt_verified ≡ false ∨ tamper_detected ≡ false → result ≡ false
+    }
+{
+    decay_tokens < naive_tokens
+        && decay_accuracy_bps >= naive_accuracy_bps
+        && frequent_total > 0
+        && frequent_retained == frequent_total
+        && stale_evicted > 0
+        && receipt_verified
+        && tamper_detected
+}
+
+#[total]
+pub fn entry_is_stale(
+    score_milli: u32,
+    threshold_milli: u32,
+    pinned: bool,
+) -> bool
+    ensures pinned_never_stale {
+        pinned ≡ true → result ≡ false
+    }
+    ensures stale_below_threshold {
+        result ≡ true → pinned ≡ false ∧ score_milli < threshold_milli
+    }
+{
+    !pinned && score_milli < threshold_milli
+}

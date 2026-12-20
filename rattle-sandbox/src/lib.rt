@@ -1,0 +1,78 @@
+#![targets("x86_64-linux")]
+
+// Rattle Sandbox verdict core, written in Rattle (.rt).
+// Fast isolated execution lane: a sandbox run is a win only when the process
+// exits cleanly within timeout, zero effects or sealed-file violations occur,
+// secret env vars are stripped, and the offline SHA-256 receipt verifies.
+
+#[total]
+pub fn sandbox_run_is_win(
+    exit_code: u32,
+    timed_out: bool,
+    effects_violations: u32,
+    sealed_violations: u32,
+    secrets_stripped: bool,
+    receipt_verified: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            exit_code ≡ 0 ∧
+            timed_out ≡ false ∧
+            effects_violations ≡ 0 ∧
+            sealed_violations ≡ 0 ∧
+            secrets_stripped ≡ true ∧
+            receipt_verified ≡ true
+    }
+    ensures deny_effects_violation {
+        effects_violations > 0 ∨ sealed_violations > 0 → result ≡ false
+    }
+    ensures deny_secret_leak {
+        secrets_stripped ≡ false → result ≡ false
+    }
+    ensures deny_timeout_or_error {
+        timed_out ≡ true ∨ exit_code > 0 → result ≡ false
+    }
+    ensures receipt_required {
+        receipt_verified ≡ false → result ≡ false
+    }
+{
+    exit_code == 0
+        && !timed_out
+        && effects_violations == 0
+        && sealed_violations == 0
+        && secrets_stripped
+        && receipt_verified
+}
+
+#[total]
+pub fn sandbox_demo_is_win(
+    speedup_permille: u32,
+    isolation_checks_passed: bool,
+    outputs_match: bool,
+    receipt_verified: bool,
+    tamper_detected: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            2000 ≤ speedup_permille ∧
+            isolation_checks_passed ≡ true ∧
+            outputs_match ≡ true ∧
+            receipt_verified ≡ true ∧
+            tamper_detected ≡ true
+    }
+    ensures deny_slow {
+        speedup_permille < 2000 → result ≡ false
+    }
+    ensures deny_isolation_fail {
+        isolation_checks_passed ≡ false ∨ outputs_match ≡ false → result ≡ false
+    }
+    ensures deny_unverified {
+        receipt_verified ≡ false ∨ tamper_detected ≡ false → result ≡ false
+    }
+{
+    speedup_permille >= 2000
+        && isolation_checks_passed
+        && outputs_match
+        && receipt_verified
+        && tamper_detected
+}

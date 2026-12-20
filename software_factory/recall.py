@@ -112,8 +112,29 @@ class RecallIndex:
                 self._postings[feat].append(idx)
         return self
 
-    def query(self, text: str, *, top_k: int = 5) -> dict[str, Any]:
+    def query(
+        self,
+        text: str,
+        *,
+        top_k: int = 5,
+        attention_ledger: Any | None = None,
+        current_turn: int | None = None,
+        decay_threshold: float = 0.0,
+        record_hits: bool = False,
+    ) -> dict[str, Any]:
+        if decay_threshold < 0:
+            raise ValueError("decay_threshold must be >= 0")
         start = time.perf_counter()
+        if not text or not text.strip() or not self.chunks:
+            empty_result: dict[str, Any] = {
+                "query": text,
+                "hits": [],
+                "latency_ms": round((time.perf_counter() - start) * 1000, 3),
+                "corpus_chunks": len(self.chunks),
+            }
+            if attention_ledger is not None:
+                empty_result["dropped_stale"] = 0
+            return empty_result
         query_tokens = _tokens(text)
         expanded = list(query_tokens)
         for token in query_tokens:
@@ -138,8 +159,66 @@ class RecallIndex:
         token_sets = self._token_sets
         multipliers = self._source_multipliers
         exact_weight = 0.35 / max(len(query_tokens), 1)
-        scored = []
+        if attention_ledger is None:
+            scored = []
+            for idx in candidates:
+                vector = vectors[idx]
+                v_get = vector.get
+                cosine = 0.0
+                for feat, weight in q_items:
+                    val = v_get(feat)
+                    if val is not None:
+                        cosine += weight * val
+                tset = token_sets[idx]
+                exact_hits = 0
+                for t in query_tokens:
+                    if t in tset:
+                        exact_hits += 1
+                score = (cosine + exact_weight * exact_hits) * multipliers[idx]
+                if score > 0:
+                    scored.append((score, idx))
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            hits = [
+                {
+                    "score": round(score, 4),
+                    "source": self.chunks[idx]["source"],
+                    "snippet": " ".join(self.chunks[idx]["text"].split())[:220],
+                }
+                for score, idx in scored[:top_k]
+            ]
+            return {
+                "query": text,
+                "hits": hits,
+                "latency_ms": round((time.perf_counter() - start) * 1000, 3),
+                "corpus_chunks": len(self.chunks),
+            }
+
+        chunks = self.chunks
+        source_cache: dict[str, tuple[float, bool]] = {}
+        dropped_stale = 0
+        decayed_scored: list[tuple[float, int, float]] = []
         for idx in candidates:
+            source = chunks[idx]["source"]
+            cached = source_cache.get(source)
+            if cached is None:
+                if source in attention_ledger:
+                    attn_score = float(attention_ledger.score(source, current_turn=current_turn))
+                    stale = decay_threshold > 0.0 and bool(
+                        attention_ledger.is_stale(
+                            source,
+                            current_turn=current_turn,
+                            threshold=decay_threshold,
+                        )
+                    )
+                else:
+                    attn_score = 0.0
+                    stale = False
+                cached = (attn_score, stale)
+                source_cache[source] = cached
+            attn_score, stale = cached
+            if stale:
+                dropped_stale += 1
+                continue
             vector = vectors[idx]
             v_get = vector.get
             cosine = 0.0
@@ -152,21 +231,31 @@ class RecallIndex:
             for t in query_tokens:
                 if t in tset:
                     exact_hits += 1
-            score = (cosine + exact_weight * exact_hits) * multipliers[idx]
-            if score > 0:
-                scored.append((score, idx))
-        scored.sort(key=lambda item: (-item[0], item[1]))
+            relevance = (cosine + exact_weight * exact_hits) * multipliers[idx]
+            if relevance > 0:
+                score = relevance * (0.5 + attn_score)
+                decayed_scored.append((score, idx, attn_score))
+        decayed_scored.sort(key=lambda item: (-item[0], item[1]))
         hits = [
             {
                 "score": round(score, 4),
-                "source": self.chunks[idx]["source"],
-                "snippet": " ".join(self.chunks[idx]["text"].split())[:220],
+                "source": chunks[idx]["source"],
+                "snippet": " ".join(chunks[idx]["text"].split())[:220],
+                "attention_score": round(attn_score, 4),
             }
-            for score, idx in scored[:top_k]
+            for score, idx, attn_score in decayed_scored[:top_k]
         ]
+        if record_hits and hits:
+            touched: set[str] = set()
+            for hit in hits:
+                src = hit["source"]
+                if src not in touched:
+                    touched.add(src)
+                    attention_ledger.touch(src, turn=current_turn)
         return {
             "query": text,
             "hits": hits,
+            "dropped_stale": dropped_stale,
             "latency_ms": round((time.perf_counter() - start) * 1000, 3),
             "corpus_chunks": len(self.chunks),
         }
@@ -379,6 +468,10 @@ def recall_context(
     top_k: int = 4,
     exclude_sources: set[str] | None = None,
     max_chars: int = 2400,
+    attention_ledger: Any | None = None,
+    current_turn: int | None = None,
+    decay_threshold: float = 0.0,
+    record_hits: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Formatted recalled-memory section for agent prompts.
 
@@ -386,13 +479,25 @@ def recall_context(
     and healing loop starts from the most relevant contracts, lessons, and
     docs instead of rediscovering them or loading the whole repo.
     """
+    if decay_threshold < 0:
+        raise ValueError("decay_threshold must be >= 0")
     try:
         index = cached_index(repo)
     except OSError:
         return "", []
     if not index.chunks or not query.strip():
         return "", []
-    result = index.query(query, top_k=top_k + len(exclude_sources or ()))
+    if attention_ledger is None:
+        result = index.query(query, top_k=top_k + len(exclude_sources or ()))
+    else:
+        result = index.query(
+            query,
+            top_k=top_k + len(exclude_sources or ()),
+            attention_ledger=attention_ledger,
+            current_turn=current_turn,
+            decay_threshold=decay_threshold,
+            record_hits=False,
+        )
     hits = [h for h in result["hits"]
             if h["source"] not in (exclude_sources or set())][:top_k]
     if not hits:
@@ -408,4 +513,11 @@ def recall_context(
         lines.append(block)
         size += len(block)
         kept.append(hit)
+    if record_hits and attention_ledger is not None and kept:
+        touched: set[str] = set()
+        for hit in kept:
+            src = hit["source"]
+            if src not in touched:
+                touched.add(src)
+                attention_ledger.touch(src, turn=current_turn)
     return "\n".join(lines), kept

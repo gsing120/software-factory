@@ -1207,6 +1207,253 @@ def _cmd_teardown(args: argparse.Namespace) -> int:
     return 0 if rebuild["verdict"] == "win" else 1
 
 
+def _cmd_decay(args: argparse.Namespace) -> int:
+    from .decay import demo_decay, inspect_decay, prune_decay, scaffold_decay
+
+    if args.decay_cmd == "plan":
+        written = scaffold_decay(Path(args.repo))
+        print(
+            json.dumps({"scaffolded": [str(p) for p in written]}, indent=2)
+            if args.json
+            else f"Rattle Decay plan: scaffolded {[str(p) for p in written] or 'already current'}"
+        )
+        return 0
+    if args.decay_cmd == "demo":
+        repo_arg = Path(args.repo).resolve() if getattr(args, "repo", "") else None
+        result = demo_decay(repo=repo_arg)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(
+                f"Rattle Decay demo: verdict={result['verdict']} | "
+                f"tokens={result['naive_tokens']}->{result['decay_tokens']} "
+                f"(saved {result['tokens_saved']} / {result['token_savings_pct']}%) | "
+                f"recall_acc={result['naive_recall_accuracy']}->{result['decay_recall_accuracy']} | "
+                f"frequent={result['frequent_retained']}/{result['frequent_total']} "
+                f"stale_evicted={result['stale_evicted']}/{result['stale_total']} | "
+                f"median_ms={result['median_recall_latency_ms']}ms | "
+                f"receipt={result['receipt']['payload_sha256'][:16]}..."
+            )
+        return 0 if result["verdict"] == "win" else 1
+    if args.decay_cmd == "status":
+        result = inspect_decay(
+            Path(args.repo).resolve(),
+            half_life=args.half_life,
+            threshold=args.threshold,
+            current_turn=args.turn,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(
+                f"Rattle Decay status: turn={result['current_turn']} "
+                f"total={result['total_entries']} active={result['active_count']} "
+                f"stale={result['stale_count']} half_life={result['half_life']} "
+                f"threshold={result['threshold']}"
+            )
+        return 0
+    result = prune_decay(
+        Path(args.repo).resolve(),
+        threshold=args.threshold,
+        current_turn=args.turn,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"Rattle Decay prune (dry_run={result['dry_run']}): "
+            f"evicted={len(result['evicted'])} remaining={result['remaining_count']}"
+        )
+    return 0
+
+
+def _cmd_sandbox(args: argparse.Namespace) -> int:
+    from .sandbox import (
+        EffectsContract,
+        ResourceLimits,
+        demo_sandbox,
+        detect_isolation_capabilities,
+        run_in_sandbox,
+        scaffold_sandbox,
+    )
+
+    if args.sandbox_cmd == "plan":
+        written = scaffold_sandbox(Path(args.repo))
+        print(
+            json.dumps({"scaffolded": [str(p) for p in written]}, indent=2)
+            if args.json
+            else f"Rattle Sandbox plan: scaffolded {[str(p) for p in written] or 'already current'}"
+        )
+        return 0
+    if args.sandbox_cmd == "doctor":
+        caps = detect_isolation_capabilities()
+        if args.json:
+            print(json.dumps(caps, indent=2))
+        else:
+            print(
+                f"Rattle Sandbox doctor: platform={caps['platform']} "
+                f"rlimit={caps['rlimit']} audit_hook={caps['audit_hook']} "
+                f"worktree={caps['worktree']} sanitized_env={caps['sanitized_env']} "
+                f"unshare_user_net={caps['unshare_user_net']}"
+            )
+        return 0
+    if args.sandbox_cmd == "demo":
+        repo_arg = Path(args.repo).resolve() if getattr(args, "repo", "") else None
+        result = demo_sandbox(repo=repo_arg, rounds=args.rounds)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            t = result["timing"]
+            p = result["isolation_proofs"]
+            print(
+                f"Rattle Sandbox demo: verdict={result['verdict']} | "
+                f"speedup={t['speedup']}x (naive={t['naive_median_ms']}ms -> sandbox={t['sandbox_median_ms']}ms, "
+                f"rounds={result['rounds']}, outputs_match={t['outputs_match']}) | "
+                f"net_blocked={p['network_blocked']} fs_escape_blocked={p['fs_escape_blocked']} "
+                f"secrets_stripped={p['secrets_stripped']} receipt_ok={p['receipt_verified']} "
+                f"sha256={result['receipt_sha256'][:16]}..."
+            )
+        return 0 if result["verdict"] == "win" else 1
+
+    limits = ResourceLimits(
+        cpu_seconds=args.cpu_seconds,
+        memory_mb=args.memory_mb,
+        max_file_bytes=args.max_file_mb * 1024 * 1024,
+        max_open_files=args.max_open_files,
+        wall_timeout_s=args.timeout,
+    )
+    effects = EffectsContract(
+        filesystem=args.fs,
+        network=args.net,
+        write_allowlist=tuple(args.allow_write or ()),
+        sealed_files=tuple(args.seal or ()),
+        env_policy=args.env_policy,
+    )
+    repo_arg = Path(args.repo).resolve() if args.repo else Path(".").resolve()
+    result = run_in_sandbox(
+        args.cmd,
+        repo=repo_arg,
+        limits=limits,
+        effects=effects,
+        use_worktree=not args.no_worktree,
+        keep_worktree=args.keep_worktree,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        fs_eff = result["fs_effects"]
+        print(
+            f"Rattle Sandbox run: verdict={result['verdict']} exit={result['exit_code']} "
+            f"duration={result['duration_ms']}ms fs=+{len(fs_eff['created'])}/~{len(fs_eff['modified'])}/-{len(fs_eff['deleted'])} "
+            f"violations={len(result['effects_violations'])} "
+            f"receipt={result['receipt']['payload_sha256'][:16]}..."
+        )
+        if result.get("stdout"):
+            print(result["stdout"], end="" if result["stdout"].endswith("\n") else "\n")
+        if result.get("stderr"):
+            print(result["stderr"], file=sys.stderr, end="" if result["stderr"].endswith("\n") else "\n")
+        for r in result.get("reasons") or []:
+            print(f"  reason: {r}", file=sys.stderr)
+    return 0 if result["verdict"] == "win" else 1
+
+
+def _cmd_anything(args: argparse.Namespace) -> int:
+    from .anything import (
+        demo_anything,
+        extract_anything_contract,
+        load_recording,
+        record_module,
+        scaffold_anything,
+        verify_piece_differential,
+    )
+
+    if args.anything_cmd == "plan":
+        written = scaffold_anything(Path(args.repo))
+        print(
+            json.dumps({"scaffolded": [str(p) for p in written]}, indent=2)
+            if args.json
+            else f"Rattle Anything plan: scaffolded {[str(p) for p in written] or 'already current'}"
+        )
+        return 0
+    if args.anything_cmd == "demo":
+        result = demo_anything()
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(
+                f"Rattle Anything demo: verdict={result['verdict']} | "
+                f"pieces={result['pieces_migrated']}/{result['pieces_total']} | "
+                f"traces={result['traces_matched']}/{result['traces_recorded']} "
+                f"(match_rate={result['match_rate'] * 100:.0f}%) | "
+                f"buggy_rejected={result['buggy_candidate_rejected']} | "
+                f"contract_guard={result['contract_guard_passed']} | "
+                f"time={result['duration_ms']}ms | "
+                f"receipt={result['session_receipt_sha256'][:16]}..."
+            )
+            for item in result.get("per_piece_results") or []:
+                print(
+                    f"  piece [{item['piece']}] verdict={item['verdict']} "
+                    f"matched={item['traces_matched']}/{item['traces_total']} "
+                    f"progress={item['pieces_migrated_after']}/{result['pieces_total']}"
+                )
+        return 0 if result["verdict"] == "win" else 1
+    if args.anything_cmd == "record":
+        workload_calls = None
+        if args.calls_file:
+            workload_calls = json.loads(Path(args.calls_file).read_text(encoding="utf-8"))
+        out_path = Path(args.out).resolve() if args.out else None
+        result = record_module(
+            Path(args.module).resolve(),
+            workload_calls=workload_calls,
+            workload_script=args.workload or "",
+            out_path=out_path,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(
+                f"Rattle Anything record: verdict={result['verdict']} | "
+                f"functions={len(result.get('functions') or [])} "
+                f"traces={len(result.get('traces') or [])} "
+                f"order={result.get('topological_order') or []} "
+                f"receipt={result['receipt']['payload_sha256'][:16]}..."
+            )
+        return 0 if result["verdict"] == "win" else 1
+    if args.anything_cmd == "contract":
+        recording = load_recording(Path(args.recording).resolve())
+        contract = extract_anything_contract(recording, target_name=args.target_name)
+        if args.out:
+            out_path = Path(args.out).resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if out_path.suffix.lower() == ".json":
+                out_path.write_text(json.dumps(contract, indent=2), encoding="utf-8")
+            else:
+                out_path.write_text(contract["contract_markdown"], encoding="utf-8")
+        if args.json:
+            print(json.dumps(contract, indent=2))
+        else:
+            print(contract["contract_markdown"], end="")
+        return 0 if contract.get("verdict") == "win" else 1
+    recording = load_recording(Path(args.recording).resolve())
+    result = verify_piece_differential(
+        recording,
+        args.piece,
+        candidate_file=Path(args.candidate).resolve(),
+        float_tol=args.float_tol,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"Rattle Anything verify [{result['piece']}]: verdict={result['verdict']} "
+            f"counted={result['counted']} matched={result['traces_matched']}/{result['traces_total']} "
+            f"mismatches={result['mismatches_count']} "
+            f"receipt={result['receipt']['payload_sha256'][:16]}..."
+        )
+    return 0 if result["verdict"] == "win" else 1
+
+
 def _cmd_trace(args: argparse.Namespace) -> int:
     from .trace import demo_trace, scaffold_trace, trace_report
     if args.trace_cmd == "plan":
@@ -1547,6 +1794,83 @@ def build_parser() -> argparse.ArgumentParser:
     ptd_plan.add_argument("--repo", default=".")
     ptd_plan.add_argument("--json", action="store_true")
     p_teardown.set_defaults(func=_cmd_teardown)
+
+    p_decay = sub.add_parser("decay", help="Rattle Decay: Caudal attention-decay context-pollution brake")
+    decay_sub = p_decay.add_subparsers(dest="decay_cmd", required=True)
+    pd_demo = decay_sub.add_parser("demo", help="Prove token savings at equal recall accuracy across a multi-turn session")
+    pd_demo.add_argument("--repo", default="")
+    pd_demo.add_argument("--json", action="store_true")
+    pd_status = decay_sub.add_parser("status", help="Inspect attention scores and stale entries in .factory/attention.json")
+    pd_status.add_argument("--repo", default=".")
+    pd_status.add_argument("--half-life", type=float, default=6.0)
+    pd_status.add_argument("--threshold", type=float, default=0.20)
+    pd_status.add_argument("--turn", type=int, default=None)
+    pd_status.add_argument("--json", action="store_true")
+    pd_prune = decay_sub.add_parser("prune", help="Evict stale topics below the attention threshold")
+    pd_prune.add_argument("--repo", default=".")
+    pd_prune.add_argument("--threshold", type=float, default=0.20)
+    pd_prune.add_argument("--turn", type=int, default=None)
+    pd_prune.add_argument("--dry-run", action="store_true")
+    pd_prune.add_argument("--json", action="store_true")
+    pd_plan = decay_sub.add_parser("plan", help="Scaffold Rattle decay contract + .rt verdict core")
+    pd_plan.add_argument("--repo", default=".")
+    pd_plan.add_argument("--json", action="store_true")
+    p_decay.set_defaults(func=_cmd_decay)
+
+    p_sandbox = sub.add_parser("sandbox", help="Rattle Sandbox: Kiri-style fast isolated execution with effects contracts & receipts")
+    sb_sub = p_sandbox.add_subparsers(dest="sandbox_cmd", required=True)
+    psb_run = sb_sub.add_parser("run", help="Execute a command inside an isolated worktree with resource limits and effects contract")
+    psb_run.add_argument("cmd", help="Command string to execute inside the sandbox")
+    psb_run.add_argument("--repo", default=".")
+    psb_run.add_argument("--fs", choices=["none", "workspace", "allowlist"], default="workspace")
+    psb_run.add_argument("--net", choices=["none", "localhost", "allow"], default="none")
+    psb_run.add_argument("--allow-write", action="append", default=[])
+    psb_run.add_argument("--seal", action="append", default=[])
+    psb_run.add_argument("--env-policy", choices=["sanitized", "minimal"], default="sanitized")
+    psb_run.add_argument("--cpu-seconds", type=int, default=30)
+    psb_run.add_argument("--memory-mb", type=int, default=512)
+    psb_run.add_argument("--max-file-mb", type=int, default=10)
+    psb_run.add_argument("--max-open-files", type=int, default=256)
+    psb_run.add_argument("--timeout", type=float, default=30.0)
+    psb_run.add_argument("--no-worktree", action="store_true")
+    psb_run.add_argument("--keep-worktree", action="store_true")
+    psb_run.add_argument("--json", action="store_true")
+    psb_demo = sb_sub.add_parser("demo", help="Prove warm sandbox speedup vs naive subprocess + effects/network/FS/secret isolation")
+    psb_demo.add_argument("--repo", default="")
+    psb_demo.add_argument("--rounds", type=int, default=8)
+    psb_demo.add_argument("--json", action="store_true")
+    psb_doc = sb_sub.add_parser("doctor", help="Inspect host OS isolation capabilities (rlimit, audit_hook, worktree, unshare)")
+    psb_doc.add_argument("--json", action="store_true")
+    psb_plan = sb_sub.add_parser("plan", help="Scaffold Rattle sandbox contract + .rt verdict core")
+    psb_plan.add_argument("--repo", default=".")
+    psb_plan.add_argument("--json", action="store_true")
+    p_sandbox.set_defaults(func=_cmd_sandbox)
+
+    p_anything = sub.add_parser("anything", help="Rattle Anything: behavior recording, contract extraction, differential piece migration")
+    any_sub = p_anything.add_subparsers(dest="anything_cmd", required=True)
+    pa_rec = any_sub.add_parser("record", help="Capture deterministic behavior traces of a Python module's functions")
+    pa_rec.add_argument("module", help="Path to target Python module (.py)")
+    pa_rec.add_argument("--workload", default="", help="Python workload script path or inline snippet")
+    pa_rec.add_argument("--calls-file", default="", help="JSON file of [{function, args, kwargs}] workload calls")
+    pa_rec.add_argument("--out", default="", help="Optional output JSON path for signed recording")
+    pa_rec.add_argument("--json", action="store_true")
+    pa_con = any_sub.add_parser("contract", help="Extract a clean-room Rattle contract + .rt skeleton from recorded traces")
+    pa_con.add_argument("recording", help="Path to signed recording JSON")
+    pa_con.add_argument("--target-name", default="")
+    pa_con.add_argument("--out", default="", help="Optional output path (.md or .json)")
+    pa_con.add_argument("--json", action="store_true")
+    pa_ver = any_sub.add_parser("verify", help="Differentially verify a migrated piece candidate against every recorded trace")
+    pa_ver.add_argument("recording", help="Path to signed recording JSON")
+    pa_ver.add_argument("--piece", required=True, help="Function/piece name to verify")
+    pa_ver.add_argument("--candidate", required=True, help="Path to candidate Python implementation file")
+    pa_ver.add_argument("--float-tol", type=float, default=1e-9)
+    pa_ver.add_argument("--json", action="store_true")
+    pa_demo = any_sub.add_parser("demo", help="Migrate bundled legacy invoice module piece-by-piece with differential proof")
+    pa_demo.add_argument("--json", action="store_true")
+    pa_plan = any_sub.add_parser("plan", help="Scaffold Rattle anything contract + .rt verdict core")
+    pa_plan.add_argument("--repo", default=".")
+    pa_plan.add_argument("--json", action="store_true")
+    p_anything.set_defaults(func=_cmd_anything)
 
     p_trace = sub.add_parser("trace", help="Rattle Trace: unified logs/metrics/traces/errors for factory runs")
     trace_sub = p_trace.add_subparsers(dest="trace_cmd", required=True)

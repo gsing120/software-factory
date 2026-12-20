@@ -160,6 +160,84 @@ def _tool_teardown_analyze(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _tool_decay_context(args: dict[str, Any]) -> dict[str, Any]:
+    from .decay import evaluate_decay_budget, inspect_decay
+
+    if args.get("items") is not None:
+        return evaluate_decay_budget(
+            list(args["items"]),
+            max_tokens=int(args.get("max_tokens") or 2000),
+            current_turn=int(args.get("current_turn") if args.get("current_turn") is not None else 20),
+            half_life=float(args.get("half_life") if args.get("half_life") is not None else 6.0),
+            threshold=float(args.get("threshold") if args.get("threshold") is not None else 0.20),
+        )
+    repo = Path(str(args.get("repo") or ".")).resolve()
+    return inspect_decay(
+        repo,
+        half_life=float(args.get("half_life") if args.get("half_life") is not None else 6.0),
+        threshold=float(args.get("threshold") if args.get("threshold") is not None else 0.20),
+        current_turn=int(args["current_turn"]) if args.get("current_turn") is not None else None,
+    )
+
+
+def _tool_sandbox_run(args: dict[str, Any]) -> dict[str, Any]:
+    from .sandbox import EffectsContract, ResourceLimits, run_in_sandbox
+
+    repo = Path(str(args.get("repo") or ".")).resolve()
+    limits = ResourceLimits(
+        cpu_seconds=int(args.get("cpu_seconds") or 30),
+        memory_mb=int(args.get("memory_mb") or 512),
+        wall_timeout_s=float(args.get("timeout_s") or 30.0),
+    )
+    effects = EffectsContract(
+        filesystem=str(args.get("filesystem") or "workspace"),
+        network=str(args.get("network") or "none"),
+        write_allowlist=tuple(args.get("write_allowlist") or ()),
+        sealed_files=tuple(args.get("sealed_files") or ()),
+        env_policy=str(args.get("env_policy") or "sanitized"),
+    )
+    return run_in_sandbox(
+        str(args["command"]),
+        repo=repo,
+        limits=limits,
+        effects=effects,
+        use_worktree=bool(args.get("use_worktree", True)),
+        keep_worktree=False,
+    )
+
+
+def _tool_anything_record(args: dict[str, Any]) -> dict[str, Any]:
+    from .anything import extract_anything_contract, record_module
+
+    recording = record_module(
+        Path(str(args["module"])).resolve(),
+        workload_calls=args.get("workload_calls"),
+        workload_script=str(args.get("workload_script") or ""),
+    )
+    if bool(args.get("extract_contract", False)) and recording.get("verdict") == "win":
+        recording = dict(recording)
+        recording["extracted_contract"] = extract_anything_contract(
+            recording,
+            target_name=str(args.get("target_name") or ""),
+        )
+    return recording
+
+
+def _tool_anything_verify(args: dict[str, Any]) -> dict[str, Any]:
+    from .anything import load_recording, verify_piece_differential
+
+    raw_rec = args["recording"]
+    recording = load_recording(Path(str(raw_rec)).resolve()) if isinstance(raw_rec, str) else dict(raw_rec)
+    candidate_file = Path(str(args["candidate_file"])).resolve() if args.get("candidate_file") else None
+    return verify_piece_differential(
+        recording,
+        str(args["piece"]),
+        candidate_code=str(args.get("candidate_code") or ""),
+        candidate_file=candidate_file,
+        float_tol=float(args.get("float_tol") if args.get("float_tol") is not None else 1e-9),
+    )
+
+
 TOOLS: dict[str, dict[str, Any]] = {
     "recall_query": {
         "description": "Semantic search over a repo's contracts, docs, lessons and code, in-process under a 10ms budget. Ask in your own words before editing.",
@@ -256,6 +334,56 @@ TOOLS: dict[str, dict[str, Any]] = {
             "max_files": {"type": "integer", "default": 2000}},
             "required": ["feature"]},
         "handler": _tool_teardown_analyze,
+    },
+    "decay_context": {
+        "description": "Rattle Decay (Caudal context-pollution brake): compute decayed attention scores over context items or repo ledger, evict stale threads while preserving frequent topics, and return token savings with a SHA-256 receipt.",
+        "inputSchema": {"type": "object", "properties": {
+            "items": {"type": "array", "items": {"type": "object"}},
+            "repo": {"type": "string", "default": "."},
+            "max_tokens": {"type": "integer", "default": 2000},
+            "current_turn": {"type": "integer"},
+            "half_life": {"type": "number", "default": 6.0},
+            "threshold": {"type": "number", "default": 0.20}}},
+        "handler": _tool_decay_context,
+    },
+    "sandbox_run": {
+        "description": "Rattle Sandbox (Kiri-style fast isolated execution): run a command inside an ephemeral worktree/snapshot with OS resource limits, sanitized env, filesystem/network effects contract, and a per-run SHA-256 proof receipt.",
+        "inputSchema": {"type": "object", "properties": {
+            "command": {"type": "string"},
+            "repo": {"type": "string", "default": "."},
+            "filesystem": {"type": "string", "enum": ["none", "workspace", "allowlist"], "default": "workspace"},
+            "network": {"type": "string", "enum": ["none", "localhost", "allow"], "default": "none"},
+            "write_allowlist": {"type": "array", "items": {"type": "string"}},
+            "sealed_files": {"type": "array", "items": {"type": "string"}},
+            "env_policy": {"type": "string", "enum": ["sanitized", "minimal"], "default": "sanitized"},
+            "cpu_seconds": {"type": "integer", "default": 30},
+            "memory_mb": {"type": "integer", "default": 512},
+            "timeout_s": {"type": "number", "default": 30.0},
+            "use_worktree": {"type": "boolean", "default": True}},
+            "required": ["command"]},
+        "handler": _tool_sandbox_run,
+    },
+    "anything_record": {
+        "description": "Rattle Anything: capture deterministic behavior traces of a Python module's functions (inputs, outputs, exceptions, topological order) with a SHA-256 receipt, and optionally extract a clean-room Rattle contract.",
+        "inputSchema": {"type": "object", "properties": {
+            "module": {"type": "string"},
+            "workload_calls": {"type": "array", "items": {"type": "object"}},
+            "workload_script": {"type": "string", "default": ""},
+            "extract_contract": {"type": "boolean", "default": False},
+            "target_name": {"type": "string", "default": ""}},
+            "required": ["module"]},
+        "handler": _tool_anything_record,
+    },
+    "anything_verify": {
+        "description": "Rattle Anything: differentially verify a migrated piece candidate against every recorded trace; a piece only counts when 100% of traces match.",
+        "inputSchema": {"type": "object", "properties": {
+            "recording": {"type": ["object", "string"]},
+            "piece": {"type": "string"},
+            "candidate_code": {"type": "string", "default": ""},
+            "candidate_file": {"type": "string", "default": ""},
+            "float_tol": {"type": "number", "default": 1e-9}},
+            "required": ["recording", "piece"]},
+        "handler": _tool_anything_verify,
     },
 }
 

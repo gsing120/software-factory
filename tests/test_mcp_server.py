@@ -91,6 +91,99 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(sc["mesh_contract"]["stats"]["watertight"])
         self.assertIn("<svg", sc["svg"])
 
+    def test_decay_sandbox_anything_mcp_tools(self):
+        import tempfile
+        from pathlib import Path
+
+        listed = handle_message({"jsonrpc": "2.0", "id": 20, "method": "tools/list", "params": {}})
+        names = {t["name"] for t in listed["result"]["tools"]}
+        self.assertTrue({"decay_context", "sandbox_run", "anything_record", "anything_verify"}.issubset(names))
+
+        # decay_context: frequent item kept, stale pollution item evicted
+        r_decay = handle_message({
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": {
+                "name": "decay_context",
+                "arguments": {
+                    "current_turn": 24,
+                    "half_life": 6.0,
+                    "threshold": 0.20,
+                    "max_tokens": 500,
+                    "items": [
+                        {"key": "active:payments", "text": "Transfer balance conservation contract.", "last_turn": 23, "access_count": 8},
+                        {"key": "stale:notes", "text": "Abandoned spike from turn one. " * 20, "last_turn": 1, "access_count": 1},
+                    ],
+                },
+            },
+        })
+        self.assertFalse(r_decay["result"]["isError"])
+        dc = r_decay["result"]["structuredContent"]
+        self.assertIn("active:payments", dc["kept_keys"])
+        self.assertIn("stale:notes", dc["evicted_keys"])
+        self.assertGreater(dc["tokens_saved"], 0)
+        self.assertIn("payload_sha256", dc["receipt"])
+
+        # sandbox_run: isolated execution with network=none and signed receipt
+        with tempfile.TemporaryDirectory() as td:
+            r_sb = handle_message({
+                "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                "params": {
+                    "name": "sandbox_run",
+                    "arguments": {
+                        "command": "python3 -c \"print('sandbox-ok')\"",
+                        "repo": td,
+                        "filesystem": "workspace",
+                        "network": "none",
+                        "use_worktree": False,
+                    },
+                },
+            })
+            self.assertFalse(r_sb["result"]["isError"])
+            sb = r_sb["result"]["structuredContent"]
+            self.assertEqual(sb["verdict"], "win")
+            self.assertIn("sandbox-ok", sb["stdout"])
+            self.assertIn("payload_sha256", sb["receipt"])
+
+            # anything_record + anything_verify
+            mod = Path(td) / "legacy_math.py"
+            mod.write_text("def double(x):\n    return x * 2\n", encoding="utf-8")
+            r_rec = handle_message({
+                "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                "params": {
+                    "name": "anything_record",
+                    "arguments": {
+                        "module": str(mod),
+                        "workload_calls": [
+                            {"function": "double", "args": [3], "kwargs": {}},
+                            {"function": "double", "args": [7], "kwargs": {}},
+                        ],
+                        "extract_contract": True,
+                    },
+                },
+            })
+            self.assertFalse(r_rec["result"]["isError"])
+            rec = r_rec["result"]["structuredContent"]
+            self.assertEqual(rec["verdict"], "win")
+            self.assertEqual(len(rec["traces"]), 2)
+            self.assertIn("extracted_contract", rec)
+
+            r_ver = handle_message({
+                "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+                "params": {
+                    "name": "anything_verify",
+                    "arguments": {
+                        "recording": rec,
+                        "piece": "double",
+                        "candidate_code": "def double(x: int) -> int:\n    return x + x\n",
+                    },
+                },
+            })
+            self.assertFalse(r_ver["result"]["isError"])
+            ver = r_ver["result"]["structuredContent"]
+            self.assertEqual(ver["verdict"], "win")
+            self.assertTrue(ver["counted"])
+            self.assertEqual(ver["traces_matched"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

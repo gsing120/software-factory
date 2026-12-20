@@ -1,0 +1,84 @@
+#![targets("x86_64-linux")]
+
+// Rattle Anything verdict core, written in Rattle (.rt).
+// Behavior-recorded, contract-extracted, piece-by-piece differentially-verified
+// migration: a piece counts as migrated only when every recorded trace matches
+// with zero mismatches and offline receipt verification passes.
+
+#[total]
+pub fn recording_is_valid(
+    functions_count: u32,
+    traces_count: u32,
+    syntax_errors: u32,
+    receipt_verified: bool,
+) -> bool
+    ensures valid_recording {
+        result ≡ true →
+            functions_count > 0 ∧
+            traces_count > 0 ∧
+            syntax_errors ≡ 0 ∧
+            receipt_verified ≡ true
+    }
+    ensures default_deny_empty {
+        functions_count ≡ 0 ∨ traces_count ≡ 0 → result ≡ false
+    }
+    ensures deny_syntax_errors {
+        syntax_errors > 0 → result ≡ false
+    }
+    ensures receipt_required {
+        receipt_verified ≡ false → result ≡ false
+    }
+{
+    functions_count > 0 && traces_count > 0 && syntax_errors == 0 && receipt_verified
+}
+
+#[total]
+pub fn piece_differential_is_win(
+    traces_total: u32,
+    traces_matched: u32,
+    mismatches: u32,
+    receipt_verified: bool,
+) -> bool
+    ensures win {
+        result ≡ true →
+            traces_total > 0 ∧
+            traces_matched ≡ traces_total ∧
+            mismatches ≡ 0 ∧
+            receipt_verified ≡ true
+    }
+    ensures default_deny_zero_traces {
+        traces_total ≡ 0 → result ≡ false
+    }
+    ensures zero_tolerance_mismatch {
+        mismatches > 0 ∨ traces_matched ≠ traces_total → result ≡ false
+    }
+    ensures receipt_required {
+        receipt_verified ≡ false → result ≡ false
+    }
+{
+    traces_total > 0 && traces_matched == traces_total && mismatches == 0 && receipt_verified
+}
+
+#[total]
+pub fn migration_is_complete(
+    pieces_total: u32,
+    pieces_migrated: u32,
+    total_traces_verified: u32,
+    receipt_verified: bool,
+) -> bool
+    ensures complete {
+        result ≡ true →
+            pieces_total > 0 ∧
+            pieces_migrated ≡ pieces_total ∧
+            total_traces_verified > 0 ∧
+            receipt_verified ≡ true
+    }
+    ensures default_deny_incomplete {
+        pieces_total ≡ 0 ∨ pieces_migrated < pieces_total → result ≡ false
+    }
+    ensures traces_required {
+        total_traces_verified ≡ 0 → result ≡ false
+    }
+{
+    pieces_total > 0 && pieces_migrated == pieces_total && total_traces_verified > 0 && receipt_verified
+}
