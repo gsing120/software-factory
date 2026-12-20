@@ -1,0 +1,1 @@
+{"files": [{"categories": [], "path": "contracts/c.md", "required_evidence": [], "risk_tier": "low", "sensitive": false}], "kind": "paths", "limits": "heuristic classification, not ML and not proof; labels say where to look first, never that anything is safe", "required_evidence": [], "risk_tier": "low", "sensitive_count": 0}

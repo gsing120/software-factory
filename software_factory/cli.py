@@ -733,6 +733,20 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             print(f"  {'PASS' if item['passed'] else 'FAIL'} {item['name']}: {item['detail']}")
     return 0 if report["passed"] == report["tasks"] else 1
 
+def _cmd_dogfood(args: argparse.Namespace) -> int:
+    from .ecosystem import dogfood_report
+    report = dogfood_report(Path(args.repo))
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Dogfood: {report['ecosystem_tools_available']} ecosystem tool(s) ran on {report['repo']}")
+        for check in report["checks"]:
+            print(f"  {check['tool']}: available={check.get('available')} "
+                  f"{ {k: v for k, v in check.items() if k not in ('tool', 'available', 'diagnostics', 'result')} }")
+            for diag in check.get("diagnostics", [])[:5]:
+                print(f"    {diag['code']} {diag['file']}: {diag['message']}")
+    return 0
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sf",
@@ -895,6 +909,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--write", action="store_true", help="Write docs/BENCH.md")
     p_bench.add_argument("--json", action="store_true")
     p_bench.set_defaults(func=_cmd_bench)
+
+    p_dog = sub.add_parser("dogfood", help="Run our own ecosystem tools (rattle-kit, skill-scan, agentmd-lint) on a repo")
+    p_dog.add_argument("--repo", default=".")
+    p_dog.add_argument("--json", action="store_true")
+    p_dog.set_defaults(func=_cmd_dogfood)
 
     p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
     p_demo.add_argument("--dir", default="")
