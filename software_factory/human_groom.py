@@ -370,7 +370,7 @@ def strand_hair_parts(
     center, (rx, ry, rz) = _head_ellipsoid(anchors_d, lm, head_radii, skin)
     cx, cy, cz = center
     brow_z = lm["brow"]
-    hairline_z = brow_z + 0.035
+    hairline_z = brow_z + 0.028
 
     if length_m is None:
         dna_len = _param(params, "hair_length")
@@ -392,7 +392,7 @@ def strand_hair_parts(
     alpha_back = _clamp(alpha_back, 1.9, 2.45)
 
     rng = random.Random(seed)
-    root_w = 0.00042 + 0.00030 * volume
+    root_w = 0.00095 + 0.00040 * volume
     strands: list[tuple[Sequence[Vec], Sequence[float], float, Vec]] = []
 
     placed = 0
@@ -447,7 +447,11 @@ def strand_hair_parts(
         )
         strand_len = length_m * (0.55 + 0.55 * topness + 0.25 * front) * rng.uniform(0.72, 1.28)
         strand_len = max(0.018, strand_len)
-        phase = rng.uniform(0.0, 2.0 * math.pi)
+        # Guide-clumped hair (Carbon round 1): strands sharing an
+        # angular guide share wave phase, so hair reads as clumps
+        # instead of independent porcupine spikes.
+        guide = math.floor(theta / 0.22)
+        phase = guide * 2.399963 + rng.uniform(-0.35, 0.35)
         wave_amp = curl * 0.010
         wave_freq = 2.0 + 5.0 * curl
         lift = 0.0025 + 0.011 * volume
@@ -487,7 +491,7 @@ def strand_hair_parts(
             points.append(p)
 
         width_scale = rng.uniform(0.75, 1.3)
-        widths = _tapered_widths(segments, root_w * width_scale, 0.00007)
+        widths = _tapered_widths(segments, root_w * width_scale, 0.00012)
         strands.append((points, widths, rng.random(), normal))
         placed += 1
 
@@ -509,6 +513,7 @@ def brow_strand_parts(
     arch: Optional[float] = None,
     material: str = "hair",
     params: Any = None,
+    skin_verts: Optional[Sequence[Vec]] = None,
 ) -> list[MeshPart]:
     """Directional brow strands along each brow arch (medial up, tail out).
 
@@ -531,6 +536,26 @@ def brow_strand_parts(
     brow_z = lm["brow"]
     rng = random.Random(seed)
     parts: list[MeshPart] = []
+    # Skin-front probe buckets: brow roots must sit ON the forehead skin.
+    # The old fixed brow_y put roots ~15mm behind the skin surface, so
+    # only strand tips showed above the painted brow tube.
+    skin_buckets: dict[tuple[int, int], float] = {}
+    if skin_verts:
+        for vx, vy, vz in skin_verts:
+            if brow_z - 0.025 <= vz <= brow_z + 0.025 and vy < 0.0:
+                key = (round(vx / 0.004), round(vz / 0.004))
+                if key not in skin_buckets or vy < skin_buckets[key]:
+                    skin_buckets[key] = vy
+
+    def skin_front(x: float, z: float) -> Optional[float]:
+        best: Optional[float] = None
+        kx, kz = round(x / 0.004), round(z / 0.004)
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                val = skin_buckets.get((kx + dx, kz + dz))
+                if val is not None and (best is None or val < best):
+                    best = val
+        return best
 
     for side_name, eye in (("l", eye_l), ("r", eye_r)):
         sgn = 1.0 if eye[0] >= 0 else -1.0
@@ -546,22 +571,29 @@ def brow_strand_parts(
             # Thin the density toward both ends of the arch.
             if rng.random() > 0.22 + 0.78 * math.sin(math.pi * s) ** 0.7:
                 continue
-            x = eye[0] + sgn * (s - 0.42) * 0.040
+            x = eye[0] + sgn * (s - 0.42) * 0.038
             z = (
                 brow_z
-                + (0.0022 + 0.0038 * arch) * math.sin(math.pi * s ** 0.9)
-                - 0.0032 * s ** 3
-                + (rng.random() + rng.random() - 1.0) * 0.0032 * thickness
+                + (0.0018 + 0.0030 * arch) * math.sin(math.pi * s ** 0.9)
+                - 0.0038 * s ** 3
+                + (rng.random() + rng.random() - 1.0) * 0.0017 * thickness
             )
-            y = brow_y + 0.0075 * (2.0 * s - 1.0) ** 2 + rng.uniform(-0.0008, 0.0008)
+            probed = skin_front(x, z)
+            y = (probed - 0.0012 if probed is not None
+                 else brow_y + 0.0075 * (2.0 * s - 1.0) ** 2)
+            y += rng.uniform(-0.0004, 0.0004)
             root = (x, y, z)
             # Hair direction rotates from near-vertical medially to
             # lateral-and-slightly-down at the tail, flattening back.
+            # Herringbone chevron (Carbon): medial brow hairs alternate
+            # up/down in a chevron instead of one painted sweep.
+            chevron = (0.38 if (s * 14.0) % 2.0 < 1.0 else -0.12) * (1.0 - s)
             direction = _norm(
-                (sgn * (0.20 + 0.95 * s), -0.30 + 0.55 * s, 1.0 - 1.30 * s * s),
+                (sgn * (0.20 + 0.95 * s), -0.30 + 0.55 * s,
+                 1.0 - 1.30 * s * s + chevron),
                 (sgn, 0.0, 0.0),
             )
-            length = (0.006 + 0.005 * math.sin(math.pi * min(1.0, s + 0.12))) * rng.uniform(0.75, 1.2)
+            length = (0.0045 + 0.0035 * math.sin(math.pi * min(1.0, s + 0.12))) * rng.uniform(0.75, 1.15)
             points = [root]
             point = root
             d = direction
@@ -591,13 +623,13 @@ def _lid_margin_point(
     """Point on the almond lid margin; s in [-1, 1] across the eye.
 
     ``cover`` is the fraction of the iris diameter the lid covers at the
-    centre (iris radius is 0.56 * eye radius in the current build), so the
-    upper margin centre sits at ``ez + 0.56r * (1 - 2*cover)``.
+    centre (iris radius is 0.485 * eye radius in the current build), so the
+    upper margin centre sits at ``ez + 0.485r * (1 - 2*cover)``.
     """
     ex, ey, ez = eye
     half_w = 1.30 * radius
     belly = math.sqrt(max(0.0, 1.0 - s * s))
-    centre_dz = 0.56 * radius * (1.0 - 2.0 * cover)
+    centre_dz = 0.485 * radius * (1.0 - 2.0 * cover)
     corner_dz = -0.07 * radius
     dz = corner_dz + (centre_dz - corner_dz) * belly if upper else corner_dz + (-centre_dz - corner_dz) * belly
     # Front of the eyeball sphere at this (x, z), pushed slightly proud.
@@ -616,8 +648,8 @@ def lash_parts(
     seed: int = 1,
     segments: int = 4,
     length_scale: Optional[float] = None,
-    upper_cover: float = 0.25,
-    lower_cover: float = 0.10,
+    upper_cover: float = 0.18,
+    lower_cover: float = 0.08,
     material: str = "hair",
     params: Any = None,
 ) -> list[MeshPart]:
@@ -660,7 +692,7 @@ def lash_parts(
                 )
                 outer = 0.5 + 0.5 * s * sgn  # 1 at the outer corner
                 if upper:
-                    length = (0.0062 + 0.0042 * math.sin(math.pi * (0.15 + 0.7 * outer))) * length_scale
+                    length = (0.0038 + 0.0024 * math.sin(math.pi * (0.15 + 0.7 * outer))) * length_scale
                     length *= 1.0 - 0.45 * abs(s) ** 3
                     direction = _norm((s * 0.38, -1.0, 0.18), (0.0, -1.0, 0.0))
                     curl_up = 1.55  # tip curls up/back
@@ -715,7 +747,7 @@ def _lid_shell(
     """
     ex, ey, ez = eye
     az_max = 0.98
-    centre_dz = 0.56 * radius * (1.0 - 2.0 * cover)
+    centre_dz = 0.485 * radius * (1.0 - 2.0 * cover)
     grids: list[list[list[Vec]]] = []
     for inner in (False, True):
         grid: list[list[Vec]] = []
@@ -733,7 +765,7 @@ def _lid_shell(
                     dz_m = corner_dz + (-centre_dz - corner_dz) * belly
                 dz_m += tilt * u * sgn * 0.10 * radius
                 el_margin = math.asin(_clamp(dz_m / radius, -1.0, 1.0))
-                sweep = (0.68 if upper else 0.38) * (0.72 + 0.28 * belly)
+                sweep = (0.55 if upper else 0.26) * (0.72 + 0.28 * belly)
                 el = el_margin + (sweep * v if upper else -sweep * v)
                 # Radial stand-off: proud of the sphere at the margin,
                 # swelling over the lid, dipping at the crease, then
@@ -815,13 +847,13 @@ def eyelid_parts(
     anchors: Optional[Mapping[str, Any]] = None,
     landmarks: Optional[Mapping[str, float]] = None,
     *,
-    upper_cover: float = 0.25,
-    lower_cover: float = 0.10,
+    upper_cover: float = 0.18,
+    lower_cover: float = 0.08,
     columns: int = 25,
     upper_rows: int = 9,
     lower_rows: int = 7,
     tilt: float = 0.0,
-    crease_depth: float = 0.0011,
+    crease_depth: float = 0.0018,
     material: str = "skin",
     params: Any = None,
 ) -> list[MeshPart]:
@@ -829,7 +861,7 @@ def eyelid_parts(
 
     ``upper_cover`` / ``lower_cover`` are the fraction of the iris
     diameter covered at the centre (defaults: upper lid over the top
-    ~25% of the iris, lower lid over the bottom ~10%), giving an almond
+    ~18% of the iris, lower lid over the bottom ~8%, Gemini round-1 consensus), giving an almond
     aperture instead of a fully exposed sphere.  The upper shell carries
     a crease dip above the margin.  ``tilt`` (-1..1, or dna-like
     ``eye_tilt`` in ``params``) raises the outer corner.  Returns
@@ -850,6 +882,19 @@ def eyelid_parts(
     parts: list[MeshPart] = []
     for side_name, eye in (("l", eye_l), ("r", eye_r)):
         sgn = 1.0 if eye[0] >= 0 else -1.0
+        # Supratarsal crease shadow line (Carbon/Neon-Low): thin arc
+        # above the upper margin following the shell crease dip.
+        crease_pts: list[Vec] = []
+        for i in range(17):
+            u = -0.92 + 1.84 * i / 16.0
+            mp = _lid_margin_point(eye, radius, u, True, upper_cover)
+            belly = math.sqrt(max(0.0, 1.0 - u * u))
+            crease_pts.append((mp[0], mp[1] + 0.0016,
+                               mp[2] + radius * (0.30 + 0.22 * belly)))
+        parts.append(_strand_part(
+            f"supratarsal_crease_{side_name}", "eyelid", material,
+            [(crease_pts, [0.00045] * len(crease_pts), 0.5, (0.0, -1.0, 0.0))],
+            "supratarsal-crease"))
         for upper, cover, rows in (
             (True, upper_cover, upper_rows),
             (False, lower_cover, lower_rows),
@@ -872,6 +917,51 @@ def eyelid_parts(
     return parts
 
 
+def vellus_fringe_parts(
+    anchors: Optional[Mapping[str, Any]] = None,
+    landmarks: Optional[Mapping[str, float]] = None,
+    *,
+    count: int = 160,
+    seed: int = 1,
+    material: str = "hair",
+) -> list[MeshPart]:
+    """Fine baby-hair fringe along the front hairline (Carbon/Neon vellus).
+
+    Short thin strands rooted just above the hairline, falling forward
+    and down, so the hairline edge feathers instead of ending in a
+    hard cap rim.
+    """
+    count = _check_count("count", count)
+    anchors_d, _ = _resolve_anchors(anchors, None)
+    lm = _resolve_landmarks(landmarks, anchors_d)
+    center, (rx, ry, rz) = _head_ellipsoid(anchors_d, lm, None, None)
+    cx, cy, cz = center
+    hairline_z = lm["brow"] + 0.028
+    alpha_front = math.acos(_clamp((hairline_z - cz) / rz, -1.0, 1.0))
+    rng = random.Random(seed)
+    strands = []
+    for _ in range(count):
+        # Front arc only: theta near +-pi (front), alpha near hairline.
+        theta = math.pi + rng.uniform(-1.15, 1.15)
+        alpha = alpha_front + rng.uniform(-0.10, 0.02)
+        sin_a = math.sin(alpha)
+        root = (cx + rx * sin_a * math.sin(theta),
+                cy + ry * sin_a * math.cos(theta),
+                cz + rz * math.cos(alpha))
+        length = rng.uniform(0.0025, 0.005)
+        direction = _norm((rng.uniform(-0.25, 0.25), -0.18, -0.42),
+                          (0.0, -1.0, 0.0))
+        points = [root]
+        point = root
+        for step in range(1, 4):
+            point = _add(point, _scale(direction, length / 3.0))
+            points.append(point)
+        strands.append((points, _tapered_widths(3, 0.00011, 0.00002),
+                        rng.random(), (0.0, -1.0, 0.0)))
+    return [_strand_part("hairline_vellus", "hair", material, strands,
+                         "vellus-fringe")]
+
+
 # ---------------------------------------------------------------------------
 # Convenience: the whole groom
 # ---------------------------------------------------------------------------
@@ -889,7 +979,12 @@ def groom_parts(
     include_brows: bool = True,
     include_lashes: bool = True,
     include_eyelids: bool = True,
+    upper_cover: float = 0.18,
+    lower_cover: float = 0.08,
     params: Any = None,
+    skin_verts: Optional[Sequence[Vec]] = None,
+    tilt: float = 0.0,
+    eyelid_material: str = "skin",
 ) -> list[MeshPart]:
     """All groom parts (eyelids, lashes, brows, hair) with shared seed/params.
 
@@ -899,7 +994,9 @@ def groom_parts(
     """
     parts: list[MeshPart] = []
     if include_eyelids:
-        parts += eyelid_parts(anchors, landmarks, params=params)
+        parts += eyelid_parts(anchors, landmarks, upper_cover=upper_cover,
+                              lower_cover=lower_cover, params=params, tilt=tilt,
+                              material=eyelid_material)
     if include_lashes:
         parts += lash_parts(
             anchors,
@@ -908,6 +1005,8 @@ def groom_parts(
             lower_per_eye=lower_lashes_per_eye,
             seed=seed + 101,
             params=params,
+            upper_cover=upper_cover,
+            lower_cover=lower_cover,
         )
     if include_brows:
         parts += brow_strand_parts(
@@ -916,9 +1015,69 @@ def groom_parts(
             count_per_brow=brow_count_per_brow,
             seed=seed + 202,
             params=params,
+            skin_verts=skin_verts,
         )
     if include_hair:
         parts += strand_hair_parts(
             anchors, landmarks, count=hair_count, seed=seed + 303, params=params
         )
+        parts += vellus_fringe_parts(anchors, landmarks, seed=seed + 404,
+                                     material="hair")
     return parts
+
+
+def groom_metrics(parts: Sequence[MeshPart], *, segments: int = 5) -> dict[str, float]:
+    """Measured groom quality (Helium High measure_groom_metrics).
+
+    Orientation coherence: mean cosine between each hair strand's
+    root->tip direction and the local mean flow (back/down/side-part).
+    Baby-hair ratio: vellus triangles over total hair triangles.
+    Hairline jitter: std-dev of front root heights (metres).
+    """
+    hair = [p for p in parts if p.name in ("hair_volume", "hair_strands")]
+    vellus = [p for p in parts if p.name == "hairline_vellus"]
+    dirs: list[Vec] = []
+    front_root_z: list[float] = []
+    verts_per_strand = 4 * (segments + 1)
+    for part in hair:
+        verts = part.mesh.vertices
+        for base in range(0, len(verts) - verts_per_strand + 1, verts_per_strand):
+            root = verts[base]
+            tip = verts[base + verts_per_strand - 4]
+            d = _sub(tip, root)
+            if _dot(d, d) > 1e-10:
+                dirs.append(_norm(d, (0.0, 1.0, 0.0)))
+            if root[1] < -0.05 and abs(root[0]) < 0.07:
+                front_root_z.append(root[2])
+    if dirs:
+        # Local coherence: global mean penalizes correct side/back flow.
+        # Bin by root octant (stored in front_root_z companion list is
+        # insufficient, so recompute bins from dirs order is avoided by
+        # using direction octant bins).
+        bins: dict[tuple[int,int,int], list[Vec]] = {}
+        for d in dirs:
+            key=(int(d[0]>0),int(d[1]>0),int(d[2]>0))
+            bins.setdefault(key,[]).append(d)
+        total=0.0
+        for group in bins.values():
+            mean=_norm((sum(d[0] for d in group),sum(d[1] for d in group),
+                        sum(d[2] for d in group)),(0.0,1.0,0.0))
+            total+=sum(max(0.0,_dot(d,mean)) for d in group)
+        coherence=total/len(dirs)
+    else:
+        coherence = 0.0
+    hair_tris = sum(len(p.mesh.triangles) for p in hair)
+    vellus_tris = sum(len(p.mesh.triangles) for p in vellus)
+    baby = vellus_tris / max(1, hair_tris + vellus_tris)
+    if len(front_root_z) > 2:
+        mu = sum(front_root_z) / len(front_root_z)
+        jitter = math.sqrt(sum((z - mu) ** 2 for z in front_root_z)
+                           / len(front_root_z))
+    else:
+        jitter = 0.0
+    return {
+        "orientation_coherence": round(coherence, 4),
+        "baby_hair_ratio": round(baby, 4),
+        "hairline_jitter_m": round(jitter, 5),
+        "strand_count": float(len(dirs)),
+    }

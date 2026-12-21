@@ -1720,6 +1720,19 @@ def _cmd_human(args: argparse.Namespace) -> int:
 
     cmd = args.human_cmd
 
+    if cmd == "cycles":
+        from .factory_human_cycles import run_factory_cycles
+        summary = run_factory_cycles(
+            start=args.start, end=args.end,
+            bench=not args.no_bench, teardown=not args.no_teardown)
+        payload = {"verdict": "done" if summary["done"] == summary["cycles_run"] else "incomplete",
+                   "cycles_run": summary["cycles_run"],
+                   "done": summary["done"], "results": summary["results"],
+                   "claim": summary["claim"]}
+        print(json.dumps(payload, indent=2) if args.json else
+              f"factory human cycles {summary['done']}/{summary['cycles_run']} done")
+        return 0 if summary["done"] == summary["cycles_run"] else 1
+
     if cmd in ("scaffold", "plan"):
         repo = Path(args.repo).resolve()
         written = scaffold_human_contracts(repo)
@@ -1997,6 +2010,69 @@ def _cmd_human(args: argparse.Namespace) -> int:
             print(f"  out: {payload['png_path']}")
             print(f"  png_sha256: {payload['png_sha256']}")
         return 0 if ok else 1
+
+    if cmd == "train":
+        from .human_train import (
+            TrainConfig,
+            render_params,
+            save_checkpoint,
+            train_human,
+        )
+
+        out_dir = Path(args.out).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cfg = TrainConfig(
+            seed=args.seed,
+            budget=args.budget,
+            population=args.population,
+            use_calibration=not args.no_calibration,
+        )
+        result = train_human(cfg)
+        checkpoint_path = save_checkpoint(result, out_dir / "checkpoint.json")
+        log_path = out_dir / "iterations.jsonl"
+        with log_path.open("w", encoding="utf-8") as handle:
+            for entry in result["history"]:
+                handle.write(json.dumps(entry, sort_keys=True) + "\n")
+        baseline_render = render_params(
+            result["baseline"]["params"], out_dir / "baseline.png",
+            width=args.render_width, height=args.render_height)
+        best_render = render_params(
+            result["best"]["params"], out_dir / "best.png",
+            width=args.render_width, height=args.render_height)
+        summary = result["summary"]
+        payload = {
+            "verdict": summary["verdict"],
+            "summary": summary,
+            "best_params": result["best"]["params"],
+            "best_dimensions": result["best"]["dimensions"],
+            "baseline_dimensions": result["baseline"]["dimensions"],
+            "files": {
+                "checkpoint": str(checkpoint_path),
+                "iterations": str(log_path),
+                "baseline_png": baseline_render["png_path"],
+                "best_png": best_render["png_path"],
+            },
+            "note": (
+                "HQI is the structural proxy; REJECT stands until the "
+                "evidence earns otherwise. Judge baseline.png vs "
+                "best.png with human eyes -- no human-like claim."
+            ),
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"Rattle Human train: iterations={summary['iterations']} "
+                f"stop={summary['stop_reason']} restarts={summary['restarts']} "
+                f"HQI {summary['baseline_hqi']} -> {summary['best_hqi']} "
+                f"({summary['hqi_gain']:+}) verdict={summary['verdict']} "
+                f"binding={summary['binding_dimension']}"
+            )
+            print(f"  checkpoint: {checkpoint_path}")
+            print(f"  baseline: {baseline_render['png_path']}")
+            print(f"  best: {best_render['png_path']}")
+            print(f"  note: {payload['note']}")
+        return 0
 
     # sf human verify <receipt.json>
     raw_target = Path(args.receipt).resolve()
@@ -2906,6 +2982,32 @@ def build_parser() -> argparse.ArgumentParser:
     phm_fit.add_argument("--signing-key", default="")
     phm_fit.add_argument("--demo", action="store_true")
     phm_fit.add_argument("--json", action="store_true")
+
+    phm_train = human_sub.add_parser(
+        "train",
+        help="Iterative human training loop: render -> HQI score -> adjust -> repeat",
+    )
+    phm_train.add_argument("--out", required=True,
+                           help="Output directory for checkpoint, iteration log, baseline/best renders")
+    phm_train.add_argument("--budget", type=int, default=90,
+                           help="Total objective evaluations, baseline included")
+    phm_train.add_argument("--population", type=int, default=12)
+    phm_train.add_argument("--seed", type=int, default=17)
+    phm_train.add_argument("--render-width", type=int, default=720)
+    phm_train.add_argument("--render-height", type=int, default=900)
+    phm_train.add_argument("--no-calibration", action="store_true",
+                           help="Skip the neural-calibration overclaim penalty")
+    phm_train.add_argument("--json", action="store_true")
+
+    phm_cycles = human_sub.add_parser(
+        "cycles",
+        help="Factory-orchestrated human cycles: loops maker/checker, "
+             "heal, trace, bench, calibration, teardown gates")
+    phm_cycles.add_argument("--start", type=int, default=73)
+    phm_cycles.add_argument("--end", type=int, default=92)
+    phm_cycles.add_argument("--no-bench", action="store_true")
+    phm_cycles.add_argument("--no-teardown", action="store_true")
+    phm_cycles.add_argument("--json", action="store_true")
 
     phm_scaffold = human_sub.add_parser(
         "scaffold",

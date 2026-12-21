@@ -31,9 +31,10 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
-from .human_groom import groom_parts, strand_hair_parts
+from .human_face import FaceVariation, face_detail_parts
+from .human_groom import groom_parts, strand_hair_parts, vellus_fringe_parts
 from .materials import (
     PBRMaterial,
     bake_eye_texture_set,
@@ -47,6 +48,7 @@ from .materials import (
     eye_cornea_material,
     eye_iris_material,
     eye_sclera_material,
+    eyelid_material,
     fabric_material,
     hair_material,
     hex_to_chromophores,
@@ -1558,7 +1560,7 @@ def _enforce_zero_poke_projection(
     n_ang = 24
     two_pi = 2.0 * math.pi
 
-    for _pass in range(3):
+    for _pass in range(5):
         report = _measure_geometric_cloth_clipping(body_skin, garment_parts)
         if report["protruding_vertices"] == 0 and report["max_poke_through_mm"] <= 0.1:
             return report
@@ -1730,53 +1732,100 @@ def drape_garment_xpbd(
     else:
         z_col_lo = z_neck - 0.012 * h
         z_col_hi = z_neck + outfit.collar_height_frac * max(0.02, z_chin - z_neck)
-    collar_rings: list[list[Vec]] = []
-    collar_ctrs: list[tuple[float, float]] = []
-    collar_body_r: list[list[float]] = []
-    for ri in range(4):
-        z_v = z_col_lo + (z_col_hi - z_col_lo) * (ri / 3.0)
-        ring, ctr, br = _sample_z_ring_envelope(
-            verts,
-            z_v,
-            0.014 * h,
-            16,
-            x_filter_min=-0.040 * h,
-            x_filter_max=0.040 * h,
-            clearance=0.0060,
-            symmetric_x=True,
-            min_radius=0.020 * h,
+    if is_crew:
+        # Crew collar: elliptical ribbed band hugging the neck ellipse
+        # with a front scoop (Carbon/Helium toroidal collar). The old
+        # envelope ring clamped at 70mm radius on the trapezius slope
+        # rendered as a flat polygonal shelf floating off the neck.
+        neck_slice = [v for v in verts
+                      if z_neck - 0.025 <= v[2] <= z_neck + 0.010
+                      and abs(v[0]) < 0.095]
+        if neck_slice:
+            neck_rx = max(abs(v[0]) for v in neck_slice) + 0.004
+            neck_cy = 0.5 * (min(v[1] for v in neck_slice)
+                             + max(v[1] for v in neck_slice))
+            neck_ry = 0.5 * (max(v[1] for v in neck_slice)
+                             - min(v[1] for v in neck_slice)) + 0.004
+        else:
+            neck_rx, neck_cy, neck_ry = 0.062, 0.0, 0.052
+        neck_rx = min(neck_rx, 0.082)
+        neck_ry = min(neck_ry, 0.072)
+        collar_rings = []
+        # Profile: outer bottom -> outer top -> inner top -> inner bottom.
+        # Flare skirt first: covers the trapezius triangles between the
+        # band and the torso top edge, then band, then inner contact.
+        for radial, dz in ((1.45, -0.030), (1.18, -0.024), (1.0, -0.020),
+                           (1.0, 0.0), (0.94, -0.001), (0.94, -0.019)):
+            ring = []
+            for i in range(72):
+                theta = 2.0 * math.pi * i / 72
+                cos_t, sin_t = math.cos(theta), math.sin(theta)
+                # 144-rib knit (Carbon Low micro-constants), seam ditch
+                # at the back via a narrow radial dip.
+                rib = 1.0 + 0.006 * math.cos(theta * 144.0)
+                rib -= 0.012 * math.exp(-(((theta) / 0.06) ** 2))
+                top_z = (z_neck + 0.005 + 0.006 * cos_t
+                         - 0.008 * max(0.0, -cos_t) ** 2)
+                ring.append((
+                    neck_rx * radial * rib * sin_t,
+                    neck_cy + neck_ry * radial * rib * cos_t,
+                    top_z + dz,
+                ))
+            collar_rings.append(ring)
+        col_mesh, col_uvs = _pole_free_closed_tube_mesh(
+            collar_rings, kind="garment_collar")
+        garment_parts.append(
+            _finalize_part("garment_collar", "accessory", "garment_top",
+                           col_mesh, col_uvs, skeleton)
         )
-        collar_rings.append(ring)
-        collar_ctrs.append(ctr)
-        collar_body_r.append(br)
-    collar_rings = _xpbd_relax_tube(
-        collar_rings,
-        collar_ctrs,
-        collar_body_r,
-        min_clearance=0.0065,
-        iterations=max(12, xpbd_iterations // 2),
-        gravity_drop=0.0008,
-        pin_top=True,
-        pin_bottom=True,
-        symmetric_x=True,
-    )
-    # Radial clamp: collar hugs the neck, never a trap/shoulder disc.
-    collar_rings = [
-        [
-            (
-                ctr[0] + (x - ctr[0]) * min(1.0, 0.070 / max(1e-6, math.hypot(x - ctr[0], y - ctr[1]))),
-                ctr[1] + (y - ctr[1]) * min(1.0, 0.070 / max(1e-6, math.hypot(x - ctr[0], y - ctr[1]))),
-                z,
+    else:
+        collar_rings: list[list[Vec]] = []
+        collar_ctrs: list[tuple[float, float]] = []
+        collar_body_r: list[list[float]] = []
+        for ri in range(4):
+            z_v = z_col_lo + (z_col_hi - z_col_lo) * (ri / 3.0)
+            ring, ctr, br = _sample_z_ring_envelope(
+                verts,
+                z_v,
+                0.014 * h,
+                16,
+                x_filter_min=-0.040 * h,
+                x_filter_max=0.040 * h,
+                clearance=0.0060,
+                symmetric_x=True,
+                min_radius=0.020 * h,
             )
-            for x, y, z in ring
+            collar_rings.append(ring)
+            collar_ctrs.append(ctr)
+            collar_body_r.append(br)
+        collar_rings = _xpbd_relax_tube(
+            collar_rings,
+            collar_ctrs,
+            collar_body_r,
+            min_clearance=0.0065,
+            iterations=max(12, xpbd_iterations // 2),
+            gravity_drop=0.0008,
+            pin_top=True,
+            pin_bottom=True,
+            symmetric_x=True,
+        )
+        # Radial clamp: collar hugs the neck, never a trap/shoulder disc.
+        collar_rings = [
+            [
+                (
+                    ctr[0] + (x - ctr[0]) * min(1.0, 0.070 / max(1e-6, math.hypot(x - ctr[0], y - ctr[1]))),
+                    ctr[1] + (y - ctr[1]) * min(1.0, 0.070 / max(1e-6, math.hypot(x - ctr[0], y - ctr[1]))),
+                    z,
+                )
+                for x, y, z in ring
+            ]
+            for ring, ctr in zip(collar_rings, collar_ctrs)
         ]
-        for ring, ctr in zip(collar_rings, collar_ctrs)
-    ]
-    col_mesh, col_uvs = _pole_free_closed_tube_mesh(collar_rings, kind="garment_collar")
-    collar_mat = "garment_top" if is_crew else "garment_accent"
-    garment_parts.append(
-        _finalize_part("garment_collar", "accessory", collar_mat, col_mesh, col_uvs, skeleton)
-    )
+        col_mesh, col_uvs = _pole_free_closed_tube_mesh(collar_rings, kind="garment_collar")
+        collar_mat = "garment_top" if is_crew else "garment_accent"
+        garment_parts.append(
+            _finalize_part("garment_collar", "accessory", collar_mat, col_mesh, col_uvs, skeleton)
+        )
 
     # 2. Tailored Torso Jacket / Blazer / Top (wraps hip -> chest -> full structured shoulders)
     z_top_lo = max(z_crotch + 0.025 * h, z_hip - outfit.hem_drop * h)
@@ -1797,7 +1846,7 @@ def drape_garment_xpbd(
             verts,
             z_v,
             0.018 * h,
-            16,
+            32,
             x_filter_min=-x_lim,
             x_filter_max=x_lim,
             clearance=cl + 0.003 * (1.0 - t),
@@ -1818,13 +1867,34 @@ def drape_garment_xpbd(
         pin_bottom=False,
         symmetric_x=True,
     )
+    # Cloth folds (consensus garment item): outward-only radial fold
+    # displacement, strongest at waist/chest front and sides, fading at
+    # hem and shoulder so the silhouette stops reading as a slab.
+    for _ri, _ring in enumerate(top_rings):
+        _t = _ri / max(1, len(top_rings) - 1)
+        _env = math.sin(math.pi * min(1.0, max(0.0, _t))) ** 0.7
+        _cx, _cy = top_ctrs[_ri]
+        _new_ring = []
+        for _x, _y, _z in _ring:
+            _ang = math.atan2(_y - _cy, _x - _cx)
+            _fold = 0.0022 * _env * (
+                0.5 + 0.5 * math.sin(_ang * 7.0 + 2.2 * _t + 0.6))
+            _dx, _dy = _x - _cx, _y - _cy
+            _r = math.hypot(_dx, _dy) or 1.0
+            _new_ring.append((_x + _dx / _r * _fold,
+                              _y + _dy / _r * _fold, _z))
+        top_rings[_ri] = _new_ring
     # Shoulder-slope taper rings: top closes toward the neck opening instead
     # of a flat shelf cap across the shoulders.
     _top_ring, _top_ctr = top_rings[-1], top_ctrs[-1]
-    for _f, _dz in ((0.72, 0.011 * h), (0.50, 0.021 * h), (0.34, 0.030 * h)):
+    for _f, _dz in ((0.72, 0.016 * h), (0.50, 0.030 * h), (0.34, 0.042 * h)):
         _fy = 0.35 + 0.65 * _f
+        # Raise sides/back along the trapezius slope to the collar;
+        # front rises less so the crew scoop stays open.
         top_rings.append([
-            (_top_ctr[0] + (x - _top_ctr[0]) * _f, _top_ctr[1] + (y - _top_ctr[1]) * _fy, z + _dz)
+            (_top_ctr[0] + (x - _top_ctr[0]) * _f,
+             _top_ctr[1] + (y - _top_ctr[1]) * _fy,
+             z + _dz * (0.85 + 0.15 * min(1.0, max(0.0, (y - _top_ctr[1]) / 0.08 + 0.5))))
             for x, y, z in _top_ring
         ])
     top_mesh, top_uvs = _pole_free_closed_tube_mesh(top_rings, kind="garment_top")
@@ -1965,8 +2035,11 @@ def drape_garment_xpbd(
         _finalize_part("garment_shoe_r", "footwear", "garment_shoes", sh_mesh_r, list(sh_uvs_l), skeleton)
     )
 
-    # Honest geometric clipping measurement + per-slice safety projection pass if needed.
-    clip_report = _enforce_zero_poke_projection(body_skin, garment_parts, safety_margin_m=0.006)
+    # Honest geometric clipping measurement + per-slice safety projection
+    # pass if needed (contact collar exempt in the measure; see
+    # visual_gates._measure_geometric_cloth_clipping).
+    clip_report = _enforce_zero_poke_projection(
+        body_skin, garment_parts, safety_margin_m=0.009)
     return garment_parts, clip_report
 
 
@@ -2108,16 +2181,16 @@ def _build_eyes_brows_lashes_teeth(
     y_socket = _probe_front_skin_y(
         skin_verts, eye_x, eye_z, radius_xz=eye_r * 0.95, fallback_y=float(eye_l_raw[1])
     )
-    eye_y = max(float(eye_l_raw[1]), y_socket + 0.10 * eye_r)  # recessed globe, no bulge
+    eye_y = max(float(eye_l_raw[1]), y_socket + 0.22 * eye_r)  # recessed globe, no bulge
 
     eye_l_pos: Vec = (eye_x, eye_y, eye_z)
     eye_r_pos: Vec = (-eye_x, eye_y, eye_z)
 
     # Cornea dome radius & center (proud of iris so studio key/fill catchlights reflect cleanly).
-    cornea_rx = eye_r * 0.66
-    cornea_ry = eye_r * 0.34
-    cornea_rz = eye_r * 0.66
-    cornea_y_off = -0.80 * eye_r
+    cornea_rx = eye_r * 0.55
+    cornea_ry = eye_r * 0.30
+    cornea_rz = eye_r * 0.55
+    cornea_y_off = -0.86 * eye_r
 
     parts: list[MeshPart] = []
     cornea_centers: dict[str, Vec] = {}
@@ -2135,10 +2208,10 @@ def _build_eyes_brows_lashes_teeth(
         )
 
         # 2. Iris disc/lens on front -Y hemisphere with planar front UVs for crisp radial iris texture
-        iris_ctr = (ex, ey - 0.88 * eye_r, ez)
-        iris_rx = eye_r * 0.60
-        iris_ry = eye_r * 0.18
-        iris_rz = eye_r * 0.60
+        iris_ctr = (ex, ey - 0.92 * eye_r, ez)
+        iris_rx = eye_r * 0.48
+        iris_ry = eye_r * 0.12
+        iris_rz = eye_r * 0.48
         iris_m = translate_mesh(ellipsoid_mesh(iris_rx, iris_ry, iris_rz, segments=18), *iris_ctr)
         iris_uvs = _planar_front_uvs(iris_m, iris_ctr, iris_rx, iris_rz)
         parts.append(
@@ -2193,45 +2266,46 @@ def _build_eyes_brows_lashes_teeth(
             _build_arch_tube_part(f"eyelash_{side}", "hair", "hair", lash_pts, lash_rads, skeleton, "head")
         )
 
-    # 5b. Lip vermilion parts (lip material existed with no geometry before)
-    mouth_c0 = anc["mouth_center"]
-    mz0 = float(mouth_c0[2])
-    my0 = _probe_front_skin_y(skin_verts, 0.0, mz0, eye_r * 0.8, float(mouth_c0[1]))
-    lip_rx = 0.0225 * dna.mouth_width
-    for lname, ldz, lrz, lry in (
-        ("lip_upper", 0.0062, 0.0032 * dna.lip_fullness_upper, 0.0042),
-        ("lip_lower", -0.0072, 0.0040 * dna.lip_fullness_lower, 0.0046),
-    ):
-        lip_pts = []
-        lip_rads = []
-        for fx in (-1.0, -0.62, -0.30, 0.0, 0.30, 0.62, 1.0):
-            taper = math.sqrt(max(0.05, 1.0 - fx * fx))
-            lip_pts.append((fx * lip_rx, my0 + 0.0012 + 0.0035 * fx * fx,
-                            mz0 + ldz - (0.0022 * fx * fx if ldz > 0 else -0.0012 * fx * fx)))
-            lip_rads.append((lry * (0.35 + 0.65 * taper), lrz * (0.35 + 0.65 * taper)))
-        parts.append(_build_arch_tube_part(lname, "mouth", "lips",
-                                           lip_pts, lip_rads, skeleton, "head"))
-    # Mouth parting line: thin dark tube between lips
-    line_pts = [(-lip_rx * 0.92, my0 + 0.004, mz0 - 0.0005),
-                (-lip_rx * 0.45, my0 + 0.001, mz0 + 0.0008),
-                (0.0, my0 + 0.0005, mz0),
-                (lip_rx * 0.45, my0 + 0.001, mz0 + 0.0008),
-                (lip_rx * 0.92, my0 + 0.004, mz0 - 0.0005)]
-    line_rads = [(0.0011, 0.0009)] * 5
-    parts.append(_build_arch_tube_part("mouth_line", "mouth", "mouth_line",
-                                       line_pts, line_rads, skeleton, "head"))
-
     # 6. Recessed upper and lower teeth inside oral cavity
     mouth_c = anc["mouth_center"]
     teeth_rx = eye_x * 0.72
     teeth_ry = eye_r * 0.55
     teeth_rz = eye_r * 0.26
-    teeth_y = float(mouth_c[1]) + 0.018
+    teeth_y = float(mouth_c[1]) + 0.026
     teeth_z = float(mouth_c[2])
     up_teeth = translate_mesh(ellipsoid_mesh(teeth_rx, teeth_ry, teeth_rz, segments=12), 0.0, teeth_y, teeth_z + teeth_rz * 0.85)
     lo_teeth = translate_mesh(ellipsoid_mesh(teeth_rx * 0.94, teeth_ry * 0.94, teeth_rz * 0.92, segments=12), 0.0, teeth_y + 0.002, teeth_z - teeth_rz * 0.85)
     parts.append(_finalize_part("teeth_upper", "mouth", "teeth", up_teeth, _spherical_uvs(up_teeth, (0.0, teeth_y, teeth_z)), skeleton, rigid_bone="head"))
     parts.append(_finalize_part("teeth_lower", "mouth", "teeth", lo_teeth, _spherical_uvs(lo_teeth, (0.0, teeth_y, teeth_z)), skeleton, rigid_bone="jaw"))
+    # Gum arches + tongue (Helium High/Neon High intraoral anatomy,
+    # Rattle-native ellipsoids): closed mouth hides them, open mouth
+    # no longer shows hollow shell. Jaw bone drives lower set.
+    up_gum = translate_mesh(ellipsoid_mesh(teeth_rx * 1.04, teeth_ry * 1.05, teeth_rz * 0.72, segments=12), 0.0, teeth_y + 0.001, teeth_z + teeth_rz * 1.55)
+    lo_gum = translate_mesh(ellipsoid_mesh(teeth_rx * 0.98, teeth_ry * 0.98, teeth_rz * 0.66, segments=12), 0.0, teeth_y + 0.003, teeth_z - teeth_rz * 1.50)
+    tongue_m = translate_mesh(ellipsoid_mesh(teeth_rx * 0.82, teeth_ry * 1.55, teeth_rz * 0.78, segments=14), 0.0, teeth_y + 0.014, teeth_z - teeth_rz * 1.05)
+    parts.append(_finalize_part("gum_upper", "mouth", "gum", up_gum, _spherical_uvs(up_gum, (0.0, teeth_y, teeth_z)), skeleton, rigid_bone="head"))
+    parts.append(_finalize_part("gum_lower", "mouth", "gum", lo_gum, _spherical_uvs(lo_gum, (0.0, teeth_y, teeth_z)), skeleton, rigid_bone="jaw"))
+    parts.append(_finalize_part("tongue", "mouth", "tongue", tongue_m, _spherical_uvs(tongue_m, (0.0, teeth_y, teeth_z)), skeleton, rigid_bone="jaw"))
+
+    # 7. Detail geometry parameter tuning cannot create: pupil/caruncle/
+    # tear meniscus/lid margins, sculpted nose with nostril cavities,
+    # vermilion lip shells with cupid's bow, ears with helix/antihelix.
+    def _skin_front(x: float, z: float) -> float:
+        return _probe_front_skin_y(skin_verts, x, z, 0.012, float(mouth_c[1]))
+
+    for face_part in face_detail_parts(
+        anc, lm, _skin_front, FaceVariation.from_dna(dna),
+        eye_l=eye_l_pos, eye_r=eye_r_pos, eye_radius=eye_r,
+    ):
+        bone = "head"
+        if face_part.name.endswith("_l") and face_part.category in ("eye", "eyelid"):
+            bone = "eye_l"
+        elif face_part.name.endswith("_r") and face_part.category in ("eye", "eyelid"):
+            bone = "eye_r"
+        parts.append(_finalize_part(
+            face_part.name, face_part.category, face_part.material,
+            face_part.mesh, face_part.uvs, skeleton, rigid_bone=bone,
+        ))
 
     updated_eye_meta = {
         "eye_l": eye_l_pos,
@@ -2249,6 +2323,8 @@ def _build_hair_parts(
     skin_verts: list[Vec],
     metadata: dict[str, Any],
     skeleton: Skeleton,
+    *,
+    undercoat: bool = False,
 ) -> list[MeshPart]:
     """Build sculpted, watertight, outward-oriented, bilaterally symmetric cranial hair
     and optional facial hair that never occlude the eyes or forehead cheek skin ROI."""
@@ -2265,7 +2341,9 @@ def _build_hair_parts(
 
     style = dna.hair_style
     vol = _clamp(dna.hair_volume, 0.1, 1.0)
-    if style == "bald_stubble":
+    if undercoat:
+        thickness_base = 0.0016
+    elif style == "bald_stubble":
         thickness_base = 0.0035
     elif style == "tight_coils":
         thickness_base = 0.012 + 0.011 * vol
@@ -2279,8 +2357,8 @@ def _build_hair_parts(
 
     # Build cranial hair cap from 6 vertical bands spanning rear hairline up to crown.
     head_verts = [v for v in skin_verts if v[2] >= z_nose - 0.02]
-    n_seg = 20
-    n_rings = 6
+    n_seg = 36
+    n_rings = 10
     two_pi = 2.0 * math.pi
     rings: list[list[Vec]] = []
 
@@ -2296,7 +2374,8 @@ def _build_hair_parts(
             # Hairline dips lower at back of skull, stays strictly above forehead at front!
             z_low_ang = (
                 z_nose + 0.08 * head_h
-                + front_fac * (z_brow + 0.19 * head_h - (z_nose + 0.08 * head_h))
+                + front_fac * (z_brow + (0.135 if undercoat else 0.19) * head_h
+                               - (z_nose + 0.08 * head_h))
                 + side_fac * 0.05 * head_h
             )
             z_hi_ang = z_crown + max_crown_lift * 0.85
@@ -2340,7 +2419,11 @@ def _build_hair_parts(
     cap_poly = loft_poly_mesh(rings, cap_bottom=True, cap_top=True, bottom_pole=bot_pole, top_pole=top_pole, kind="hair_cap")
     cap_mesh, cap_uvs = poly_to_mesh(cap_poly, split_uv_seams=False)
     parts: list[MeshPart] = [
-        _finalize_part("hair_volume", "hair", "hair", cap_mesh, cap_uvs, skeleton, rigid_bone="head")
+        _finalize_part(
+            "scalp_undercoat" if undercoat else "hair_volume", "hair",
+            "scalp_shadow" if undercoat else "hair",
+            cap_mesh, cap_uvs, skeleton, rigid_bone="head",
+        )
     ]
 
     # Style-specific secondary sculpted hair volumes (all watertight, outward, bilaterally symmetric)
@@ -2468,13 +2551,45 @@ def _build_materials_and_textures(
 
     materials: dict[str, PBRMaterial] = {
         "skin": skin_material(dna.skin_hex, name="skin", age=dna.age, textures=skin_tex_slots),
+        "eyelid": eyelid_material(dna.skin_hex, name="eyelid"),
         "lips": lip_material(dna.skin_hex, name="lips"),
-        "mouth_line": lip_material("#6E3B34", name="mouth_line"),
+        "mouth_line": PBRMaterial(name="mouth_line", color_hex="#5A322C", roughness=0.55),
         "eye_sclera": eye_sclera_material(name="eye_sclera", textures=sclera_tex_slots),
         "eye_iris": eye_iris_material(dna.eye_hex, name="eye_iris", textures=iris_tex_slots),
         "eye_cornea": eye_cornea_material(name="eye_cornea"),
         "hair": hair_material(dna.hair_hex, name="hair", anisotropy=0.25),
+        # Scalp undercoat: dark root shadow so strand gaps never flash
+        # bright skin through the hairline (Carbon High scalp mask).
+        "scalp_shadow": PBRMaterial(name="scalp_shadow", color_hex="#33261E",
+                                    roughness=0.92),
         "teeth": teeth_material(name="teeth"),
+        # Region optical presets (Neon High/Helium High tables).
+        "gum": PBRMaterial(name="gum", color_hex="#A85A62", roughness=0.32,
+                           clearcoat=0.45, clearcoat_roughness=0.18,
+                           subsurface_weight=0.65),
+        "tongue": PBRMaterial(name="tongue", color_hex="#9A4A52", roughness=0.28,
+                              clearcoat=0.55, clearcoat_roughness=0.14,
+                              subsurface_weight=0.7),
+        "eye_pupil": PBRMaterial(name="eye_pupil", color_hex="#0B0908", roughness=0.16,
+                                 clearcoat=0.8, clearcoat_roughness=0.05),
+        "caruncle": PBRMaterial(name="caruncle", color_hex="#9A655C", roughness=0.35,
+                                clearcoat=0.7, clearcoat_roughness=0.08,
+                                subsurface_weight=0.6),
+        "tear_film": PBRMaterial(name="tear_film", color_hex="#7E8B86", roughness=0.08,
+                                 clearcoat=1.0, clearcoat_roughness=0.02,
+                                 transmission=0.35, ior=1.336),
+        "lid_margin": PBRMaterial(name="lid_margin", color_hex="#6A4438", roughness=0.42,
+                                  clearcoat=0.25, clearcoat_roughness=0.2),
+        "nostril_interior": PBRMaterial(name="nostril_interior", color_hex="#241611",
+                                        roughness=0.92),
+        "vermilion_border": PBRMaterial(name="vermilion_border", color_hex="#8A5A50",
+                                        roughness=0.45, clearcoat=0.12,
+                                        subsurface_weight=0.6),
+        # White roll (Carbon): pale highlight ridge above upper vermilion.
+        "white_roll": PBRMaterial(name="white_roll", color_hex="#C49A8A",
+                                  roughness=0.5, subsurface_weight=0.55),
+        "ear_concha": PBRMaterial(name="ear_concha", color_hex="#9A6A58", roughness=0.62,
+                                  subsurface_weight=0.5),
         "garment_top": fabric_material(outfit.top_hex, name="garment_top", weave=outfit.top_weave, textures=fab_tex_slots),
         "garment_accent": fabric_material(outfit.accent_hex, name="garment_accent", weave="knit"),
         "garment_bottom": fabric_material(outfit.bottom_hex, name="garment_bottom", weave=outfit.bottom_weave),
@@ -2504,27 +2619,27 @@ def _sculpt_face(vertices: list[Vec], dna: HumanDNA, metadata: dict[str, Any]) -
     feats: list[tuple[float, float, float, float, float]] = [
         (0.0, z_brow, 0.040, 0.011, -2.6 * dna.brow_ridge),          # brow ridge bar
         (0.0, z_brow + 0.006, 0.009, 0.013, 1.6),                    # glabella recess
-        (0.0, z_brow + 0.055, 0.042, 0.032, 1.4),                    # forehead plane
-        (0.0, z_eye - 0.008, 0.0095 * dna.nose_width, 0.030, -5.2 * dna.nose_length),  # nose bridge
-        (0.0, z_nose, 0.0115 * dna.nose_width, 0.012, -9.0 * dna.nose_length),         # nose tip
+        (0.0, z_brow + 0.055, 0.042, 0.032, 2.2),                    # forehead plane
+        (0.0, z_eye - 0.008, 0.0095 * dna.nose_width, 0.030, -2.0 * dna.nose_length),  # nose bridge base
+        (0.0, z_nose, 0.0115 * dna.nose_width, 0.012, -3.0 * dna.nose_length),         # nose tip base
         (0.0, z_nose - 0.021, 0.013, 0.006, 2.6),                    # nose base recess
         (0.0, z_mouth + 0.021, 0.005, 0.008, 1.5),                   # philtrum
-        (0.0, z_mouth + 0.0085, 0.024 * dna.mouth_width, 0.007, -4.0 * lip),   # upper lip
+        (0.0, z_mouth + 0.0085, 0.024 * dna.mouth_width, 0.007, -2.0 * lip),   # upper lip base
         (0.0, z_mouth, 0.027 * dna.mouth_width, 0.0032, 3.6),        # mouth parting line
-        (0.0, z_mouth - 0.0105, 0.022 * dna.mouth_width, 0.0075, -4.6 * lip),  # lower lip
+        (0.0, z_mouth - 0.0105, 0.022 * dna.mouth_width, 0.0075, -2.4 * lip),  # lower lip base
         (0.0, z_chin + 0.036, 0.018, 0.005, 2.0),                    # mental crease
         (0.0, z_chin + 0.017, 0.020, 0.013, -4.2 * dna.chin_protrusion),  # chin pad
     ]
     # Bilateral features: (cx_abs, cz, sigma_x, sigma_z, dy_mm, dx_mm_outward)
     side_feats: list[tuple[float, float, float, float, float, float]] = [
         (eye_x, z_eye, 0.021, 0.015, 3.2 * dna.eye_depth, 0.0),      # eye socket recess
-        (0.052 * dna.cheekbone_width, z_eye - 0.036, 0.023, 0.019, -3.0, 1.2),  # cheekbone
-        (0.046, z_mouth + 0.022, 0.020, 0.021, 3.0, 0.0),            # cheek hollow
-        (0.0135 * dna.nose_width, z_nose - 0.012, 0.008, 0.008, -4.6, 1.2),     # nostril wing
+        (0.052 * dna.cheekbone_width, z_eye - 0.036, 0.023, 0.019, -2.2, 0.6),  # cheekbone
+        (0.046, z_mouth + 0.022, 0.020, 0.021, 3.6, 0.0),            # cheek hollow
+        (0.0135 * dna.nose_width, z_nose - 0.012, 0.008, 0.008, -1.6, 1.2),     # nostril wing base
         (0.024, z_mouth + 0.019, 0.006, 0.020, 1.8, 0.0),            # nasolabial fold
         (0.007, z_mouth + 0.011, 0.005, 0.004, -2.0 * lip, 0.0),     # cupid bow peak
         (0.029 * dna.mouth_width, z_mouth, 0.006, 0.005, 2.2, 0.0),  # lip corner
-        (0.058 * dna.jaw_width, z_chin + 0.046, 0.015, 0.021, -0.8, 3.0),       # jaw angle
+        (0.058 * dna.jaw_width, z_chin + 0.046, 0.015, 0.021, -0.8, 1.2),       # jaw angle
         (0.044, z_chin + 0.020, 0.014, 0.016, 0.6, -2.2),            # jawline taper
         (0.068, z_brow + 0.030, 0.017, 0.026, 2.4, -0.8),            # temple recess
         (eye_x, z_brow - 0.004, 0.020, 0.008, -1.6 * dna.brow_ridge, 0.0),  # supraorbital rim
@@ -2532,7 +2647,26 @@ def _sculpt_face(vertices: list[Vec], dna: HumanDNA, metadata: dict[str, Any]) -
     out: list[Vec] = []
     z_lo = z_chin - 0.015
     z_hi = z_crown - 0.018
+    # Craniofacial taper: the cage head is ~170mm wide at the cheeks
+    # against a 232mm chin-crown height (ratio 0.73; human ~0.60).
+    # Narrow the skull smoothly by height band; feature anchors (eyes,
+    # mouth) keep their anatomical spacing, skin probes adapt.
+    taper_pts = (
+        (z_chin - 0.030, 1.0), (z_chin, 0.965), (z_mouth, 0.945),
+        (z_eye, 0.935), (z_brow, 0.945), (z_crown, 0.96),
+    )
+
+    def _taper(z: float) -> float:
+        if z <= taper_pts[0][0]:
+            return taper_pts[0][1]
+        for (z0, f0), (z1, f1) in zip(taper_pts, taper_pts[1:]):
+            if z <= z1:
+                t = (z - z0) / max(1e-9, z1 - z0)
+                return f0 + (f1 - f0) * t
+        return taper_pts[-1][1]
+
     for x, y, z in vertices:
+        x = x * _taper(z)
         if z < z_lo or z > z_hi or y > 0.012:
             out.append((x, y, z))
             continue
@@ -2560,6 +2694,59 @@ def _sculpt_face(vertices: list[Vec], dna: HumanDNA, metadata: dict[str, Any]) -
             dx += sgn * dxamp * 0.001 * w
         out.append((x + dx, y + dy, z))
     return out
+
+
+def _bake_vertex_ao(parts: list[MeshPart], metadata: Mapping[str, Any]) -> None:
+    """Per-vertex baked AO (Carbon Medium): contact/cavity darkness the
+    rasterizer cannot derive — upper-lid shadow band on the globe,
+    nostril/oral/concha cavities, collar contact, under-chin neck.
+
+    Values follow the round-1 tables: waterline 0.42, supratarsal 0.48,
+    nostril <=0.25, oral fissure 0.08-0.3, concha 0.30, collar 0.55-0.62.
+    """
+    lm = metadata.get("landmarks_z", {}) if isinstance(metadata, Mapping) else {}
+    chin_z = float(lm.get("chin", 1.50))
+    for part in parts:
+        verts = part.mesh.vertices
+        if not verts:
+            continue
+        name = part.name.lower()
+        ao = [1.0] * len(verts)
+        if name.startswith(("eye_sclera", "eye_iris")):
+            # Upper-lid cast shadow band (Helium High): floor 0.42 at
+            # the top of the exposed globe, smoothstep to 1.0 below.
+            zs = [v[2] for v in verts]
+            z_lo, z_hi = min(zs), max(zs)
+            span = max(1e-6, z_hi - z_lo)
+            for i, v in enumerate(verts):
+                t = (v[2] - z_lo) / span  # 1 at top
+                if t > 0.62:
+                    u = (t - 0.62) / 0.38
+                    ao[i] = 1.0 - 0.58 * (u * u * (3.0 - 2.0 * u))
+        elif "nostril" in name or "oral_cavity" in name:
+            ao = [0.16] * len(verts)
+        elif "concha" in name or "ear_canal" in name:
+            ao = [0.34] * len(verts)
+        elif name.startswith("supratarsal"):
+            ao = [0.52] * len(verts)
+        elif name.startswith("eyelid_lower"):
+            ao = [0.88] * len(verts)
+        elif name == "garment_collar":
+            ao = [0.62] * len(verts)
+        elif name == "body_skin":
+            for i, (x, y, z) in enumerate(verts):
+                # Under-chin / neck shadow and collar contact band.
+                if chin_z - 0.055 < z < chin_z + 0.01 and abs(x) < 0.075:
+                    ao[i] = 0.72
+                elif z < chin_z - 0.02 and abs(x) < 0.09 and y < 0.02:
+                    ao[i] = 0.85
+        elif name == "garment_top":
+            zs = [v[2] for v in verts]
+            z_hi = max(zs)
+            for i, v in enumerate(verts):
+                if v[2] > z_hi - 0.035:
+                    ao[i] = 0.80
+        part.ao = ao
 
 
 def build_human_model(
@@ -2660,17 +2847,30 @@ def build_human_model(
         )
         metadata["anchors"].update(updated_eye_meta)
 
-        hair_parts = _build_hair_parts(dna, skin_mesh.vertices, metadata, skeleton)
-        # Strand groom + eyelids replace brow/lash tubes; scalp cap stays as
-        # underlayer so strand gaps never show skin through hair.
+        _strand_hair = bool(groom_strands) and int(groom_strands) >= 200 \
+            and dna.hair_style != "bald_stubble"
+        hair_parts = _build_hair_parts(
+            dna, skin_mesh.vertices, metadata, skeleton,
+            undercoat=_strand_hair,
+        )
+        # Strand groom + eyelids replace brow/lash tubes (the tubes were
+        # the painted brow bar / black lash arch); scalp cap stays as a
+        # dark undercoat so strand gaps never show skin through hair.
+        eye_and_face_parts = [
+            part for part in eye_and_face_parts
+            if part.name not in ("eyebrow_l", "eyebrow_r",
+                                 "eyelash_l", "eyelash_r")
+        ]
         groom = groom_parts(
             metadata["anchors"], metadata["landmarks_z"],
             seed=dna.seed + 7, hair_count=0,
             brow_count_per_brow=min(350, max(80, int(groom_strands) // 4)),
+            upper_cover=0.18, lower_cover=0.08, tilt=0.7,
+            skin_verts=skin_mesh.vertices, eyelid_material="eyelid",
             upper_lashes_per_eye=min(70, max(24, int(groom_strands) // 20)),
             lower_lashes_per_eye=min(30, max(10, int(groom_strands) // 45)), params=dna, include_hair=False,
         )
-        if groom_strands and int(groom_strands) >= 200 and dna.hair_style != "bald_stubble":
+        if _strand_hair:
             _len_by_style = {"short_crop": 0.042, "slick_back": 0.055, "tight_coils": 0.035,
                              "textured_bob": 0.11, "long_wavy": 0.20, "braids": 0.16,
                              "ponytail": 0.09}
@@ -2680,11 +2880,14 @@ def build_human_model(
                 length_m=_len_by_style.get(dna.hair_style, 0.06) * (0.7 + 0.6 * dna.hair_length),
                 volume=dna.hair_volume, skin_verts=skin_mesh.vertices, params=dna,
             )
-            # Strand hair replaces the solid cap (cap swallowed the strands).
-            hair_parts = [p for p in hair_parts if p.name != "hair_volume"]
+            # Strand hair is the visible volume; the thin dark cap stays
+            # underneath as root shadow (it no longer swallows strands).
             for gp in groom:
                 if gp.name == "hair_strands":
                     gp.name = "hair_volume"
+            groom += vellus_fringe_parts(
+                metadata["anchors"], metadata["landmarks_z"],
+                seed=dna.seed + 404, material="hair")
         
         _rename = {
             "eyebrow_strands_l": "eyebrow_strands_l", "eyebrow_strands_r": "eyebrow_strands_r",
@@ -2719,6 +2922,7 @@ def build_human_model(
     )
 
     all_parts = [*body_parts, *garment_parts]
+    _bake_vertex_ao(all_parts, metadata)
     composite = merge_parts(all_parts, kind="rattle-human")
 
     return HumanBuild(
@@ -2913,6 +3117,35 @@ def _extract_vignette_aware_fg_mask(width: int, height: int, rgba: bytes) -> byt
             if dr * dr + dg * dg + db * db > thresh_sq:
                 mask[idx] = 1
             idx += 1
+    # Fill enclosed holes: dark clothing can match the fitted backdrop
+    # colour and punch holes inside the torso. Background reachable
+    # from the image border stays background; anything enclosed by
+    # foreground is part of the silhouette.
+    reachable = bytearray(total)
+    stack: list[int] = []
+    for x in range(width):
+        stack.append(x)
+        stack.append((height - 1) * width + x)
+    for y in range(height):
+        stack.append(y * width)
+        stack.append(y * width + width - 1)
+    while stack:
+        i = stack.pop()
+        if reachable[i] or mask[i]:
+            continue
+        reachable[i] = 1
+        x = i % width
+        if x > 0:
+            stack.append(i - 1)
+        if x < width - 1:
+            stack.append(i + 1)
+        if i >= width:
+            stack.append(i - width)
+        if i < total - width:
+            stack.append(i + width)
+    for i in range(total):
+        if not mask[i] and not reachable[i]:
+            mask[i] = 1
     return mask
 
 
@@ -3058,12 +3291,15 @@ def match_reference_images(
     m_cur, h_cur, c_cur = dna.melanin, dna.hemoglobin, dna.carotenoid
     best_de = delta_e_2000(srgb_to_lab(*chromophore_skin_rgb(m_cur, h_cur, c_cur)), ref_skin_lab)
     iters_run = 0
+    # Reserve half the budget for silhouette shape search below; colour
+    # alone cannot fix a mismatched outline.
+    color_budget = max(1, max_iters // 4)
     step_sizes = (0.04, 0.015, 0.005)
     for step in step_sizes:
-        if iters_run >= max_iters:
+        if iters_run >= color_budget:
             break
         improved = True
-        while improved and iters_run < max_iters:
+        while improved and iters_run < color_budget:
             improved = False
             iters_run += 1
             for dm, dh, dc in (
@@ -3089,17 +3325,26 @@ def match_reference_images(
 
     # Fast silhouette & proportion refinement on rendered 96x96 portrait masks
     def _eval_candidate_silhouette(cand_dna: HumanDNA) -> tuple[float, float]:
-        build = build_human_model(cand_dna, subdiv_level=0, bake_textures=False, xpbd_iterations=6)
+        # Match render_human_view's default subdivision: evaluating at
+        # subdiv 0 against a subdiv-1 reference caps IoU below the
+        # gate even for the exact reference DNA.
+        build = build_human_model(cand_dna, subdiv_level=1, bake_textures=False, xpbd_iterations=6)
+        # Render at reference-like resolution and downsample the mask
+        # the same way reference masks are downsampled; rendering
+        # directly at 96px aliases thin hair/shoulder edges and caps
+        # IoU even for identical DNA.
+        render_res = eval_res * 3
         cam = make_portrait_camera(
             build.metadata["anchors"]["head_center"],
             float(build.metadata["anchors"]["head_radius"]),
             focal_mm=cand_dna.camera_focal_mm,
-            width=eval_res,
-            height=eval_res,
+            width=render_res,
+            height=render_res,
         )
-        _, cand_mask, _ = render_parts_to_rgba(
-            build.parts, build.materials, cam, LightRig(preset=cand_dna.lighting_preset), shadows=False
+        _, cand_mask_big, _ = render_parts_to_rgba(
+            build.parts, build.materials, cam, LightRig(preset=cand_dna.lighting_preset), shadows=True
         )
+        cand_mask = _downsample_mask(cand_mask_big, render_res, render_res, eval_res, eval_res)
         ious = [_mask_iou(cand_mask, rm) for rm in ref_masks_96]
         mean_iou = sum(ious) / len(ious)
         cand_lm = _extract_mask_landmarks(cand_mask, eval_res, eval_res)
@@ -3107,27 +3352,45 @@ def match_reference_images(
         return mean_iou, sum(rmses) / len(rmses)
 
     best_iou, best_rmse = _eval_candidate_silhouette(dna)
-    # Try bounded shape & hair-silhouette adjustments within remaining iteration budget
-    candidates: list[tuple[str, Any]] = [
-        ("hair_style", "long_wavy" if dna.hair_style != "long_wavy" else "short_crop"),
-        ("hair_style", "textured_bob"),
-        ("shoulder_width", dna.shoulder_width - 0.08),
-        ("shoulder_width", dna.shoulder_width + 0.08),
-        ("head_size", dna.head_size + 0.04),
-        ("head_size", dna.head_size - 0.04),
-        ("cheekbone_width", dna.cheekbone_width + 0.06),
-        ("jaw_width", dna.jaw_width - 0.06),
-    ]
-    for attr, val in candidates:
-        if iters_run >= max_iters:
+    # Greedy bounded shape & hair-silhouette search within remaining
+    # budget. Candidates are deltas from the current best DNA, so a
+    # second pass can compound small wins instead of stopping at the
+    # first plateau.
+    def _candidates(cur: HumanDNA) -> list[tuple[str, Any]]:
+        return [
+            ("build", cur.build + 0.12),
+            ("build", cur.build - 0.12),
+            ("shoulder_width", cur.shoulder_width + 0.05),
+            ("shoulder_width", cur.shoulder_width - 0.05),
+            ("head_size", cur.head_size + 0.03),
+            ("head_size", cur.head_size - 0.03),
+            ("hair_volume", cur.hair_volume - 0.12),
+            ("hair_volume", cur.hair_volume + 0.12),
+            ("hair_length", cur.hair_length - 0.08),
+            ("hair_length", cur.hair_length + 0.08),
+            ("cheekbone_width", cur.cheekbone_width + 0.05),
+            ("cheekbone_width", cur.cheekbone_width - 0.05),
+            ("jaw_width", cur.jaw_width - 0.05),
+            ("jaw_width", cur.jaw_width + 0.05),
+            ("hair_style", "textured_bob"),
+            ("hair_style", "long_wavy" if cur.hair_style != "long_wavy" else "short_crop"),
+        ]
+
+    for _pass in range(2):
+        improved_pass = False
+        for attr, val in _candidates(dna):
+            if iters_run >= max_iters:
+                break
+            iters_run += 1
+            trial = HumanDNA.from_dict(dna.to_dict())
+            setattr(trial, attr, val)
+            trial.__post_init__()
+            iou, rmse = _eval_candidate_silhouette(trial)
+            if iou > best_iou + 0.001 or (abs(iou - best_iou) <= 0.001 and rmse < best_rmse - 0.002):
+                dna, best_iou, best_rmse = trial, iou, rmse
+                improved_pass = True
+        if not improved_pass or iters_run >= max_iters:
             break
-        iters_run += 1
-        trial = HumanDNA.from_dict(dna.to_dict())
-        setattr(trial, attr, val)
-        trial.__post_init__()
-        iou, rmse = _eval_candidate_silhouette(trial)
-        if iou > best_iou + 0.005 or (abs(iou - best_iou) <= 0.005 and rmse < best_rmse - 0.002):
-            dna, best_iou, best_rmse = trial, iou, rmse
 
     # In Tier-0 stdlib silhouette mode, report landmark_rmse_iod only if a dense 2D landmark
     # detector is present, or report honest silhouette_iou + measured silhouette_landmark_rmse_iod.

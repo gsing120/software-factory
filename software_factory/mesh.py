@@ -75,6 +75,48 @@ def orient_outward(mesh: Mesh) -> Mesh:
     return Mesh(vertices=verts, triangles=tris, kind=mesh.kind, dims=mesh.dims)
 
 
+def validate_mesh_integrity(mesh: Mesh, *, material: str = "") -> dict[str, Any]:
+    """Mesh integrity report (Helium High): manifold, winding, degenerates.
+
+    Returns counts and a boolean ``ok``; never mutates the mesh.
+    Auto-winding lives in :func:`orient_outward`.
+    """
+    verts = mesh.vertices
+    degenerate = 0
+    bad_index = 0
+    for a, b, c in mesh.triangles:
+        if not (0 <= a < len(verts) and 0 <= b < len(verts)
+                and 0 <= c < len(verts)):
+            bad_index += 1
+            continue
+        ax, ay, az = verts[a]
+        bx, by, bz = verts[b]
+        cx, cy, cz = verts[c]
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        vx, vy, vz = cx - ax, cy - ay, cz - az
+        cxp = uy * vz - uz * vy
+        cyp = uz * vx - ux * vz
+        czp = ux * vy - uy * vx
+        if cxp * cxp + cyp * cyp + czp * czp < 1e-22:
+            degenerate += 1
+    non_manifold = count_non_manifold_edges(mesh) if not bad_index else -1
+    volume = signed_volume(mesh) if not bad_index else 0.0
+    finite = all(math.isfinite(c) for v in verts for c in v)
+    return {
+        "vertices": len(verts),
+        "triangles": len(mesh.triangles),
+        "non_manifold_edges": non_manifold,
+        "degenerate_triangles": degenerate,
+        "bad_indices": bad_index,
+        "signed_volume": volume,
+        "outward": volume > 0.0,
+        "finite": finite,
+        "material": material,
+        "ok": bool(finite and not bad_index and non_manifold == 0
+                   and degenerate == 0 and volume > 0.0),
+    }
+
+
 def count_non_manifold_edges(mesh: Mesh) -> int:
     """Count edges not shared by exactly 2 triangles."""
     edges: dict[tuple[int, int], int] = {}
@@ -854,6 +896,9 @@ class MeshPart:
     joints: list[tuple[int, int, int, int]] = field(default_factory=list)
     weights: list[tuple[float, float, float, float]] = field(default_factory=list)
     morph_targets: dict[str, list[Vec]] = field(default_factory=dict)
+    # Per-vertex baked ambient occlusion in [0, 1] (1 = unoccluded).
+    # Empty means no AO baked; renderer treats it as 1.0.
+    ao: list[float] = field(default_factory=list)
 
 
 def compute_vertex_normals(mesh: Mesh) -> list[Vec]:

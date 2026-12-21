@@ -306,15 +306,15 @@ class TestPBRMaterialAndPresets(unittest.TestCase):
         self.assertAlmostEqual(skin.roughness, 0.56)
 
         lips = lip_material("#D8A482")
-        self.assertAlmostEqual(lips.clearcoat, 0.35)
-        self.assertAlmostEqual(lips.clearcoat_roughness, 0.14)
+        self.assertAlmostEqual(lips.clearcoat, 0.12)  # Gemini round 1: dry vermilion, not gloss slab
+        self.assertAlmostEqual(lips.clearcoat_roughness, 0.25)
         self.assertAlmostEqual(lips.subsurface_weight, 0.72)
 
         sclera = eye_sclera_material()
-        self.assertEqual(sclera.color_hex, "#EAE4DC")
+        self.assertEqual(sclera.color_hex, "#E0D6C8")  # warm ivory, less stare
         self.assertNotEqual(sclera.color_hex, "#FFFFFF")
         self.assertAlmostEqual(sclera.subsurface_weight, 0.35)
-        self.assertAlmostEqual(sclera.clearcoat, 0.6)
+        self.assertAlmostEqual(sclera.clearcoat, 0.35)
 
         iris = eye_iris_material("#3A5F4B")
         self.assertEqual(iris.color_hex, "#3A5F4B")

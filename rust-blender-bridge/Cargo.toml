@@ -1,0 +1,13 @@
+[package]
+name = "rust-blender-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room Rust MCP bridge to a persistent Blender process for the Blender+Rust human pipeline. Typed tools, unix-socket IPC, token auth, exec off by default."
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+strip = true

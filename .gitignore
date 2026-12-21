@@ -24,3 +24,8 @@ build/
 .vscode/
 .idea/
 .rattle-cache/
+
+# Rust / generated artifacts
+**/target/
+*.rlib
+*.rmeta

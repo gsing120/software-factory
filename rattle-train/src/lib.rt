@@ -1,0 +1,91 @@
+#![targets("x86_64-linux")]
+
+// Rattle Train verdict + spec core, written in Rattle (.rt).
+// GENERATED from TrainSpec "rattle_human_gpu_max" -- spec_hash 9e8719b82af7f15698df89fa652e1c01f3029544d046bac5ba9cb14e9ae71bb1
+// Rattle is the source of truth for what training means; the PyTorch
+// GPU script and stdlib inference weights are generated executors.
+// Research-preview toolchain does not compile this yet; the factory
+// harness mirrors every ensures clause (software_factory/rattle_train.py).
+// @assumed(review-by: 2027-01-20) No native Rattle GPU/autodiff backend yet.
+
+pub const SPEC_NAME: &str = "rattle_human_gpu_max";
+pub const SPEC_HASH: &str = "9e8719b82af7f15698df89fa652e1c01f3029544d046bac5ba9cb14e9ae71bb1";
+pub const HOURS: f64 = 11.0;
+pub const REGIONS: &[&str] = &["hair", "eye", "nose", "lips", "ear", "skin_collar", "neural_cloth", "neural_skin", "neural_bible", "neural_calibration", "neural_text", "neural_code", "neural_vision", "factory_gepa", "factory_routing_heal", "distillation_quant", "arch_search"];
+
+// Dataset contract: analytic/synthetic teacher, licence-clean,
+// held-out stream disjoint, never train on student renders.
+pub const TEACHER: &str = "analytic_synthetic_licence_clean";
+pub const INPUT_DIM: u32 = 18;
+pub const OUTPUT_DIM: u32 = 80;
+pub const TRAIN_N: u32 = 262144;
+pub const HELDOUT_DIVISOR: u32 = 5;
+pub const SEED_BASE: u32 = 1000;
+pub const STUDENT_RENDERS_ALLOWED: bool = false;
+
+// Model + loss + optimizer contract.
+pub const ARCHITECTURE: &str = "mlp_silu_2hidden";
+pub const HIDDEN_SWEEP: &[u32] = &[24, 48, 96, 192];
+pub const ACTIVATION: &str = "silu";
+pub const LOSS: &str = "mse_standardized";
+pub const BASELINE: &str = "ridge_closed_form";
+pub const RIDGE_LAMBDA: f64 = 0.001;
+pub const OPTIMIZER: &str = "adamw";
+pub const LR_SWEEP: &[f64] = &[0.003, 0.002, 0.001, 0.0007];
+pub const WEIGHT_DECAY: f64 = 0.0001;
+pub const SCHEDULE: &str = "cosine_annealing";
+pub const EPOCHS: u32 = 60;
+pub const BATCH_SIZE: u32 = 8192;
+pub const AMP: bool = true;
+pub const DATA_PARALLEL: bool = true;
+
+// Held-out gate + checkpoint contract.
+pub const GATE_MAX_RMSE_VS_RIDGE: f64 = 0.9;
+pub const GATE_MAX_RMSE_VS_INCUMBENT: f64 = 0.97;
+pub const ZERO_VIOLATIONS_REQUIRED: bool = true;
+pub const CHECKPOINT_FILE: &str = "checkpoint.json";
+pub const RECEIPT_FILE: &str = "gpu_max_receipt.json";
+pub const WEIGHTS_FORMAT: &str = "json_lists_stdlib";
+
+#[total]
+pub fn promotion_is_allowed(
+    rmse_milli: u32,
+    ridge_rmse_milli: u32,
+    incumbent_rmse_milli: u32,
+    violations: u32,
+) -> bool
+    ensures promote {
+        result ≡ true →
+            ridge_rmse_milli > 0 ∧
+            violations ≡ 0 ∧
+            rmse_milli * 100 ≤ ridge_rmse_milli * 90 ∧
+            (incumbent_rmse_milli ≡ 0 ∨
+             rmse_milli * 100 ≤ incumbent_rmse_milli * 97)
+    }
+    ensures default_deny {
+        ridge_rmse_milli ≡ 0 ∨ violations > 0 → result ≡ false
+    }
+{
+    ridge_rmse_milli > 0 && violations == 0
+        && rmse_milli * 100 <= ridge_rmse_milli * 90
+        && (incumbent_rmse_milli == 0
+            || rmse_milli * 100 <= incumbent_rmse_milli * 97)
+}
+
+#[total]
+pub fn checkpoint_is_valid(
+    rounds: u32,
+    regions_done: u32,
+    spec_hash_matches: bool,
+) -> bool
+    ensures valid {
+        result ≡ true →
+            rounds > 0 ∧ regions_done > 0 ∧ spec_hash_matches ≡ true
+    }
+    ensures default_deny {
+        rounds ≡ 0 ∨ regions_done ≡ 0 ∨ spec_hash_matches ≡ false
+            → result ≡ false
+    }
+{
+    rounds > 0 && regions_done > 0 && spec_hash_matches
+}

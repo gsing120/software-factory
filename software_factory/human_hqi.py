@@ -961,6 +961,8 @@ _RENDER_STAT_RANGES: dict[str, tuple[float, float]] = {
     "relight_albedo_delta_e": (0.0, 100.0),
     "samples_per_pixel": (0.0, 100000.0),
     "render_width": (0.0, 65536.0),
+    "groom_orientation_coherence": (0.0, 1.0),
+    "scalp_coverage": (0.0, 1.0),
 }
 
 
@@ -1212,7 +1214,20 @@ def score_human_build(build: Any,
                                 if strand_parts else 0.0,
         "facial_hair_part": 4.0 if part_where("facial_hair") else 0.0,
     }
-    caps["D4"] = 58.0 if not strand_parts else 62.0  # strand shading unmeasured
+    # Anti-gaming recalibration (Helium/Neon High, Carbon Medium):
+    # strand count alone rewarded a porcupine helmet with D4=62.
+    # Without measured groom evidence D4 caps at 45; coherence at or
+    # above the 0.78 gate restores the 62 cap.
+    _coh = stats.get("groom_orientation_coherence")
+    if not strand_parts:
+        caps["D4"] = 58.0
+    elif _coh is not None and _coh >= 0.78:
+        caps["D4"] = 62.0
+    else:
+        caps["D4"] = 45.0
+        notes["D4"].append(
+            "strand count without measured orientation coherence; "
+            "D4 capped at 45 (anti-gaming recalibration)")
     if not strand_parts:
         notes["D4"].append("no strand/card/curve groom parts; a solid hair "
                            "volume is capped at 58 and a ~240-tri helmet "

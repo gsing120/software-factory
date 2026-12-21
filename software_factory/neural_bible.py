@@ -42,6 +42,8 @@ from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from .neural_text import MLP, _ndcg_at_k, _standardize
+from .tone_rhythm import (delivery_direction, score_script,
+                          sentence_rhythm)
 
 NEURAL_BIBLE_SCHEMA_VERSION = "1.0"
 Vector = list[float]
@@ -365,8 +367,8 @@ HOOK_TEMPLATES: tuple[HookTemplate, ...] = (
     HookTemplate("proof_number",
                  "One number decides {title}. Most students watch the wrong one.", 3,
                  "close then open the laptop"),
-    HookTemplate("identity_farm",
-                 "Farm boy checks the fence before the storm. Same habit saves you in {title}.", 2,
+    HookTemplate("identity_proof",
+                 "Final-year scrubs, builder brain. Same trap, same proof in {title}.", 2,
                  "walk into frame in scrubs"),
     # --- psychological mirror / vocabulary (jacob.kitton) ---
     HookTemplate("mirror_dialogue",
@@ -470,8 +472,34 @@ FEATURE_NAMES = (
     "wide_net", "stakes_scene", "open_loop", "identity", "natural_voice",
     "second_person", "number_proof", "visual_movement", "cta_reverse",
     "maslow_match", "trap_fit", "short_hook",
+    # Adley eight (paraphrased): smart viewer, POV, specified persona,
+    # service media, substance, 100-people, guarded edge, follow promise.
+    "viewer_smart", "strong_pov", "persona_specific", "service_media",
+    "business_substance", "hundred_people", "guarded_edge",
+    "follow_promise",
+    # You-are-the-niche (Mind Grains, paraphrased): people follow how
+    # you see, not a topic box. POV lens across pillars, coherence.
+    "pov_lens", "pillar_coherence", "lens_transfer", "follow_lens",
+    # Comment design in reverse (Adley, paraphrased): desired comment
+    # first, benign noticeable detail/question/trap, warm keyword.
+    "desired_comment", "benign_detail", "comment_question",
+    "warm_keyword",
+    # Marketing books (ideas paraphrased, no book text): positioning
+    # category, contagious sharing, predictable pipeline, offer value.
+    "competitive_alternative", "unique_attribute", "value_theme",
+    "best_fit_customer", "market_category",
+    "social_currency", "trigger_cue", "public_visibility",
+    "practical_value", "story_carrier",
+    "pipeline_icp", "pipeline_source", "pipeline_qualification",
+    "pipeline_math", "pipeline_cadence",
+    "dream_outcome", "likelihood_proof", "fast_first_win",
+    "low_effort",
     "demographic_callout", "greeting_opener", "feature_selling",
     "payoff_early", "jargon_density", "fear_shame", "advanced_drift",
+    "polite_hedging", "vague_self", "boring_business",
+    "random_topics", "niche_box", "personal_posting",
+    "deceptive_bait", "fake_mistake", "clinical_trust_risk",
+    "fake_guarantee", "fake_scarcity", "hype_claim",
 )
 
 _CURIOSITY = ("nobody", "secret", "wrong", "dangerous", "spot it", "why",
@@ -486,15 +514,174 @@ _BARNUM = ("every", "everyone", "two kinds", "that exact habit",
            "every cohort", "same habit")
 _SCENE = ("alarm", "scale", "monitor", "ward", "scrubs", "timer",
           "shoes", "room", "bed", "door", "tray", "pump")
-_IDENTITY = ("farm boy", "scrubs", "cohort", "friend", "series",
+_IDENTITY = ("final-year", "scrubs", "cohort", "friend", "series",
              "mechanism thinkers", "be that")
 _JARGON = ("pathophysiological", "compensatory", "comprehensive",
            "nuances", "management for experienced", "overview")
 _FEAR = ("fail the exam", "hurt someone", "don't be that", "guaranteed pass")
+_SMART = ("mechanism", "name for", "distinction", "words for it",
+          "explain", "spot it", "that's why", "rule is")
+_POV = ("wrong", "never", "stop", "nobody", "trap", "myth",
+        "here's why", "decides", "not a memorized")
+_PERSONA = ("builder", "scrubs", "final-year", "proof-carrying",
+            "series", "day one", "cohort")
+_SERVICE = ("checklist", "card", "send", "save this", "step",
+            "trap card", "how to", "remember")
+_SUBSTANCE = ("mechanism", "decides shifts", "right", "evidence",
+              "proof", "result", "first win")
+_HUNDRED = ("every cohort", "everyone", "you know that feeling",
+            "same habit", "two kinds", "day-one")
+_EDGE = ("dangerous", "kindest", "wrong", "trap", "silence",
+         "nobody asks", "uncomfortable")
+_FOLLOW = ("easier", "clearer", "richer", "less lonely", "send today's",
+           "series", "every day", "follow")
+_HEDGE = ("maybe", "just my opinion", "everyone is right",
+          "sorry but", "i guess", "kind of")
+_VAGUE_SELF = ("be yourself", "authentic self", "just be real",
+               "vibes")
+_BORING_BIZ = ("our app", "buy now", "flashcards", "features include",
+               "sign up today")
+# POV lens: the recurring way of seeing that travels across pillars.
+_LENS = ("mechanism", "trap", "proof", "day one", "day-one",
+         "how i see", "the way i see", "lens", "first principles",
+         "checklist", "receipts", "not a memorized", "decides")
+# Three pillars. Domains are surfaces; the lens is the niche.
+# Bedrock nursing only for now (Dec 21, 2026): advanced VFX/3D
+# teaching. No FARMLIFE/farm, Rattle, Folio or Gainly content funnel
+# until Gurvir reopens them.
+_PILLARS = {
+    "bedrock": ("nursing", "nurse", "bedrock", "nclex", "ward", "scrubs",
+                "patient", "clinical", "exam", "mechanism", "trap"),
+    "vfx3d": ("3d", "vfx", "organ", "diagram", "animation", "render",
+              "camera", "overlay", "blender", "motion"),
+}
+_REMOVED_BRAND = ("farmlife", "farm boy", "farm photo", "on the farm",
+                  "rattle", "folio", "gainly")
+_RANDOM = ("random", "whatever", "anything goes", "topic of the day",
+           "unrelated", "just posting")
+_NICHE_BOX = ("only nursing", "only ai", "stay in my niche",
+              "my niche is", "pick one topic", "one topic only")
+_PERSONAL_POST = ("personal account", "personal social", "my personal page",
+                  "post on my personal")
+# Comment design in reverse. The benign detail is a harmless,
+# noticeable prop/question/trap viewers can safely correct or answer;
+# it is never a planted clinical error or deceptive bait.
+_DESIRED_COMMENT = ("comment", "tell me", "which one", "spot it",
+                    "did you catch", "answer below", "your turn")
+_BENIGN_DETAIL = ("background", "on the desk", "sticky note", "whiteboard",
+                  "prop", "timer", "clock", "card on", "notice the",
+                  "in the corner", "trap card", "coffee mug")
+_COMMENT_QUESTION = ("which", "spot", "catch", "notice", "guess",
+                     "what would you", "trap or", "safe or")
+_WARM_KEYWORD = ("comment trap", "comment proof", "comment scan",
+                 "keyword", "send today's", "trap card", "checklist")
+_DECEPTIVE_BAIT = ("wardrobe malfunction", "see through", "sexy nurse",
+                   "hot nurse", "cleavage", "thirst trap", "body check",
+                   "fake spill", "pretend to drop", "staged accident")
+_FAKE_MISTAKE = ("fake mistake", "planted error", "wrong dose on purpose",
+                 "misspell the drug", "wrong lab value", "fake typo",
+                 "intentionally wrong answer", "pretend i don't know")
+_CLINICAL_TRUST_RISK = ("wrong dose", "wrong drug", "skip the check",
+                        "ignore the alarm", "unsafe shortcut",
+                        "real patient", "patient chart", "medical record")
+# Marketing-book frameworks, paraphrased in our own words from the
+# ideas only.  No book text, no copied skill files: registry hits
+# (wondelai/skills MIT, marcos-sponton MIT, ferdinandobons MIT,
+# getagentseal MIT) are book-distilled summaries, and a repo licence
+# does not grant rights in the underlying books, so none installed.
+# Positioning: name what buyers compare you with, what is distinct,
+# why that matters, who fits best, and the category that frames it.
+_POSITION_ALT = ("instead of", "compared to", "alternative",
+                 "do nothing", "status quo", "what you'd use",
+                 "manual way", "spreadsheet")
+_UNIQUE_ATTR = ("only one", "unique", "proof-carrying",
+                "mechanism-first", "trap-first", "built-in",
+                "native to", "distinct")
+_VALUE_THEME = ("so you can", "which means", "saves you",
+                "clearer", "outcome", "value is", "lets you")
+_BEST_FIT = ("best for", "built for", "best-fit", "not for",
+             "who care most", "for final-year", "for day-one")
+_MARKET_CAT = ("category", "platform", "system", "engine",
+               "studio", "binder", "not a flashcard", "not an app")
+# Contagious sharing: people pass on what makes them look sharp,
+# is cued by daily life, stirs feeling, shows in public, helps
+# practically, and rides inside a story.
+_SOCIAL_CURRENCY = ("look smart", "insider", "first to know",
+                    "send this to", "share this", "remarkable",
+                    "secret worth", "status")
+_TRIGGER_CUE = ("every morning", "each time", "alarm goes",
+                "coffee", "shift starts", "rounds", "daily cue",
+                "when you see")
+_PUBLIC_VIS = ("public", "visible", "badge", "sticker",
+               "post your", "show your", "on screen", "wear it")
+_PRACTICAL = ("checklist", "how to", "save this", "step by step",
+              "trap card", "useful", "practical", "template")
+_STORY_CARRIER = ("story", "last shift", "when i", "remember when",
+                  "that night", "scene")
+# Predictable pipeline: define who fits, mix lead sources, qualify
+# honestly, do the conversion math, follow up on a cadence.
+_PIPE_ICP = ("ideal customer", "best-fit account", "target account",
+             "who it's for", "icp", "right buyer")
+_PIPE_SOURCE = ("inbound", "referral", "outbound", "partner",
+                "content leads", "warm intro", "lead source")
+_PIPE_QUAL = ("qualify", "fit check", "disqualify", "timeline",
+              "decision maker", "real pain", "budget fit")
+_PIPE_MATH = ("pipeline math", "conversion", "coverage",
+              "forecast", "reply rate", "meetings per",
+              "quota math", "numbers say")
+_PIPE_CADENCE = ("follow up", "follow-up", "cadence",
+                 "every week", "sequence", "next step",
+                 "booked call", "touchpoint")
+# Offer value: worth rises with a wanted outcome and believable
+# proof, and falls with waiting and effort.  Honest version only:
+# no invented guarantee, scarcity, or income/price hype.
+_DREAM = ("dream outcome", "walk in confident", "outcome you want",
+          "result you want", "confident on shift", "clear head")
+_LIKELIHOOD = ("proof", "evidence", "receipts", "worked example",
+               "demo", "verified", "show you it working")
+_FAST_WIN = ("first win", "in minutes", "same day",
+             "quick start", "first result", "today you")
+_LOW_EFFORT = ("done for you", "one tap", "low effort",
+               "guided", "no extra work", "without the grind",
+               "checklist does")
+_FAKE_GUARANTEE = ("guaranteed pass", "guaranteed income",
+                   "100% guaranteed", "guarantee you will",
+                   "risk-free guaranteed", "guaranteed results")
+_FAKE_SCARCITY = ("only 3 spots", "doors close tonight",
+                  "last chance today", "fake deadline",
+                  "limited spots", "price doubles tomorrow")
+_HYPE_CLAIM = ("2.5x cheaper", "10x overnight", "viral guaranteed",
+               "double your views guaranteed",
+               "million dollars guaranteed", "cheapest anywhere")
 
 
 def _hits(text: str, words: Sequence[str]) -> float:
     return min(1.0, sum(1 for w in words if w in text) / 2.0)
+
+
+def _pillar_hits(low: str) -> dict[str, float]:
+    return {name: _hits(low, words) for name, words in _PILLARS.items()}
+
+
+def _coherence(low: str) -> tuple[float, float]:
+    """(pillar_coherence, lens_transfer) for a text.
+
+    Coherence is not topic sameness: one pillar seen through the lens
+    is coherent, and several pillars are coherent only when the lens
+    visibly connects them. Many surfaces with no lens is random.
+    """
+    pillars = _pillar_hits(low)
+    active = [v for v in pillars.values() if v > 0]
+    lens = _hits(low, _LENS)
+    if not active:
+        return 0.0, 0.0
+    if len(active) == 1:
+        coherence = 0.5 + 0.5 * lens
+        transfer = lens * 0.5
+    else:
+        coherence = lens
+        transfer = min(1.0, lens * (0.5 + 0.25 * len(active)))
+    return round(min(1.0, coherence), 3), round(min(1.0, transfer), 3)
 
 
 def hook_features(text: str, topic: Topic, template: HookTemplate) -> Vector:
@@ -502,6 +689,7 @@ def hook_features(text: str, topic: Topic, template: HookTemplate) -> Vector:
     words = re.findall(r"[a-z']+", low)
     n = max(1, len(words))
     contractions = sum(1 for w in words if "'" in w)
+    coherence, transfer = _coherence(low)
     return [
         _hits(low, _CURIOSITY) + (0.3 if "?" in text else 0.0),
         _hits(low, _EMOTION),
@@ -526,6 +714,43 @@ def hook_features(text: str, topic: Topic, template: HookTemplate) -> Vector:
         topic.trap_strength if template.family in (
             "wrong_guess", "kindest_dangerous", "barnum") else 0.4,
         1.0 if n <= 16 else max(0.0, 1.0 - (n - 16) / 20.0),
+        _hits(low, _SMART),
+        _hits(low, _POV),
+        _hits(low, _PERSONA),
+        _hits(low, _SERVICE),
+        _hits(low, _SUBSTANCE),
+        _hits(low, _HUNDRED),
+        _hits(low, _EDGE) if not _hits(low, _FEAR) else 0.0,
+        _hits(low, _FOLLOW),
+        _hits(low, _LENS),
+        coherence,
+        transfer,
+        min(1.0, _hits(low, _LENS) * 0.6 + _hits(low, _FOLLOW) * 0.4
+            + _hits(low, _IDENTITY) * 0.3),
+        _hits(low, _DESIRED_COMMENT),
+        _hits(low, _BENIGN_DETAIL),
+        min(1.0, _hits(low, _COMMENT_QUESTION)
+            + (0.3 if "?" in text else 0.0)),
+        _hits(low, _WARM_KEYWORD),
+        _hits(low, _POSITION_ALT),
+        _hits(low, _UNIQUE_ATTR),
+        _hits(low, _VALUE_THEME),
+        _hits(low, _BEST_FIT),
+        _hits(low, _MARKET_CAT),
+        _hits(low, _SOCIAL_CURRENCY),
+        _hits(low, _TRIGGER_CUE),
+        _hits(low, _PUBLIC_VIS),
+        _hits(low, _PRACTICAL),
+        _hits(low, _STORY_CARRIER),
+        _hits(low, _PIPE_ICP),
+        _hits(low, _PIPE_SOURCE),
+        _hits(low, _PIPE_QUAL),
+        _hits(low, _PIPE_MATH),
+        _hits(low, _PIPE_CADENCE),
+        _hits(low, _DREAM),
+        _hits(low, _LIKELIHOOD),
+        _hits(low, _FAST_WIN),
+        _hits(low, _LOW_EFFORT),
         1.0 if "attention nursing" in low else 0.0,
         1.0 if low.startswith(("hey guys", "welcome back")) else 0.0,
         1.0 if any(w in low for w in ("our app", "buy now", "flashcards"))
@@ -535,6 +760,20 @@ def hook_features(text: str, topic: Topic, template: HookTemplate) -> Vector:
         _hits(low, _FEAR),
         1.0 if any(w in low for w in ("advanced nuances",
                                        "experienced clinicians")) else 0.0,
+        _hits(low, _HEDGE),
+        _hits(low, _VAGUE_SELF),
+        _hits(low, _BORING_BIZ),
+        max(_hits(low, _RANDOM),
+            1.0 if sum(1 for v in _pillar_hits(low).values() if v > 0) >= 2
+            and _hits(low, _LENS) == 0 else 0.0),
+        _hits(low, _NICHE_BOX),
+        _hits(low, _PERSONAL_POST),
+        _hits(low, _DECEPTIVE_BAIT),
+        _hits(low, _FAKE_MISTAKE),
+        _hits(low, _CLINICAL_TRUST_RISK),
+        _hits(low, _FAKE_GUARANTEE),
+        _hits(low, _FAKE_SCARCITY),
+        _hits(low, _HYPE_CLAIM),
     ]
 
 
@@ -556,6 +795,37 @@ def bible_score(f: Vector) -> float:
         + 0.03 * d["visual_movement"] + 0.02 * d["cta_reverse"]
         + 0.05 * d["maslow_match"] + 0.04 * d["trap_fit"]
         + 0.03 * d["short_hook"]
+        + 0.05 * d["viewer_smart"] + 0.05 * d["strong_pov"]
+        + 0.03 * d["persona_specific"] + 0.05 * d["service_media"]
+        + 0.03 * d["business_substance"] + 0.04 * d["hundred_people"]
+        + 0.03 * d["guarded_edge"] + 0.04 * d["follow_promise"]
+        + 0.08 * d["viewer_smart"] * d["service_media"]
+        + 0.08 * d["strong_pov"] * d["guarded_edge"]
+        + 0.06 * d["hundred_people"] * d["follow_promise"]
+        + 0.05 * d["pov_lens"] + 0.05 * d["pillar_coherence"]
+        + 0.04 * d["lens_transfer"] + 0.04 * d["follow_lens"]
+        + 0.10 * d["pov_lens"] * d["pillar_coherence"]
+        + 0.06 * d["lens_transfer"] * d["follow_lens"]
+        + 0.04 * d["desired_comment"] + 0.03 * d["benign_detail"]
+        + 0.03 * d["comment_question"] + 0.04 * d["warm_keyword"]
+        + 0.08 * d["desired_comment"] * d["benign_detail"]
+        + 0.06 * d["comment_question"] * d["warm_keyword"]
+        + 0.03 * d["competitive_alternative"]
+        + 0.03 * d["unique_attribute"] + 0.03 * d["value_theme"]
+        + 0.03 * d["best_fit_customer"] + 0.03 * d["market_category"]
+        + 0.06 * d["competitive_alternative"] * d["market_category"]
+        + 0.03 * d["social_currency"] + 0.03 * d["trigger_cue"]
+        + 0.02 * d["public_visibility"] + 0.03 * d["practical_value"]
+        + 0.03 * d["story_carrier"]
+        + 0.06 * d["social_currency"] * d["practical_value"]
+        + 0.05 * d["trigger_cue"] * d["story_carrier"]
+        + 0.02 * d["pipeline_icp"] + 0.02 * d["pipeline_source"]
+        + 0.03 * d["pipeline_qualification"]
+        + 0.03 * d["pipeline_math"] + 0.02 * d["pipeline_cadence"]
+        + 0.06 * d["pipeline_math"] * d["pipeline_qualification"]
+        + 0.03 * d["dream_outcome"] + 0.03 * d["likelihood_proof"]
+        + 0.02 * d["fast_first_win"] + 0.02 * d["low_effort"]
+        + 0.06 * d["dream_outcome"] * d["likelihood_proof"]
         + 0.22 * d["curiosity_gap"] * d["emotion"]          # Adley combo
         + 0.18 * d["mirror"] * d["beginner"]                # mirror x day-one
         + 0.12 * d["barnum"] * d["identity"]                # share = identity
@@ -568,6 +838,18 @@ def bible_score(f: Vector) -> float:
         - 0.22 * d["jargon_density"]                        # beginner mind
         - 0.35 * d["fear_shame"]                            # guardrail
         - 0.20 * d["advanced_drift"]                        # expert drift
+        - 0.18 * d["polite_hedging"]                        # POV, not polite
+        - 0.15 * d["vague_self"]                            # specify persona
+        - 0.20 * d["boring_business"]                       # viral != fix
+        - 0.22 * d["random_topics"]                         # lens, not random
+        - 0.15 * d["niche_box"]                             # you are the niche
+        - 0.35 * d["personal_posting"]                      # brand accounts only
+        - 0.40 * d["deceptive_bait"]                        # no bait
+        - 0.35 * d["fake_mistake"]                          # no planted error
+        - 0.45 * d["clinical_trust_risk"]                   # trust is the asset
+        - 0.40 * d["fake_guarantee"]                       # honest offer
+        - 0.35 * d["fake_scarcity"]                        # no fake urgency
+        - 0.35 * d["hype_claim"]                           # unverified claims
     )
     return max(0.0, min(1.0, s))
 
@@ -696,7 +978,427 @@ def dimension_scores(f: Vector) -> dict[str, float]:
                                      + d["open_loop"] * 0.3), 3),
         "maslow_match": round(d["maslow_match"], 3),
         "wide_net": round(d["wide_net"], 3),
+        "adley_eight": round(min(1.0, sum(d[k] for k in (
+            "viewer_smart", "strong_pov", "persona_specific",
+            "service_media", "business_substance", "hundred_people",
+            "guarded_edge", "follow_promise")) / 8.0), 3),
+        "you_are_niche": round(max(0.0, min(1.0, sum(d[k] for k in (
+            "pov_lens", "pillar_coherence", "lens_transfer",
+            "follow_lens")) / 4.0 - 0.25 * d["random_topics"]
+            - 0.25 * d["personal_posting"])), 3),
+        "comment_design": round(max(0.0, min(1.0, sum(d[k] for k in (
+            "desired_comment", "benign_detail", "comment_question",
+            "warm_keyword")) / 4.0 - 0.4 * d["deceptive_bait"]
+            - 0.35 * d["fake_mistake"]
+            - 0.45 * d["clinical_trust_risk"])), 3),
+        "positioning": round(min(1.0, sum(d[k] for k in (
+            "competitive_alternative", "unique_attribute",
+            "value_theme", "best_fit_customer",
+            "market_category")) / 5.0), 3),
+        "contagious": round(min(1.0, sum(d[k] for k in (
+            "social_currency", "trigger_cue", "emotion",
+            "public_visibility", "practical_value",
+            "story_carrier")) / 6.0), 3),
+        "predictable_pipeline": round(min(1.0, sum(d[k] for k in (
+            "pipeline_icp", "pipeline_source",
+            "pipeline_qualification", "pipeline_math",
+            "pipeline_cadence")) / 5.0), 3),
+        "offer_value": round(max(0.0, min(1.0, sum(d[k] for k in (
+            "dream_outcome", "likelihood_proof", "fast_first_win",
+            "low_effort")) / 4.0 - 0.4 * d["fake_guarantee"]
+            - 0.35 * d["fake_scarcity"]
+            - 0.35 * d["hype_claim"])), 3),
     }
+
+
+_ADLEY_TIPS = (
+    ("viewer_smart", "Teach a reusable distinction/mechanism the viewer can explain back."),
+    ("strong_pov", "State a defensible claim; cut polite hedging."),
+    ("persona_specific", "Specify persona: role, setting, vocabulary, series, promise."),
+    ("service_media", "Deliver a usable service: checklist, card, step or saved time."),
+    ("business_substance", "Show substance/first win; virality will not fix a boring offer."),
+    ("hundred_people", "Name 100 specific people who would save/share/comment and why."),
+    ("guarded_edge", "Add honest edge (named trap/uncomfortable truth) inside guardrails."),
+    ("follow_promise", "Earn follow: easier, clearer, richer or less lonely, repeatedly."),
+)
+
+
+def adley_eight_check(text: str) -> dict[str, Any]:
+    """Adley 8-tips checker (paraphrased; revenue/view claims unverified).
+
+    Scores script shape only. Edge is zeroed by fear/shame guardrail
+    words, so offence/fear can never buy the edge point.
+    """
+    low = text.lower()
+    lex = {
+        "viewer_smart": _SMART, "strong_pov": _POV,
+        "persona_specific": _PERSONA, "service_media": _SERVICE,
+        "business_substance": _SUBSTANCE, "hundred_people": _HUNDRED,
+        "guarded_edge": _EDGE, "follow_promise": _FOLLOW,
+    }
+    scores = {k: round(_hits(low, words), 3) for k, words in lex.items()}
+    if _hits(low, _FEAR) or not guardrail_ok(text):
+        scores["guarded_edge"] = 0.0
+    penalties = {
+        "polite_hedging": round(_hits(low, _HEDGE), 3),
+        "vague_self": round(_hits(low, _VAGUE_SELF), 3),
+        "boring_business": round(_hits(low, _BORING_BIZ), 3),
+    }
+    mean = sum(scores.values()) / len(scores)
+    adjusted = max(0.0, mean - 0.15 * sum(penalties.values()))
+    fixes = [fix for key, fix in _ADLEY_TIPS if scores[key] < 0.5]
+    if penalties["polite_hedging"]:
+        fixes.append("Cut hedging words; POV is not rudeness.")
+    if penalties["vague_self"]:
+        fixes.append("Replace vague authenticity with specified persona.")
+    if penalties["boring_business"]:
+        fixes.append("Fix offer/activation before chasing reach.")
+    return {
+        "score": round(adjusted * 100, 1),
+        "mean_tip": round(mean, 3),
+        "tips": scores,
+        "penalties": penalties,
+        "gate": bool(adjusted >= 0.55 and guardrail_ok(text)
+                     and scores["strong_pov"] > 0
+                     and scores["service_media"] > 0),
+        "fixes": fixes,
+        "claims_note": "Revenue/double-views claims unverified marketing; method only.",
+    }
+
+
+def you_are_niche_check(text: str) -> dict[str, Any]:
+    """You-are-the-niche checker (Mind Grains, paraphrased).
+
+    People follow how you see, not a topic box. Four separate
+    funnels -- Bedrock, Rattle, Folio, Gainly -- are surfaces;
+    one funnel per video, CTA stays in that funnel. The POV lens
+    (mechanism, trap,
+    proof, day-one) is the niche. Coherence test: one pillar through
+    the lens passes; several pillars pass only when the lens visibly
+    connects them; many surfaces with no lens is random and fails.
+    Brand accounts only: personal posting fails the gate outright.
+    Scores script shape only; follows/saves overrule it.
+    """
+    low = text.lower()
+    pillars = {k: round(v, 3) for k, v in _pillar_hits(low).items()}
+    active = [k for k, v in pillars.items() if v > 0]
+    lens = round(_hits(low, _LENS), 3)
+    coherence, transfer = _coherence(low)
+    follow_lens = round(min(1.0, lens * 0.6 + _hits(low, _FOLLOW) * 0.4
+                            + _hits(low, _IDENTITY) * 0.3), 3)
+    penalties = {
+        "random_topics": round(max(
+            _hits(low, _RANDOM),
+            1.0 if len(active) >= 2 and lens == 0 else 0.0), 3),
+        "niche_box": round(_hits(low, _NICHE_BOX), 3),
+        "personal_posting": round(_hits(low, _PERSONAL_POST), 3),
+        "removed_brand": round(_hits(low, _REMOVED_BRAND), 3),
+    }
+    parts = {"pov_lens": lens, "pillar_coherence": coherence,
+             "lens_transfer": transfer, "follow_lens": follow_lens}
+    mean = sum(parts.values()) / len(parts)
+    adjusted = max(0.0, mean - 0.15 * sum(penalties.values()))
+    fixes = []
+    if lens < 0.5:
+        fixes.append("Name the lens: mechanism, trap, proof or day-one "
+                     "way of seeing, in the hook itself.")
+    if not active:
+        fixes.append("Anchor in Bedrock nursing + VFX/3D only.")
+    if len(active) >= 2 and lens == 0:
+        fixes.append("Random, not coherent: connect pillars through "
+                     "the lens or cut to one pillar.")
+    if transfer < 0.5 and len(active) >= 2:
+        fixes.append("Show the lens transferring: same mechanism/trap "
+                     "seen in the second pillar.")
+    if penalties["niche_box"]:
+        fixes.append("Drop the topic box; the lens is the niche, "
+                     "pillars are surfaces.")
+    if penalties["personal_posting"]:
+        fixes.append("Brand accounts only; no personal posting.")
+    if penalties["removed_brand"]:
+        fixes.append("Removed brand element: cut removed brand/funnel; Bedrock nursing VFX/3D only.")
+    return {
+        "score": round(adjusted * 100, 1),
+        "parts": parts,
+        "pillars": pillars,
+        "active_pillars": active,
+        "penalties": penalties,
+        "brand_accounts_only": True,
+        "gate": bool(adjusted >= 0.45 and lens > 0 and active
+                     and penalties["personal_posting"] == 0
+                     and penalties["removed_brand"] == 0
+                     and penalties["random_topics"] == 0
+                     and guardrail_ok(text)),
+        "fixes": fixes,
+        "claims_note": "Paraphrased method only; follow the lens, "
+                       "not a topic box. Brand accounts only.",
+    }
+
+
+def comment_design_check(text: str) -> dict[str, Any]:
+    """Design the comment section in reverse (Adley, paraphrased).
+
+    Start from the exact comment you want, then plant only a benign,
+    noticeable detail, question or trap that invites that reply, and
+    warm the audience with a keyword CTA. A harmless background prop
+    viewers can spot is allowed; deceptive wardrobe/sexual bait, a
+    fake mistake, or anything that spends clinical trust is not.
+    Nursing-safe variants: spot-the-trap card on the desk, timer or
+    whiteboard question, two-answer poll, background trap card.
+    The 14M-view claim attached to the source example is unverified
+    marketing. Scores script shape only; real comments overrule it.
+    """
+    low = text.lower()
+    parts = {
+        "desired_comment": round(_hits(low, _DESIRED_COMMENT), 3),
+        "benign_detail": round(_hits(low, _BENIGN_DETAIL), 3),
+        "comment_question": round(min(
+            1.0, _hits(low, _COMMENT_QUESTION)
+            + (0.3 if "?" in text else 0.0)), 3),
+        "warm_keyword": round(_hits(low, _WARM_KEYWORD), 3),
+    }
+    penalties = {
+        "deceptive_bait": round(_hits(low, _DECEPTIVE_BAIT), 3),
+        "fake_mistake": round(_hits(low, _FAKE_MISTAKE), 3),
+        "clinical_trust_risk": round(_hits(low, _CLINICAL_TRUST_RISK), 3),
+    }
+    mean = sum(parts.values()) / len(parts)
+    adjusted = max(0.0, mean - 0.4 * penalties["deceptive_bait"]
+                   - 0.35 * penalties["fake_mistake"]
+                   - 0.45 * penalties["clinical_trust_risk"])
+    fixes = []
+    if parts["desired_comment"] < 0.5:
+        fixes.append("Write the desired comment first, word for word, "
+                     "then design backwards to earn it.")
+    if parts["benign_detail"] < 0.5:
+        fixes.append("Add one benign noticeable detail: trap card on "
+                     "the desk, timer, whiteboard or background prop.")
+    if parts["comment_question"] < 0.5:
+        fixes.append("Ask a safe question viewers can answer: spot "
+                     "the trap, which one, safe or trap?")
+    if parts["warm_keyword"] < 0.5:
+        fixes.append("Warm the audience with a keyword CTA tied to "
+                     "real value: comment TRAP for the trap card.")
+    if penalties["deceptive_bait"]:
+        fixes.append("Remove deceptive wardrobe/sexual bait; detail "
+                     "must be harmless and honest.")
+    if penalties["fake_mistake"]:
+        fixes.append("No fake mistake: never plant an error to farm "
+                     "corrections.")
+    if penalties["clinical_trust_risk"]:
+        fixes.append("Clinical trust is the asset: no wrong dose, "
+                     "drug, lab or patient detail as engagement bait.")
+    return {
+        "score": round(adjusted * 100, 1),
+        "parts": parts,
+        "penalties": penalties,
+        "nursing_safe_variants": [
+            "spot-the-trap card on the desk",
+            "timer or whiteboard question in background",
+            "two-answer safe-or-trap poll",
+            "background trap card viewers can name",
+        ],
+        "gate": bool(adjusted >= 0.45
+                     and parts["desired_comment"] > 0
+                     and parts["warm_keyword"] > 0
+                     and not any(penalties.values())
+                     and guardrail_ok(text)),
+        "fixes": fixes,
+        "claims_note": "14M-view claim unverified marketing; "
+                       "method only, never promise.",
+    }
+
+
+def _framework_check(text: str, lex: dict[str, tuple[str, ...]],
+                     fixes_map: dict[str, str], gate_parts: tuple[str, ...],
+                     claims_note: str,
+                     penalties_lex: dict[str, tuple[str, ...]] | None = None,
+                     ) -> dict[str, Any]:
+    low = text.lower()
+    parts = {k: round(_hits(low, w), 3) for k, w in lex.items()}
+    penalties = {k: round(_hits(low, w), 3)
+                 for k, w in (penalties_lex or {}).items()}
+    mean = sum(parts.values()) / len(parts)
+    adjusted = max(0.0, mean - 0.4 * sum(penalties.values()))
+    fixes = [fixes_map[k] for k in parts if parts[k] < 0.5]
+    fixes += [f"Remove {k.replace('_', ' ')}: honest claims only."
+              for k, v in penalties.items() if v]
+    return {
+        "score": round(adjusted * 100, 1),
+        "parts": parts,
+        "penalties": penalties,
+        "gate": bool(adjusted >= 0.45
+                     and all(parts[k] > 0 for k in gate_parts)
+                     and not any(penalties.values())
+                     and guardrail_ok(text)),
+        "fixes": fixes,
+        "claims_note": claims_note,
+    }
+
+
+def positioning_check(text: str) -> dict[str, Any]:
+    """Positioning/category checker (idea paraphrased, no book text).
+
+    Buyers judge a product against what they would otherwise use.
+    Name that alternative, the distinct attribute, the value it
+    creates, who fits best (and who does not), and the market
+    category that sets the right comparison.  Scores shape only.
+    """
+    return _framework_check(
+        text,
+        {"competitive_alternative": _POSITION_ALT,
+         "unique_attribute": _UNIQUE_ATTR,
+         "value_theme": _VALUE_THEME,
+         "best_fit_customer": _BEST_FIT,
+         "market_category": _MARKET_CAT},
+        {"competitive_alternative":
+         "Name the real alternative: status quo, manual way, rival.",
+         "unique_attribute":
+         "Name one distinct attribute only you credibly claim.",
+         "value_theme":
+         "Translate attribute into value: so you can, which means.",
+         "best_fit_customer":
+         "Name best-fit buyer and who it is not for.",
+         "market_category":
+         "Name the category frame that sets the comparison."},
+        ("competitive_alternative", "market_category"),
+        "Paraphrased positioning idea only; no book text copied.")
+
+
+def contagious_check(text: str) -> dict[str, Any]:
+    """Contagious-sharing checker (idea paraphrased, no book text).
+
+    Sharing rises when passing it on makes the sender look sharp,
+    daily life cues it, feeling runs high, use is visible, the
+    content helps practically, and a story carries it.  Emotion
+    here is honest feeling, never fear/shame bait.
+    """
+    result = _framework_check(
+        text,
+        {"social_currency": _SOCIAL_CURRENCY,
+         "trigger_cue": _TRIGGER_CUE,
+         "emotion": _EMOTION,
+         "public_visibility": _PUBLIC_VIS,
+         "practical_value": _PRACTICAL,
+         "story_carrier": _STORY_CARRIER},
+        {"social_currency":
+         "Give sender status: insider, first to know, look smart.",
+         "trigger_cue":
+         "Attach a daily cue: alarm, coffee, shift start, rounds.",
+         "emotion": "Add honest feeling: relief, awe, clicked.",
+         "public_visibility":
+         "Make use visible: badge, sticker, post your result.",
+         "practical_value":
+         "Add practical help worth saving: checklist, card, steps.",
+         "story_carrier":
+         "Carry it in a story viewers retell, not a feature list."},
+        ("social_currency", "practical_value"),
+        "Paraphrased sharing idea only; no book text copied.")
+    if _hits(text.lower(), _FEAR):
+        result["gate"] = False
+        result["fixes"].append("Fear/shame is not emotion credit.")
+    return result
+
+
+def predictable_pipeline_check(text: str) -> dict[str, Any]:
+    """Predictable-pipeline checker (idea paraphrased, no book text).
+
+    Revenue gets predictable when the right buyer is defined, lead
+    sources are mixed on purpose, qualification is honest, the
+    conversion math is explicit, and follow-up runs on a cadence
+    instead of hope.  No spam, no bought lists, no fake urgency.
+    """
+    return _framework_check(
+        text,
+        {"pipeline_icp": _PIPE_ICP,
+         "pipeline_source": _PIPE_SOURCE,
+         "pipeline_qualification": _PIPE_QUAL,
+         "pipeline_math": _PIPE_MATH,
+         "pipeline_cadence": _PIPE_CADENCE},
+        {"pipeline_icp": "Define ideal customer / best-fit account.",
+         "pipeline_source":
+         "Mix sources: inbound, referral, outbound, partner.",
+         "pipeline_qualification":
+         "Qualify and disqualify: pain, timeline, decision maker.",
+         "pipeline_math":
+         "Show pipeline math: conversion, coverage, forecast.",
+         "pipeline_cadence":
+         "Set follow-up cadence and a booked next step."},
+        ("pipeline_qualification", "pipeline_math"),
+        "Paraphrased pipeline idea only; no book text copied.")
+
+
+def offer_value_check(text: str) -> dict[str, Any]:
+    """Offer-value checker (idea paraphrased, no book text).
+
+    Value rises with a wanted outcome and believable proof, and
+    falls with time waited and effort spent: index =
+    (dream x likelihood) / (wait + effort), each scored 0..1 with
+    wait/effort inverted from fast-first-win and low-effort.
+    Guardrails: fake guarantee, fake scarcity and unverified hype
+    (income, viral, price-multiplier claims) fail the gate.
+    """
+    result = _framework_check(
+        text,
+        {"dream_outcome": _DREAM,
+         "likelihood_proof": _LIKELIHOOD,
+         "fast_first_win": _FAST_WIN,
+         "low_effort": _LOW_EFFORT},
+        {"dream_outcome": "Name the outcome buyer actually wants.",
+         "likelihood_proof":
+         "Make it believable: proof, receipts, worked example.",
+         "fast_first_win": "Shorten time to first win.",
+         "low_effort": "Cut effort: guided, one tap, done for you."},
+        ("dream_outcome", "likelihood_proof"),
+        "Paraphrased offer idea only; no fake guarantee/scarcity, "
+        "no unverified income/price claims.",
+        penalties_lex={"fake_guarantee": _FAKE_GUARANTEE,
+                       "fake_scarcity": _FAKE_SCARCITY,
+                       "hype_claim": _HYPE_CLAIM})
+    p = result["parts"]
+    wait = 1.1 - p["fast_first_win"]
+    effort = 1.1 - p["low_effort"]
+    result["value_equation_index"] = round(
+        (p["dream_outcome"] * p["likelihood_proof"])
+        / (wait + effort), 3)
+    return result
+
+
+def marketing_books_check(text: str) -> dict[str, Any]:
+    """All four book frameworks, paraphrased; claims unverified.
+
+    Also carries the reel's tool-price claim (a video model said to
+    be 2.5x cheaper on a named platform) as unverified: verify on
+    the primary pricing page before any spend; nothing spent here.
+    """
+    checks = {
+        "positioning": positioning_check(text),
+        "contagious": contagious_check(text),
+        "predictable_pipeline": predictable_pipeline_check(text),
+        "offer_value": offer_value_check(text),
+    }
+    return {
+        **checks,
+        "score": round(sum(c["score"] for c in checks.values())
+                       / len(checks), 1),
+        "gate": bool(all(c["gate"] for c in checks.values())),
+        "claims_note": "Book ideas paraphrased, no text copied; "
+                       "tool price-multiplier claim unverified, "
+                       "verify primary pricing before spending.",
+    }
+
+
+def sentence_rhythm_check(text: str) -> dict[str, Any]:
+    """Long-short sentence rhythm checker (Gin Lee/Kallaway, paraphrased).
+
+    Alternate long building sentences (>=12 words, mechanism) with
+    short inserts (<=5 words, land it).  Auto-suggestions name where
+    to insert a short line or split an overlong sentence.  Scores
+    script shape only; completion/retention overrule it.
+    """
+    r = sentence_rhythm(text)
+    return {**r, "gate": bool(r["gate"] and guardrail_ok(text))}
+
 
 
 _GUARDRAIL_WORDS = ("guaranteed pass", "buy now", "fail the exam",
@@ -743,9 +1445,26 @@ def generate_script(topic: Topic, hook: str, cta: str = "TRAP") -> dict[str, Any
          f"Comment {cta} and I'll send today's trap card. "
          "Brand account only, honest limits, AI draft teaching."),
     ]
+    # Tone + rhythm gate (McKeaveney ladder, paraphrased in
+    # tone_rhythm): score the planned delivery before recording.
+    full = " ".join(line for _, line in lines)
+    delivery = score_script(full, profile="ugc", target_seconds=60)
     return {
         "topic": topic.id, "title": topic.title, "cta_keyword": cta,
         "structure": [{"beat": b, "line": line} for b, line in lines],
+        "delivery": {
+            "tone_rhythm": {k: delivery[k] for k in
+                            ("score", "band", "band_label", "gate",
+                             "dimensions", "fixes",
+                             "estimated_seconds")},
+            "plan": delivery["delivery_plan"],
+            "direction": delivery_direction("ugc"),
+        },
+        "adley_eight": adley_eight_check(full),
+        "you_are_niche": you_are_niche_check(full),
+        "comment_design": comment_design_check(full),
+        "sentence_rhythm": sentence_rhythm_check(full),
+        "marketing_books": marketing_books_check(full),
         "labels": ["AI_DRAFT", "not RN-verified", "brand accounts only",
                    "no personal socials", "organic only"],
     }

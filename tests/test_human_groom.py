@@ -166,11 +166,14 @@ class TestEyelids(unittest.TestCase):
         parts = eyelid_parts(ANCHORS, LANDMARKS)
         self.assertEqual(
             [p.name for p in parts],
-            ["eyelid_upper_l", "eyelid_lower_l", "eyelid_upper_r", "eyelid_lower_r"],
+            ["supratarsal_crease_l", "eyelid_upper_l", "eyelid_lower_l",
+             "supratarsal_crease_r", "eyelid_upper_r", "eyelid_lower_r"],
         )
         for part in parts:
             self.assertEqual(part.material, "skin")
             _assert_closed_outward(self, part)
+            if part.name.startswith("supratarsal"):
+                continue
             # Shell sits proud of the eyeball, not inside it.
             eye_x = 0.0336 if part.name.endswith("_l") else -0.0336
             for x, y, z in part.mesh.vertices:

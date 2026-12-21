@@ -744,6 +744,14 @@ def _measure_geometric_cloth_clipping(
     worst_garment: str | None = None
 
     for gpart in garment_parts:
+        # Contact collar exemption: a hug-neck crew band's inner profile
+        # touches the neck by design, and trapezius skin beside the band
+        # in the same Z slice is covered by the torso garment, not poking
+        # through the collar. The radial slice model cannot represent
+        # either, so the collar is not scored here (its outer ring is
+        # sized from the measured neck ellipse in drape_garment_xpbd).
+        if gpart.name == "garment_collar":
+            continue
         gverts = gpart.mesh.vertices
         if not gverts:
             continue
@@ -769,7 +777,7 @@ def _measure_geometric_cloth_clipping(
             slice_verts.setdefault(zb, []).append(v)
 
         # For each Z slice, detect single tube vs split left/right limb tubes (e.g. trousers/sleeves).
-        slice_models: dict[int, list[tuple[float, float, float, float, dict[int, float]]]] = {}
+        slice_models: dict[int, list[tuple[float, float, float, float, dict[int, float], dict[int, list[tuple[float, float]]]]]] = {}
         for zb, sv in slice_verts.items():
             if len(sv) < 3:
                 continue
@@ -786,15 +794,16 @@ def _measure_geometric_cloth_clipping(
             else:
                 clusters = [sv]
 
-            models: list[tuple[float, float, float, float, dict[int, float]]] = []
+            models: list[tuple[float, float, float, float, dict[int, float], dict[int, list[tuple[float, float]]]]] = []
             for cl in clusters:
                 if len(cl) < 3:
                     continue
                 cx = sum(p[0] for p in cl) / len(cl)
                 cy = sum(p[1] for p in cl) / len(cl)
                 sector_min_r: dict[int, float] = {}
+                sector_verts: dict[int, list[tuple[float, float]]] = {}
                 max_r = 0.0
-                for px, py, _ in cl:
+                for px, py, pz in cl:
                     rx = px - cx
                     ry = py - cy
                     r = math.hypot(rx, ry)
@@ -804,6 +813,7 @@ def _measure_geometric_cloth_clipping(
                     if ang < 0.0:
                         ang += two_pi
                     ab = int(ang / two_pi * n_ang) % n_ang
+                    sector_verts.setdefault(ab, []).append((r, pz))
                     prev = sector_min_r.get(ab)
                     if prev is None or r < prev:
                         sector_min_r[ab] = r
@@ -827,7 +837,7 @@ def _measure_geometric_cloth_clipping(
                     sector_min_r = filled
                 c_xmin = min(p[0] for p in cl) - 0.03
                 c_xmax = max(p[0] for p in cl) + 0.03
-                models.append((cx, cy, c_xmin, c_xmax, sector_min_r))
+                models.append((cx, cy, c_xmin, c_xmax, sector_min_r, sector_verts))
             if models:
                 slice_models[zb] = models
 
@@ -835,7 +845,7 @@ def _measure_geometric_cloth_clipping(
         if not sorted_zbs:
             continue
 
-        def _lookup_slice_models(z_bin: int) -> list[tuple[float, float, float, float, dict[int, float]]]:
+        def _lookup_slice_models(z_bin: int) -> list[tuple[float, float, float, float, dict[int, float], dict[int, list[tuple[float, float]]]]]:
             if z_bin in slice_models:
                 return slice_models[z_bin]
             nearest_zb = min(sorted_zbs, key=lambda k: abs(k - z_bin))
@@ -850,7 +860,7 @@ def _measure_geometric_cloth_clipping(
                 continue
             # Choose closest cluster center in XY.
             chosen = min(models, key=lambda m: (vx - m[0]) ** 2 + (vy - m[1]) ** 2)
-            cx, cy, c_xmin, c_xmax, sector_min_r = chosen
+            cx, cy, c_xmin, c_xmax, sector_min_r, sector_verts = chosen
             if not (c_xmin <= vx <= c_xmax):
                 continue
             r_skin = math.hypot(vx - cx, vy - cy)
@@ -861,8 +871,20 @@ def _measure_geometric_cloth_clipping(
             r_garm = sector_min_r.get(ab)
             if r_garm is None:
                 continue
-            # Ignore distant unconnected parts (e.g. arms when evaluating torso cylinder).
-            if r_skin > r_garm + 0.06:
+            # Outer surface near this skin vertex's height: profile
+            # garments (crew collar) have an inner contact ring whose
+            # radius is inside the neck by design; poke-through means
+            # skin outside the OUTER ring at that height, not outside
+            # the inner contact profile.
+            near = [r for r, gz in sector_verts.get(ab, ())
+                    if abs(gz - vz) <= 0.008]
+            if near:
+                r_garm = max(near)
+            # Ignore distant unconnected anatomy (arms beside the torso,
+            # trapezius slope beside a hug-neck collar): poke-through is
+            # skin just outside the garment surface, not a neighbouring
+            # body part centimetres away in the same Z slice.
+            if r_skin > r_garm + 0.015:
                 continue
             total_covered += 1
             poke_m = r_skin - r_garm

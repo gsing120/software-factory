@@ -1,0 +1,20 @@
+[package]
+name = "rust-human"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Rust runtime for Blender-authored human GLB: skinning, morphs, lipsync, hair cards, cloth, SSS-approx; wgpu GPU path + CPU reference renderer"
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+wgpu = { version = "22", optional = true }
+pollster = { version = "0.3", optional = true }
+bytemuck = { version = "1", optional = true, features = ["derive"] }
+
+[profile.release]
+opt-level = 3

@@ -540,6 +540,7 @@ class PBRMaterial:
     alpha_mode: str = "OPAQUE"
     alpha_cutoff: float = 0.5
     uv_repeat: float = 1.0
+    bump_strength: float = 0.0
     textures: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -741,6 +742,23 @@ def skin_material(
     )
 
 
+def eyelid_material(
+    skin_hex: str = _DEFAULT_SKIN_HEX,
+    *,
+    name: str = "eyelid",
+) -> PBRMaterial:
+    """Eyelid skin: slightly darker/rougher than face skin so lid shells
+    do not render as pale domes over the globe."""
+    r, g, b = hex_to_srgb(skin_hex)
+    hex_d = srgb_to_hex(r * 0.90, g * 0.88, b * 0.88)
+    return PBRMaterial(
+        name=name, color_hex=hex_d,
+        base_color_linear=_hex_to_linear_rgba(hex_d),
+        roughness=0.62, metallic=0.0, ior=1.44, specular_factor=0.38,
+        subsurface_weight=0.45, subsurface_radius_mm=(0.8, 0.3, 0.2),
+    )
+
+
 def lip_material(
     skin_hex: str = _DEFAULT_SKIN_HEX,
     *,
@@ -752,19 +770,19 @@ def lip_material(
     lip_h = _clamp(chromo["hemoglobin"] + 0.19, _HEMOGLOBIN_BOUNDS[0], _HEMOGLOBIN_BOUNDS[1])
     lip_c = _clamp(chromo["carotenoid"] * 0.65, _CAROTENOID_BOUNDS[0], _CAROTENOID_BOUNDS[1])
     lr, lg, lb = chromophore_skin_rgb(lip_m, lip_h, lip_c)
-    lr, lg, lb = lr * 0.74, lg * 0.56, lb * 0.56  # vermilion is darker/redder than skin
+    lr, lg, lb = lr * 0.80, lg * 0.66, lb * 0.66  # vermilion darker than skin, not lipstick-red
     lip_hex = srgb_to_hex(lr, lg, lb)
     sss_hex = srgb_to_hex(_clamp(lr * 1.15 + 0.12), _clamp(lg * 0.38), _clamp(lb * 0.28))
     return PBRMaterial(
         name=name,
         color_hex=lip_hex,
         base_color_linear=_hex_to_linear_rgba(lip_hex),
-        roughness=0.28,
+        roughness=0.42,
         metallic=0.0,
         ior=1.42,
-        specular_factor=0.55,
-        clearcoat=0.35,
-        clearcoat_roughness=0.14,
+        specular_factor=0.45,
+        clearcoat=0.12,
+        clearcoat_roughness=0.25,
         subsurface_weight=0.72,
         subsurface_radius_mm=(1.1, 0.32, 0.20),
         subsurface_color=sss_hex,
@@ -777,16 +795,16 @@ def eye_sclera_material(
     textures: dict[str, str] | None = None,
 ) -> PBRMaterial:
     """Create an off-white ocular sclera material with tear-film clearcoat and subsurface scatter."""
-    sclera_hex = "#EAE4DC"
+    sclera_hex = "#E0D6C8"  # warm ivory; pure white reads cartoon (Neon/Helium)
     return PBRMaterial(
         name=name,
         color_hex=sclera_hex,
         base_color_linear=_hex_to_linear_rgba(sclera_hex),
-        roughness=0.14,
+        roughness=0.22,
         metallic=0.0,
         ior=1.40,
-        specular_factor=0.62,
-        clearcoat=0.60,
+        specular_factor=0.50,
+        clearcoat=0.35,
         clearcoat_roughness=0.06,
         subsurface_weight=0.35,
         subsurface_radius_mm=(0.8, 0.35, 0.28),
@@ -1178,6 +1196,51 @@ def _heightfield_to_normal_png(
     return encode_png_rgba(res, res, bytes(rgba))
 
 
+def _worley_pore_field(res: int, cells: int, seed: int) -> list[float]:
+    """Periodic Worley F1 pore-pit field in [0, 1] (1 at pore centre).
+
+    Adapted from the Gemini round-1 Carbon/Neon cellular-pore code:
+    deterministic integer hash per cell, 3x3 neighbourhood, cell indices
+    wrapped modulo ``cells`` so the baked tile remains seamless. Cell
+    points are precomputed once; the per-pixel loop is plain distance
+    checks (the bake has a 0.30 s budget at 256x256).
+    """
+    pts: list[list[tuple[float, float]]] = []
+    for cy in range(cells):
+        row_pts = []
+        for cx in range(cells):
+            h = (cx * 374761393 + cy * 668265263 + seed * 974634211) & 0xFFFFFFFF
+            h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+            row_pts.append(((h & 0xFFFF) / 65535.0,
+                            ((h >> 16) & 0xFFFF) / 65535.0))
+        pts.append(row_pts)
+    field = [0.0] * (res * res)
+    scale = cells / float(res)
+    sqrt = math.sqrt
+    for y in range(res):
+        fy = (y + 0.5) * scale
+        iy = int(fy)
+        rows = [(iy + dy, pts[(iy + dy) % cells]) for dy in (-1, 0, 1)]
+        base = y * res
+        for x in range(res):
+            fx = (x + 0.5) * scale
+            ix = int(fx)
+            best = 9.0
+            for cy_abs, row_pts in rows:
+                for dx in (-1, 0, 1):
+                    cx_abs = ix + dx
+                    ox, oy = row_pts[cx_abs % cells]
+                    ddx = fx - (cx_abs + ox)
+                    ddy = fy - (cy_abs + oy)
+                    d = ddx * ddx + ddy * ddy
+                    if d < best:
+                        best = d
+            pit = 1.0 - sqrt(best) * 2.35
+            if pit > 0.0:
+                field[base + x] = pit * pit
+    return field
+
+
 def bake_skin_texture_set(
     skin_hex: str,
     *,
@@ -1210,6 +1273,27 @@ def bake_skin_texture_set(
     low_n = _make_grid_noise_2d(res, 10, seed + 11, periodic=True)
     mid_n = _make_grid_noise_2d(res, 24, seed + 37, periodic=True)
     pore_n = _make_grid_noise_2d(res, min(64, max(16, res // 3)), seed + 97, periodic=True)
+    pore_cells = max(16, res // 3)
+    # Pore field at reduced resolution, nearest-upsampled: pores span
+    # several texels, and the 256 bake budget is 0.30 s.
+    half = max(32, res // 8) if res >= 256 else max(32, res // 2)
+    wa_half = _worley_pore_field(
+        half, max(8, round(pore_cells * half / res)), seed + 97)
+    wb_half = _worley_pore_field(
+        half, max(16, round(pore_cells * 2 * half / res)), seed + 131)
+    worley = [0.0] * (res * res)
+    for yy in range(res):
+        src = (yy * half // res) * half
+        dst = yy * res
+        if res % half == 0:
+            rep_n = res // half
+            worley[dst:dst + res] = [
+                wa_half[src + i] + 0.35 * wb_half[src + i]
+                for i in range(half) for _ in range(rep_n)]
+        else:
+            for xx in range(res):
+                si = src + (xx * half // res)
+                worley[dst + xx] = wa_half[si] + 0.35 * wb_half[si]
 
     n_pix = res * res
     opaque_alpha = b"\xff" * n_pix
@@ -1234,7 +1318,7 @@ def bake_skin_texture_set(
     base_r_255 = base_r * 255.0
     base_g_255 = base_g * 255.0
     base_b_255 = base_b * 255.0
-    ck_hb_coeff = 0.055 + 0.12 * hb_pos
+    ck_hb_coeff = 0.032 + 0.08 * hb_pos
     hb_const = hb_bias * 0.18
     rough_age = 0.45 + 0.05 * age_norm
     sss_age = 0.55 - 0.12 * age_norm
@@ -1271,26 +1355,28 @@ def bake_skin_texture_set(
             -(((v - 0.62) / 0.14) ** 2)
         )
         wrinkle_row = 0.18 * _sin(v * two_pi * 9.0) * wrinkle_band * age_norm
+        # Anatomical zones (Neon-Medium/Helium-Medium): forehead slightly
+        # warmer/shinier, jaw/neck cooler and less saturated.
+        forehead_zone = _exp(-(((v - 0.18) / 0.16) ** 2))
+        jaw_zone = _exp(-(((v - 0.82) / 0.14) ** 2))
 
         row = y * res
         end = row + res
         fk_shift = ((y + res // 3) % res) * res
 
-        for ln, mn, pn, fk_raw, tzx, ckx, wpx, wmx in zip(
+        for xi, (ln, mn, fk_raw, tzx, ckx, wpx, wmx) in enumerate(zip(
             low_n[row:end],
             mid_n[row:end],
-            pore_n[row:end],
             pore_n[fk_shift : fk_shift + res],
             tzone_x,
             cheek_x,
             wrinkle_phase_x,
             wrinkle_mod_x,
-        ):
+        )):
             tz = tzx * tzone_y
             ck = ckx * cheek_y
 
-            pore_pit = pn - 0.62
-            pore_depth = pore_pit * pore_pit * (2.6 + 1.8 * tz) if pore_pit > 0.0 else 0.0
+            pore_depth = worley[row + xi] * (0.16 + 0.14 * tz + 0.06 * ck)
 
             wrinkle = wrinkle_row * wmx
             h_a(0.55 + 0.08 * mn - pore_depth + 0.045 * (langer_base + wpx) * (0.5 + 0.5 * mn) - wrinkle)
@@ -1313,15 +1399,15 @@ def bake_skin_texture_set(
             if cavity > 0.28:
                 cavity = 0.28
 
-            ri = int(base_r_255 * (1.0 - m_var * 0.65 + hb_var * 0.42 - fk_dark * 0.72 - cavity * 0.40))
-            gi = int(base_g_255 * (1.0 - m_var * 0.90 - hb_var * 0.55 - fk_dark * 1.05 - cavity * 0.48))
-            bi = int(base_b_255 * (1.0 - m_var * 1.15 - hb_var * 0.38 - fk_dark * 1.25 - cavity * 0.55))
+            ri = int(base_r_255 * (1.0 - m_var * 0.65 + hb_var * 0.42 - fk_dark * 0.72 - cavity * 0.40 + 0.020 * forehead_zone - 0.012 * jaw_zone))
+            gi = int(base_g_255 * (1.0 - m_var * 0.90 - hb_var * 0.55 - fk_dark * 1.05 - cavity * 0.48 + 0.006 * forehead_zone - 0.004 * jaw_zone))
+            bi = int(base_b_255 * (1.0 - m_var * 1.15 - hb_var * 0.38 - fk_dark * 1.25 - cavity * 0.55 - 0.010 * forehead_zone + 0.014 * jaw_zone))
             alb_r_a(0 if ri < 0 else (255 if ri > 255 else ri))
             alb_g_a(0 if gi < 0 else (255 if gi > 255 else gi))
             alb_b_a(0 if bi < 0 else (255 if bi > 255 else bi))
 
             ao_i = int((1.0 - cavity * 0.85) * 255.0)
-            rough_i = int((rough_age - 0.10 * tz + 0.06 * ck + (mn - 0.5) * 0.06 + cavity * 0.12) * 255.0)
+            rough_i = int((rough_age - 0.10 * tz + 0.06 * ck - 0.05 * forehead_zone + 0.04 * jaw_zone + (mn - 0.5) * 0.06 + cavity * 0.12) * 255.0)
             orm_r_a(0 if ao_i < 0 else (255 if ao_i > 255 else ao_i))
             orm_g_a(40 if rough_i < 40 else (235 if rough_i > 235 else rough_i))
 
@@ -1344,7 +1430,7 @@ def bake_skin_texture_set(
 
     return {
         "skin_albedo": encode_png_rgba(res, res, bytes(albedo)),
-        "skin_normal": _heightfield_to_normal_png(height, res, strength=3.2, periodic=True),
+        "skin_normal": _heightfield_to_normal_png(height, res, strength=4.6, periodic=True),
         "skin_orm": encode_png_rgba(res, res, bytes(orm)),
         "skin_sss": encode_png_rgba(res, res, bytes(sss)),
     }
@@ -1406,15 +1492,15 @@ def bake_eye_texture_set(
     pupil_outer = pupil_r + edge_soft
     inv_pupil_band = 1.0 / (2.0 * edge_soft)
 
-    warm_r = _clamp(ir0 * 0.85 + 0.24)
-    warm_g = _clamp(ig0 * 0.82 + 0.14)
+    warm_r = _clamp(ir0 * 0.90 + 0.10)
+    warm_g = _clamp(ig0 * 0.88 + 0.05)
     warm_b = _clamp(ib0 * 0.65 + 0.04)
 
     limb_r = ir0 * 0.22
     limb_g = ig0 * 0.22
     limb_b = ib0 * 0.26
 
-    sclera_r, sclera_g, sclera_b = hex_to_srgb("#EAE4DC")
+    sclera_r, sclera_g, sclera_b = hex_to_srgb("#E0D6C8")
     sr_byte = int(sclera_r * 255.0)
     sg_byte = int(sclera_g * 255.0)
     sb_byte = int(sclera_b * 255.0)
@@ -1471,7 +1557,7 @@ def bake_eye_texture_set(
             if d_ridge < 0.0:
                 d_ridge = -d_ridge
             if d_ridge < 0.045:
-                ridge = (1.0 - d_ridge / 0.045) * 0.18
+                ridge = (1.0 - d_ridge / 0.045) * 0.07
                 rr += ridge * 0.95
                 gg += ridge * 0.80
                 bb += ridge * 0.55
@@ -1521,7 +1607,7 @@ def bake_eye_texture_set(
             iris_rgba[dst + 2] = 0 if bi < 0 else (255 if bi > 255 else bi)
             dst += 4
 
-    # Sclera texture: off-white #EAE4DC, faint peripheral capillaries, upper-lid shadow gradient.
+    # Sclera texture: warm ivory #E0D6C8, faint peripheral capillaries, upper-lid shadow gradient.
     vein_buf = [0.0] * n_pix
     vs = (seed * 1664525 + 1013904223) & 0xFFFFFFFF
     for v_idx in range(14):

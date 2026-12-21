@@ -54,7 +54,10 @@ class TestKnowledgeBase(unittest.TestCase):
         self.assertEqual(set(dimension_scores(f)),
                          {"psychological_mirror", "beginner_mind",
                           "barnum_identity", "adley_retention",
-                          "maslow_match", "wide_net"})
+                          "maslow_match", "wide_net", "adley_eight",
+                          "you_are_niche", "comment_design",
+                          "positioning", "contagious",
+                          "predictable_pipeline", "offer_value"})
         self.assertGreaterEqual(bible_score(f), 0.0)
 
 

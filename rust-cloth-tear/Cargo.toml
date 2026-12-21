@@ -1,0 +1,11 @@
+[package]
+name = "rust-cloth-tear"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room Verlet/XPBD cloth tearing and knit unravelling core (Rattle factory)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
