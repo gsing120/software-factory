@@ -23,7 +23,7 @@ import tokenize
 import tomllib
 from typing import Any
 
-from .config import ConfigError, nearest, typed_value
+from .config import ConfigError, TomlValue, nearest, typed_value
 from .ids import RuleId
 from .lifecycle import VOCAB
 from .models import GateResult
@@ -93,7 +93,7 @@ def _toml_str_array(values: Sequence[str]) -> str:
     return f"[\n{items},\n]"
 
 
-def _as_str_tuple(raw: Any, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+def _as_str_tuple(raw: TomlValue, default: tuple[str, ...] = ()) -> tuple[str, ...]:
     if raw is None:
         return default
     if isinstance(raw, str):
@@ -101,7 +101,7 @@ def _as_str_tuple(raw: Any, default: tuple[str, ...] = ()) -> tuple[str, ...]:
     return tuple(str(item) for item in raw)
 
 
-def _as_opt_int(raw: Any) -> int | None:
+def _as_opt_int(raw: TomlValue) -> int | None:
     if raw is None or raw == "":
         return None
     return int(raw)
@@ -717,7 +717,7 @@ def extract_comments(path_hint: str, source: str) -> list[tuple[int, str]]:
     return _extract_python_comments_fallback(source)
 
 
-def _merge_rule_override(base: BanRule, raw: dict[str, Any]) -> BanRule:
+def _merge_rule_override(base: BanRule, raw: dict[str, TomlValue]) -> BanRule:
     merged = base.to_dict()
     for key, value in raw.items():
         merged[key] = value
@@ -733,7 +733,7 @@ _RULE_LISTS = ("file_globs", "patterns", "banned_calls", "allow_prefixes")
 _RULE_COUNTS = ("max_count", "initial_count")
 
 
-def _check_rule_entry(entry: object) -> dict[str, Any]:
+def _check_rule_entry(entry: TomlValue) -> dict[str, TomlValue]:
     if not isinstance(entry, dict) or not entry.get("id"):
         raise ConfigError("rules", "id", "is missing: every [[rules]] entry needs an id")
     name = f"rule {entry['id']}"
@@ -753,7 +753,7 @@ def _check_rule_entry(entry: object) -> dict[str, Any]:
     return entry
 
 
-def parse_rules_toml(text: str) -> list[dict[str, Any]]:
+def parse_rules_toml(text: str) -> list[dict[str, TomlValue]]:
     """Validate the ``[[rules]]`` entries of a rules file. A typo never drops a rule quietly."""
     try:
         data = tomllib.loads(text)
@@ -774,20 +774,14 @@ def _load_rules_toml_only(rules_path: Path) -> list[dict[str, Any]]:
     return parse_rules_toml(rules_path.read_text(encoding="utf-8"))
 
 
-def load_ban_rules(
-    repo_root: Path,
-    packs: Sequence[str] = DEFAULT_PACKS,
-    rules_file: str = ".factory/rules.toml",
-) -> list[BanRule]:
-    """Load built-in pack rules merged with repo overrides from ``.factory/rules.toml``."""
+def _merge_packs(entries: Sequence[dict[str, TomlValue]], packs: Sequence[str]) -> list[BanRule]:
     by_id: dict[str, BanRule] = {}
     for pack_name in packs:
         for rule in BUILTIN_PACKS.get(pack_name, ()):
             by_id[rule.id] = rule
 
     all_builtins = _builtin_rule_map()
-    rules_path = Path(rules_file) if Path(rules_file).is_absolute() else Path(repo_root) / rules_file
-    for raw in _load_rules_toml_only(rules_path):
+    for raw in entries:
         rule_id = str(raw["id"])
         base = by_id.get(rule_id) or all_builtins.get(rule_id)
         if base is not None:
@@ -796,6 +790,21 @@ def load_ban_rules(
             by_id[rule_id] = BanRule.from_dict(raw)
 
     return list(by_id.values())
+
+
+def rules_from_text(text: str, packs: Sequence[str] = DEFAULT_PACKS) -> list[BanRule]:
+    """The same merge as ``load_ban_rules`` for rules held in memory, e.g. from a base commit."""
+    return _merge_packs(parse_rules_toml(text), packs)
+
+
+def load_ban_rules(
+    repo_root: Path,
+    packs: Sequence[str] = DEFAULT_PACKS,
+    rules_file: str = ".factory/rules.toml",
+) -> list[BanRule]:
+    """Load built-in pack rules merged with repo overrides from ``.factory/rules.toml``."""
+    rules_path = Path(rules_file) if Path(rules_file).is_absolute() else Path(repo_root) / rules_file
+    return _merge_packs(_load_rules_toml_only(rules_path), packs)
 
 
 def save_rules_file(path: Path, rules: Sequence[BanRule]) -> Path:

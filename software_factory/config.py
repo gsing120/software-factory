@@ -7,17 +7,26 @@ import os
 import tomllib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
+from datetime import date, datetime, time
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeAlias, TypeVar
+
+# Everything a TOML document can hold.
+TomlValue: TypeAlias = "str | int | float | bool | datetime | date | time | list[TomlValue] | dict[str, TomlValue]"
+FieldValue: TypeAlias = "str | int | float | bool | tuple[str, ...]"
 
 
 class ConfigError(ValueError):
     """A policy file that cannot be trusted as written."""
 
-    def __init__(self, table: str, key: str, hint: str) -> None:
-        self.table, self.key, self.hint = table, key, hint
-        where = " ".join(part for part in (f"[{table}]" if table else "", key) if part)
+    def __init__(self, table: str, setting: str, hint: str) -> None:
+        self.table, self.setting, self.hint = table, setting, hint
+        where = " ".join(part for part in (f"[{table}]" if table else "", setting) if part)
         super().__init__(f"{where} {hint}".strip())
+
+    @property
+    def key(self) -> str:
+        return self.setting
 
 
 def nearest(name: str, known: Iterable[str]) -> str:
@@ -36,14 +45,14 @@ _KINDS: dict[str, tuple[type | tuple[type, ...], str]] = {
 }
 
 
-def typed_value(table: str, key: str, value: object, annotation: str) -> object:
+def typed_value(table: str, setting: str, value: TomlValue, annotation: str) -> FieldValue:
     """Check a TOML value against a field annotation. Nothing is coerced between kinds."""
     kind, label = _KINDS[annotation]
     good = isinstance(value, kind) and (annotation == "bool" or not isinstance(value, bool))
     if good and annotation == "tuple[str, ...]":
         good = all(isinstance(item, str) for item in value)
     if not good:
-        raise ConfigError(table, key, f"must be {label}, got {type(value).__name__}")
+        raise ConfigError(table, setting, f"must be {label}, got {type(value).__name__}")
     if annotation == "float":
         return float(value)
     return tuple(value) if annotation == "tuple[str, ...]" else value
@@ -374,13 +383,13 @@ def _schema(cls: type, *, skip: tuple[str, ...] = ()) -> dict[str, str]:
 
 
 def _read_table(
-    table: str, data: object, homes: Mapping[str, Mapping[str, str]], strict: bool,
+    table: str, data: TomlValue, homes: Mapping[str, Mapping[str, str]], strict: bool,
     schema: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
+) -> dict[str, FieldValue]:
     known = homes[table] if schema is None else schema
     if not isinstance(data, dict):
         raise ConfigError(table, "", "must be a table")
-    out: dict[str, Any] = {}
+    out: dict[str, FieldValue] = {}
     for key, value in data.items():
         if key in known:
             out[key] = typed_value(table, key, value, known[key])
@@ -392,7 +401,10 @@ def _read_table(
     return out
 
 
-def _env_number(environ: Mapping[str, str], name: str, cast: Callable[[str], int] | Callable[[str], float]) -> Any:
+_Number = TypeVar("_Number", int, float)
+
+
+def _env_number(environ: Mapping[str, str], name: str, cast: Callable[[str], _Number]) -> _Number:
     try:
         return cast(environ[name])
     except ValueError:

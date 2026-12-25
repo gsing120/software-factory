@@ -36,3 +36,38 @@ software-factory = "software_factory.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["software_factory*"]
+
+[tool.setuptools.package-data]
+software_factory = ["py.typed"]
+
+# Settings for checkers you may already have. The factory installs none of them.
+[tool.mypy]
+python_version = "3.11"
+files = ["software_factory"]
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = [
+    "software_factory.findings",
+    "software_factory.policy",
+    "software_factory.lifecycle",
+    "software_factory.ids",
+    "software_factory.check",
+    "software_factory.ratchets",
+    "software_factory.memory_audit",
+    "software_factory.improve",
+    "software_factory.vk_icd",
+    "software_factory._vk_probe_child",
+    "software_factory.browse_engine",
+]
+strict = true
+
+[tool.pyright]
+pythonVersion = "3.11"
+include = ["software_factory"]
+typeCheckingMode = "standard"
+strict = ["software_factory/findings.py", "software_factory/policy.py", "software_factory/lifecycle.py", "software_factory/ids.py", "software_factory/check.py", "software_factory/ratchets.py", "software_factory/memory_audit.py", "software_factory/improve.py", "software_factory/vk_icd.py", "software_factory/_vk_probe_child.py", "software_factory/browse_engine.py"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120

@@ -171,7 +171,7 @@ class ReviewFinding:
         )
 
 
-def _review_decision(raw: object) -> ReviewDecision:
+def _review_decision(raw: str | None) -> ReviewDecision:
     """Anything a reviewer says that is not a known decision asks for changes."""
     try:
         return parse_state(ReviewDecision, raw)

@@ -13,8 +13,8 @@ max_helium_attempts = 2
 max_parallel = 2
 
 [gates]
-lint_cmd = ""
-typecheck_cmd = ""
+lint_cmd = "python3 -m software_factory check lint"
+typecheck_cmd = "python3 -m software_factory check types"
 test_cmd = "python3 -m unittest discover -s tests -v"
 ban_guard = true
 ban_packs = ["agent-hygiene", "python-stdlib", "ts-react"]
@@ -74,3 +74,13 @@ max_prompt_tokens = 6000
 input_cost_per_1m = 0.10
 output_cost_per_1m = 0.40
 cache_read_cost_per_1m = 0.025
+
+[check]
+typecheck = "auto"
+full_timeout_s = 1800
+strict = false
+
+[memory]
+sources = ["AGENTS.md", "SKILL.md", "CONTRIBUTING.md", "contracts/rattle-check.md"]
+require_registration = true
+judgment_cap_bps = 3000

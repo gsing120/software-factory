@@ -76,6 +76,30 @@ class FailureCategory(StrEnum):
     UNKNOWN = "unknown"
 
 
+class EntryStatus(StrEnum):
+    """How a person filed a written rule in ``.factory/memory.toml``."""
+
+    CHECK = "check"
+    JUDGMENT = "judgment"
+    CONTRADICTED = "contradicted"
+
+
+class RuleState(StrEnum):
+    """What ``sf memory audit`` found for a rule or one of its references."""
+
+    PROBED = "probed"
+    LINKED = "linked"
+    UNWIRED = "unwired"
+    PROSE = "prose"
+    JUDGMENT = "judgment"
+    CONTRADICTED = "contradicted"
+    UNREGISTERED = "unregistered"
+    ORPHAN = "orphan"
+    BROKEN = "broken"
+    HOLLOW = "hollow"
+    TIMEOUT = "timeout"
+
+
 class IllegalTransition(ValueError):
     """A state change that the lifecycle table does not allow."""
 
@@ -129,7 +153,7 @@ def advance(current: _S, new: _S) -> _S:
     raise IllegalTransition(f"{kind.__name__} {str(current)!r} cannot move to {str(new)!r}; legal moves: {names}")
 
 
-def parse_state(enum_cls: type[_S], raw: object, *, legacy: Mapping[str, str] | None = None) -> _S:
+def parse_state(enum_cls: type[_S], raw: str, *, legacy: Mapping[str, str] | None = None) -> _S:
     """Turn stored text into a member; unknown words raise instead of comparing False."""
     if isinstance(raw, enum_cls):
         return raw

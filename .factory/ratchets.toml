@@ -1,0 +1,46 @@
+# Counts that may only get better. Lower with: sf check --tighten --allow-policy-change
+schema = "sf-ratchets/1"
+
+[metrics.core_unannotated_functions]
+direction = "down"
+value = 1
+
+[metrics.core_weak_params]
+direction = "down"
+value = 123
+
+[metrics.core_any_nodes]
+direction = "down"
+value = 284
+
+[metrics.core_silent_except]
+direction = "down"
+value = 10
+
+[metrics.core_type_ignore]
+direction = "down"
+value = 0
+
+[metrics.core_raw_id_params]
+direction = "down"
+value = 99
+
+[metrics.core_raw_secret_params]
+direction = "down"
+value = 19
+
+[metrics.core_hmac_reveal_sites]
+direction = "down"
+value = 1
+
+[metrics.memory_prose_only]
+direction = "down"
+value = 2
+
+[metrics.memory_determinism_bps]
+direction = "up"
+value = 5285
+
+[metrics.full_tests_ran]
+direction = "up"
+value = 1502

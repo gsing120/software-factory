@@ -1,0 +1,418 @@
+# Which check enforces which written rule. A policy file: change it with --allow-policy-change.
+schema = "sf-memory/1"
+
+[[rule]]
+id = "run-tests"
+source = "AGENTS.md"
+text = "run tests: python3 -m unittest discover -s tests -v"
+text_sha = "263a85114086349c"
+status = "check"
+evidence = ["check:tests"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "zero-dep"
+source = "AGENTS.md"
+text = "python 3.11+ standard library only (zero third-party runtime dependencies)."
+text_sha = "58d298e8937e23ec"
+status = "check"
+evidence = ["ban:PY-ZERO-DEP-IMPORT"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "deep-modules"
+source = "AGENTS.md"
+text = "keep modules deep and cohesive under software_factory/:"
+text_sha = "6889414017a986ff"
+status = "judgment"
+evidence = []
+reason = "Depth and cohesion are design taste; a size limit would be passed by a worse design."
+review_by = "2027-06-13"
+
+[[rule]]
+id = "lane-map"
+source = "AGENTS.md"
+text = "domain lanes: fastlane.py (rattle fastlane perf harness), mesh.py (rattle mesh 3d lane; sculta is gpl external only), learning.py (correction-to-check graduation + human steering feedback), recall.py (in-process semantic search; moss is hosted external only), decay.py (caudal attention-decay context-pollution brake wired into recall + context budgeter), sandbox.py (kiri-style fast isolated execution lane with worktree, rlimits, fs/network effects contract & receipts), anything.py (rust-anything behavior recording, contract extraction & differential piece-by-piece migration), loops.py (loop forge maker-checker verification loops, failure packets, hash-chained receipts & heal lessons), trace.py (correlated observability)."
+text_sha = "9c62734bbaa7af01"
+status = "judgment"
+evidence = []
+reason = "A map of the lanes carrying licence boundaries (GPL and hosted engines stay external); intent, not a pattern."
+review_by = "2027-06-13"
+
+[[rule]]
+id = "routing-defaults"
+source = "AGENTS.md"
+text = "model routing defaults: neon (gemini-4-neon-high) orchestrates and performs routine cold reviews; helium (gemini-helium-medium -> gemini-helium-high) codes routine work orders; carbon (gemini-4-carbon-high) handles hard work orders and escalations."
+text_sha = "21397c7a32df1b79"
+status = "check"
+evidence = ["test:tests/test_config_router.py::ConfigAndRouterTests::test_default_model_ids"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "cold-review"
+source = "AGENTS.md"
+text = "never pass coder reasoning traces into pack_cold_review_prompt (proof-first, strictly isolated)."
+text_sha = "09243d36026008c7"
+status = "check"
+evidence = ["test:tests/test_rule_evidence.py::RuleEvidenceTests::test_reviewer_prompt_never_holds_coder_output"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "coder-env"
+source = "AGENTS.md"
+text = "never leak write/cloud secrets into coder subprocess environments (sanitized_env)."
+text_sha = "14a4e7edfc045275"
+status = "check"
+evidence = ["test:tests/test_worktree_gates.py::WorktreeAndGatesTests::test_rule_of_two_env_sanitization"]
+reason = ""
+review_by = ""
+
+[[rule.probe]]
+evidence = "test:tests/test_worktree_gates.py::WorktreeAndGatesTests::test_rule_of_two_env_sanitization"
+file = "software_factory/worktree.py"
+find = "if upper in SECRET_ENV_EXACT:\n            continue"
+replace = "if upper in SECRET_ENV_EXACT and not upper:\n            continue"
+
+[[rule]]
+id = "sealed-holdout"
+source = "AGENTS.md"
+text = "never modify sealed holdout files from a coder run; integrity hashing must reject tampering."
+text_sha = "704b593d1b0436ff"
+status = "check"
+evidence = ["test:tests/test_engine_e2e.py::EngineE2ETests::test_holdout_tamper_stops_order"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "no-weakening"
+source = "AGENTS.md"
+text = "never weaken contracts, remove assertions, add skips, or lower thresholds to pass gates."
+text_sha = "ca93a91b73bf5795"
+status = "check"
+evidence = ["check:weakening"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "no-home-or-keys"
+source = "AGENTS.md"
+text = "never hardcode user-specific home paths or api keys."
+text_sha = "575d16b521da642b"
+status = "check"
+evidence = ["ban:AGENT-HARDCODED-HOME", "check:secrets"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "dod-check-full"
+source = "AGENTS.md"
+text = "python3 -m software_factory check --full exits 0."
+text_sha = "be68a03d83e533bb"
+status = "check"
+evidence = ["check:tests"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "dod-bench"
+source = "AGENTS.md"
+text = "bench must not regress from docs/bench.md (target 100%; it joins check once bench --only exists)."
+text_sha = "81488461ee9e3c69"
+status = "check"
+evidence = ["unwired:bench"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "brake-map"
+source = "AGENTS.md"
+text = "verification & environment brakes: bans.py (diff-scoped ban guard & monotonic ratchets in .factory/rules.toml), proof.py (receipt v2.0 proof bundles, proof.md, anti-cheat validation), ecosystem.py (optional-first rattle-kit review delegation + stdlib fallback), bench.py (factorybench), spine.py, mcp_server.py, blueprints.py."
+text_sha = "fe641412d6fcc750"
+status = "check"
+evidence = []
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "dod-demo"
+source = "AGENTS.md"
+text = "python3 -m software_factory demo exits 0 and verifies signed v2.0 receipts + proofs."
+text_sha = "62ee724e36b0d96e"
+status = "check"
+evidence = ["test:tests/test_cli_doctor.py::CliAndDoctorTests::test_demo_end_to_end"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "no-artifacts"
+source = "AGENTS.md"
+text = "no secrets, temp directories, or .factory/worktrees/ artifacts are committed."
+text_sha = "a826b5130fab562c"
+status = "check"
+evidence = ["test:tests/test_rule_evidence.py::RuleEvidenceTests::test_no_worktree_or_temp_artifacts_are_tracked"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "skill-no-weakening"
+source = "SKILL.md"
+text = "never weaken a contract to make a check pass."
+text_sha = "c5cc422db6569e4b"
+status = "check"
+evidence = ["check:weakening"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "skill-recall-first"
+source = "SKILL.md"
+text = "before editing: sf recall query \"<what you are about to change>\" --repo . semantic search over contracts, docs, lessons and code, median under 10 ms. read the governing contract it returns before writing code."
+text_sha = "e13448b73616dbd4"
+status = "judgment"
+evidence = []
+reason = "A habit of attention before editing; the gates catch the result one attempt later."
+review_by = "2027-06-13"
+
+[[rule]]
+id = "skill-human-steering"
+source = "SKILL.md"
+text = "before retrying a failure: sf heal report --repo . auth, tamper and contract failures go to human steering. never retry them, never escalate them to a bigger model."
+text_sha = "5e3336e418d7856e"
+status = "check"
+evidence = ["test:tests/test_learning.py::LearningTests::test_taxonomy_safe_vs_human"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "skill-fastlane"
+source = "SKILL.md"
+text = "performance: sf fast scan --repo . ranks hotspot hypotheses across 12+ languages. confirm with sf fast verify a/b benchmark: a win needs identical output and a gain clear of noise."
+text_sha = "924b1c564a1232a5"
+status = "check"
+evidence = ["test:tests/test_fastlane.py::FastlaneTests::test_benchmark_rejects_different_output"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "skill-mesh-export"
+source = "SKILL.md"
+text = "3d: sf model eval \"box(4,2,0.4) | bevel(0.08)\" --out part.stl export happens only on a watertight contract win. csg booleans route to the external sculta engine, never faked."
+text_sha = "e5b697ef2b934a09"
+status = "check"
+evidence = ["test:tests/test_rule_evidence.py::RuleEvidenceTests::test_model_eval_never_exports_a_rejected_mesh"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "skill-contracts"
+source = "SKILL.md"
+text = "contracts are law. if a check fails, fix the code, not the clause."
+text_sha = "2a5d7c3707eb8b45"
+status = "check"
+evidence = ["check:contracts"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "skill-speedup"
+source = "SKILL.md"
+text = "a speedup claim needs identical output, measured, never asserted."
+text_sha = "7599fdae8f2a13c1"
+status = "check"
+evidence = ["test:tests/test_fastlane.py::FastlaneTests::test_benchmark_win_requires_identical_output"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "skill-watertight"
+source = "SKILL.md"
+text = "a mesh claim needs watertight manifold edges and positive volume."
+text_sha = "ac1ee2c8335205a6"
+status = "check"
+evidence = ["test:tests/test_mesh.py::MeshTests::test_inverted_mesh_rejected_and_orient_outward_recovers"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "skill-promotion"
+source = "SKILL.md"
+text = "recurring lessons promote to company rules every loop reads."
+text_sha = "54a54f07d7bfabc6"
+status = "check"
+evidence = ["test:tests/test_learning.py::LearningTests::test_promote_and_steering_queue"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "contrib-zero-dep"
+source = "CONTRIBUTING.md"
+text = "zero runtime dependencies: everything runs on python 3.11+ standard library and git."
+text_sha = "a02b70e8e566269c"
+status = "check"
+evidence = ["ban:PY-ZERO-DEP-IMPORT"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "contrib-brakes"
+source = "CONTRIBUTING.md"
+text = "deterministic brakes decide; llms advise: gates, holdout integrity hashes, dag validation, and signed receipts are strictly deterministic code."
+text_sha = "f2b7553b23880cf6"
+status = "judgment"
+evidence = []
+reason = "A design principle; its instances are checks, the principle is how to choose them."
+review_by = "2027-06-13"
+
+[[rule]]
+id = "contrib-cold-review"
+source = "CONTRIBUTING.md"
+text = "cold review isolation: reviewer prompts must never receive coder logs or reasoning traces."
+text_sha = "38a14d7ea3645e06"
+status = "check"
+evidence = ["test:tests/test_rule_evidence.py::RuleEvidenceTests::test_reviewer_prompt_never_holds_coder_output"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "contrib-token"
+source = "CONTRIBUTING.md"
+text = "token efficiency: keep prompts scoped and diff-compressed on retries."
+text_sha = "b0d30508c776c2b9"
+status = "check"
+evidence = ["test:tests/test_context_budget.py::ContextBudgetTests::test_diff_only_retry_compression_is_smaller"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "contrib-no-home"
+source = "CONTRIBUTING.md"
+text = "no hardcoded personal paths or secrets: keep everything portable and ci-ready."
+text_sha = "162e1d99f50b6a99"
+status = "check"
+evidence = ["ban:AGENT-HARDCODED-HOME", "check:secrets"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "contrib-focus"
+source = "CONTRIBUTING.md"
+text = "keep changes focused and accompanied by unittest coverage."
+text_sha = "35b17e8a528c87eb"
+status = "judgment"
+evidence = []
+reason = "Scope is checkable against a work order, but whether a change is required is a judgment."
+review_by = "2027-06-13"
+
+[[rule]]
+id = "contrib-suite"
+source = "CONTRIBUTING.md"
+text = "run the full test suite before opening a pr."
+text_sha = "eb63bf2bfa2388dc"
+status = "check"
+evidence = ["gate:test"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "contrib-docs"
+source = "CONTRIBUTING.md"
+text = "add concise docs when introducing a new config field, cli subcommand, or routing rule."
+text_sha = "30aaf893abfa0dbd"
+status = "judgment"
+evidence = []
+reason = "Whether a new doc is needed and concise is taste."
+review_by = "2027-06-13"
+
+[[rule]]
+id = "check-effects"
+source = "contracts/rattle-check.md"
+text = "effects: the check reads files and runs local git; the lint leaf starts no other program."
+text_sha = "16faa121afdccfbc"
+status = "check"
+evidence = ["test:tests/test_check.py::RunCheckTests::test_leaf_lint_runs_no_subprocess"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "check-base-required"
+source = "contracts/rattle-check.md"
+text = "a commit exists to read policy from, given with --base or found as the merge base."
+text_sha = "551bbdd9073827c5"
+status = "check"
+evidence = ["test:tests/test_check.py::RunCheckTests::test_missing_base_is_error_exit_1"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "check-win"
+source = "contracts/rattle-check.md"
+text = "the verdict is win only when every required check ran and passed."
+text_sha = "ab974723904997cb"
+status = "check"
+evidence = ["test:tests/test_findings.py::VerdictTests::test_verdict_truth_table"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "check-skip"
+source = "contracts/rattle-check.md"
+text = "a required check that was skipped makes the run incomplete at best, never a win."
+text_sha = "6a4f69bdd64dd369"
+status = "check"
+evidence = ["test:tests/test_check.py::RunCheckTests::test_skip_never_wins"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "check-exit-codes"
+source = "contracts/rattle-check.md"
+text = "exit codes are 0 for win, 1 for rejected and 3 for incomplete."
+text_sha = "775d0ebf46f81178"
+status = "check"
+evidence = ["test:tests/test_findings.py::VerdictTests::test_exit_codes_are_0_1_3"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "check-crash"
+source = "contracts/rattle-check.md"
+text = "a checker that raises is reported as an error with exit 4, and the other checks still run."
+text_sha = "a7ac266575986fdb"
+status = "check"
+evidence = ["test:tests/test_check.py::RunCheckTests::test_checker_crash_is_exit_4"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "check-base-policy"
+source = "contracts/rattle-check.md"
+text = "policy is judged from the base commit, so an edit in the working tree cannot relax it."
+text_sha = "d736e6f33e5d1077"
+status = "check"
+evidence = ["test:tests/test_check.py::RunCheckTests::test_policy_edit_in_worktree_is_judged_by_base"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "check-no-base"
+source = "contracts/rattle-check.md"
+text = "with no base commit the run is one error result and exit 1."
+text_sha = "a1c05d5e7f74470d"
+status = "check"
+evidence = ["test:tests/test_check.py::RunCheckTests::test_missing_base_is_error_exit_1"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "check-recursion"
+source = "contracts/rattle-check.md"
+text = "a composite check started by a composite check exits 4."
+text_sha = "b0a95d7b431c0cc3"
+status = "check"
+evidence = ["test:tests/test_check.py::RunCheckTests::test_recursion_refused"]
+reason = ""
+review_by = ""

@@ -119,6 +119,22 @@ sf status --repo /path/to/repo
 sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 ```
 
+## Codebase as memory
+
+An agent starts every session with an empty head, so a correction that lives only
+in prose is easy to lose. Here each written rule is registered against the ban
+rule, type, test or policy that enforces it, and the link is resolved again on
+every run.
+
+```bash
+sf check            # every deterministic check at once, one verdict
+sf memory audit     # which written rules does a machine enforce, proven now
+```
+
+A check that did not run is never a win, and policy files are judged from the
+base commit, so a change cannot loosen the rule that judges it. Details and
+limits: [docs/CODEBASE-AS-MEMORY.md](docs/CODEBASE-AS-MEMORY.md).
+
 ## CLI Commands
 
 | Command | Purpose |
@@ -138,7 +154,9 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 | `sf sandbox run\|demo\|doctor\|plan` | Rattle Sandbox: fast isolated worktree execution with resource limits, FS/network effects contract & receipts |
 | `sf anything record\|contract\|verify\|demo\|plan` | Rattle Anything: behavior trace recording, contract extraction & differential piece-by-piece migration |
 | `sf loops run\|demo\|verify\|plan` | Rattle Loops: maker-checker verification loops with failure packets, hash-chained receipts & heal lessons |
-| `sf doctor` | Score repository readiness 0–100 (plus optional `spine_score`) with actionable fixes |
+| `sf doctor` | Score repository readiness and determinism 0–100 (plus optional `spine_score`) with actionable fixes |
+| `sf check [lint\|types]` | Every deterministic check at once, all findings, one verdict (`--full` adds tests and probes) |
+| `sf memory audit\|suggest\|render\|link` | Which written rules a machine enforces, proven on every run |
 | `sf models` | Print routing table (`--preset antigravity\|hybrid-claude\|claude`) |
 | `sf plan <spec.md>` | Decompose a spec into a validated DAG (`--offline` uses deterministic markdown parser) |
 | `sf run` | Execute the autonomous DAG (`--resume`, `--mode light\|dark`, `--transactional`, `--runner agy\|cmd\|mock`) |
@@ -160,6 +178,7 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 - [Skills Catalog (Installed & Rejected)](docs/SKILLS-CATALOG.md)
 - [Architecture & Token Economics](docs/ARCHITECTURE.md)
 - [Ban Guard, Ecosystem Gates & Proof Bundles](docs/BANS-AND-PROOFS.md)
+- [Codebase as Memory](docs/CODEBASE-AS-MEMORY.md)
 - [FactoryBench Published Numbers](docs/BENCH.md)
 - [Rattle Fastlane](docs/FASTLANE-RATTLE.md) · [Rattle Mesh](docs/MESH-RATTLE.md) · [Self-Healing Factory](docs/SELF-HEALING.md) · [Rattle Recall](docs/RECALL-RATTLE.md) · [Rattle Trace](docs/TRACE-RATTLE.md)
 - [Contributing](CONTRIBUTING.md)

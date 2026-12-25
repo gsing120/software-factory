@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .bans import load_ban_rules, self_test_rules
-from .config import FactoryConfig
+from .bans import load_ban_rules, parse_rules_toml, self_test_rules
+from .config import FactoryConfig, parse_factory_toml
 from .runners import resolve_agy_bin
 from .spine import audit_spine, has_icm_spine
 
@@ -42,6 +44,7 @@ class DoctorReport:
     checks: list[CheckResult] = field(default_factory=list)
     spine_score: int | None = None
     spine_audit: dict[str, Any] | None = None
+    determinism: DeterminismReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -53,7 +56,142 @@ class DoctorReport:
         if self.spine_score is not None:
             data["spine_score"] = self.spine_score
             data["spine_audit"] = self.spine_audit
+        if self.determinism is not None:
+            data["determinism"] = self.determinism.to_dict()
         return data
+
+
+@dataclass(frozen=True, slots=True)
+class DeterminismReport:
+    """How much of this repository's rules a machine decides, scored separately from readiness."""
+
+    score: int
+    max_score: int
+    checks: tuple[CheckResult, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"score": self.score, "max_score": self.max_score, "checks": [c.to_dict() for c in self.checks]}
+
+
+_CHECKERS = frozenset({
+    "ruff", "flake8", "pylint", "mypy", "pyright", "basedpyright", "pytype", "pyre", "eslint", "biome", "tsc",
+    "golangci-lint", "shellcheck",
+})
+
+
+def _is_checker(words: list[str]) -> bool:
+    head = Path(words[0]).name
+    if head in ("python", "python3") and "-m" in words:
+        rest = words[words.index("-m") + 1:]
+        if rest[:2] == ["software_factory", "check"]:
+            return True
+        return bool(rest) and rest[0] in _CHECKERS
+    if head == "sf":
+        return words[1:2] == ["check"]
+    if head == "npx":
+        return bool(words[1:]) and words[1] in _CHECKERS
+    if head == "cargo":
+        return words[1:2] in (["clippy"], ["check"])
+    if head == "go":
+        return words[1:2] == ["vet"]
+    return head in _CHECKERS
+
+
+def gate_is_a_checker(command: str) -> bool:
+    """A lint or type gate counts only if every part of it can actually fail on bad code."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if not words or any(w in ("||", ";", "|") or w.endswith(";") for w in words):
+        return False
+    parts: list[list[str]] = [[]]
+    for word in words:
+        if word == "&&":
+            parts.append([])
+        else:
+            parts[-1].append(word)
+    return all(part and _is_checker(part) for part in parts)
+
+
+def _det(name: str, points: int, maximum: int, detail: str, fix: str) -> CheckResult:
+    return CheckResult(name, points == maximum, points, maximum, detail, "" if points == maximum else fix)
+
+
+def _policy_problems(root: Path, config: FactoryConfig) -> list[str]:
+    from .memory_audit import MEMORY_FILE, parse_memory_toml
+    from .ratchets import RATCHETS_FILE, parse_baselines
+
+    problems: list[str] = []
+    for name, parse in (("factory.toml", parse_factory_toml), (config.gates.rules_file, parse_rules_toml),
+                        (MEMORY_FILE, parse_memory_toml), (RATCHETS_FILE, parse_baselines)):
+        path = root / name
+        if path.is_file():
+            try:
+                parse(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                problems.append(f"{name}: {exc}")
+    return problems
+
+
+def audit_determinism(repo_root: Path, config: FactoryConfig | None = None) -> DeterminismReport:
+    """Empty gates and unenforced rules score nothing, whatever the readiness score says."""
+    from .check import run_check, runs_composite_check
+    from .findings import EXIT_CRASH
+    from .ids import REGISTRY, self_probe
+    from .memory_audit import audit
+    from .ratchets import RATCHETS_FILE, parse_baselines
+
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else FactoryConfig.load(repo_root=root, strict=False)
+    checks: list[CheckResult] = []
+    for name, command, leaf in (("lint_gate_set", cfg.gates.lint_cmd, "lint"),
+                                ("type_gate_set", cfg.gates.typecheck_cmd, "types")):
+        command = command.strip()
+        ok = gate_is_a_checker(command) and not runs_composite_check(command)
+        detail = command if ok else (f"not a checker: {command}" if command else "not set")
+        checks.append(_det(name, 15 if ok else 0, 15, detail,
+                           f"Set it to `python3 -m software_factory check {leaf}` or a real checker."))
+
+    try:
+        report = run_check(root, scope="lint")
+        ran = report.exit_code != EXIT_CRASH and bool(report.base_sha)
+        detail = f"verdict {report.verdict.value}" if ran else "NOT_RUN: no base commit or a checker crashed"
+    except (OSError, ValueError) as exc:
+        ran, detail = False, f"NOT_RUN: {exc}"
+    checks.append(_det("check_runs", 10 if ran else 0, 10, detail, "Run `sf check lint` and repair what stops it."))
+
+    problems = _policy_problems(root, cfg)
+    checks.append(_det("policy_strict", 0 if problems else 10, 10,
+                       problems[0] if problems else "policy files parse strictly", "Fix the named setting."))
+    head = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD"],
+                          capture_output=True, check=False)
+    checks.append(_det("policy_snapshot", 10 if head.returncode == 0 else 0, 10,
+                       "a commit to judge policy from" if head.returncode == 0 else "no commit yet",
+                       "Make an initial commit."))
+    signed = bool(os.environ.get("SF_RECEIPT_KEY"))
+    checks.append(_det("signing_key", 5 if signed else 0, 5,
+                       "receipts can be signed" if signed else "receipts are digests only",
+                       "Set SF_RECEIPT_KEY where receipts are produced."))
+    try:
+        bps = audit(root).score["determinism_bps"]
+        detail = f"{bps} bps of enforceable rules are machine checked"
+    except (OSError, ValueError) as exc:
+        bps, detail = 0, f"NOT_RUN: {exc}"
+    checks.append(_det("memory_audit", 20 * bps // 10000, 20, detail, "See `sf memory suggest`."))
+    ratchets = root / RATCHETS_FILE
+    try:
+        held = ratchets.is_file() and "memory_prose_only" in parse_baselines(ratchets.read_text(encoding="utf-8"))
+    except ValueError:
+        held = False
+    checks.append(_det("prose_ratchet", 5 if held else 0, 5,
+                       "prose-only rules are ratcheted" if held else "no memory_prose_only baseline",
+                       f"Add memory_prose_only to {RATCHETS_FILE}."))
+    typed = not self_probe() and len(REGISTRY) >= 5
+    checks.append(_det("type_brands", 10 if typed else 0, 10,
+                       f"{len(REGISTRY)} validating types" if typed else "the type registry probe failed",
+                       "Run `sf check types`."))
+    return DeterminismReport(sum(c.points for c in checks), sum(c.max_points for c in checks), tuple(checks))
 
 
 def _detect_test_command(repo_root: Path) -> str:
@@ -70,7 +208,7 @@ def _detect_test_command(repo_root: Path) -> str:
     return ""
 
 
-def audit_repo(repo_root: Path, config: FactoryConfig | None = None) -> DoctorReport:
+def audit_repo(repo_root: Path, config: FactoryConfig | None = None, *, determinism: bool = False) -> DoctorReport:
     root = Path(repo_root).resolve()
     cfg = config if config is not None else FactoryConfig.load(repo_root=root, strict=False)
     checks: list[CheckResult] = []
@@ -246,4 +384,5 @@ def audit_repo(repo_root: Path, config: FactoryConfig | None = None) -> DoctorRe
         checks=checks,
         spine_score=spine_score,
         spine_audit=spine_dict,
+        determinism=audit_determinism(root, cfg) if determinism else None,
     )

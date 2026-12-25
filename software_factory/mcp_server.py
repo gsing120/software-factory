@@ -85,7 +85,7 @@ def _tool_trace_report(args: dict[str, Any]) -> dict[str, Any]:
 def _tool_doctor(args: dict[str, Any]) -> dict[str, Any]:
     from .doctor import audit_repo
 
-    report = audit_repo(Path(str(args.get("repo") or ".")).resolve())
+    report = audit_repo(Path(str(args.get("repo") or ".")).resolve(), determinism=True)
     return _jsonable(report)
 
 

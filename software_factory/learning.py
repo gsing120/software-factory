@@ -85,6 +85,32 @@ def may_auto_promote_check(
     )
 
 
+_RUNG_SIGNALS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("branded_type", re.compile(
+        r"mixed up|wrong id\b|passed \S+ as \S+|\b(?:id|ids|hash|sha|sha256|key|digest|amount)s?\b"
+        r".*\b(?:id|ids|hash|sha|sha256|key|digest|amount)s?\b", re.I)),
+    ("enum", re.compile(r"[\"'][a-z_]{2,30}[\"']|\btypo\b|unknown (?:status|verdict|mode)", re.I)),
+    ("transition", re.compile(r"\b(?:before|after|already|twice)\b", re.I)),
+    ("ban", re.compile(
+        r"(?=.*\b(?:never|do not|don't)\b)(?=.*(?:`[^`]+`|\b\w+\(|\b\w+\.\w+\b|\b\w+_\w+\b))", re.I)),
+    ("test", re.compile(r"\bmust (?:not )?(?:return|exit|write|raise)", re.I)),
+    ("policy", re.compile(r"\bsealed\b|do not (?:modify|edit)|never (?:modify|edit)|\b[\w.-]+/[\w./-]+", re.I)),
+)
+
+
+def choose_rung_text(text: str) -> str:
+    """The cheapest rung that could check a correction: a fixed table, no model call."""
+    flat = " ".join(text.split())
+    return next((rung for rung, signal in _RUNG_SIGNALS if signal.search(flat)), "judgment")
+
+
+def choose_rung(lesson: FailureLesson) -> str:
+    """:func:`choose_rung_text` over everything recorded about the lesson."""
+    if lesson.banned_pattern:
+        return "ban"
+    return choose_rung_text(" ".join((lesson.signature, lesson.lesson, lesson.fix_guidance)))
+
+
 def normalize_signature(text: str) -> str:
     """Stable failure signature: strip timings, hashes, line numbers, tmp paths.
 
@@ -160,11 +186,11 @@ _GATE_CATEGORY: dict[str, FailureCategory] = {
 }
 
 
-def _mentions(text: str, keyword: str) -> bool:
+def _mentions(text: str, word: str) -> bool:
     """Whole-word match with simple endings, so ``auth`` does not match ``author``."""
-    head = r"(?<![a-z0-9])" if keyword[:1].isalnum() else ""
-    tail = r"(?:s|es|ed|ing)?(?![a-z0-9])" if keyword[-1:].isalnum() else ""
-    return re.search(head + re.escape(keyword) + tail, text) is not None
+    head = r"(?<![a-z0-9])" if word[:1].isalnum() else ""
+    tail = r"(?:s|es|ed|ing)?(?![a-z0-9])" if word[-1:].isalnum() else ""
+    return re.search(head + re.escape(word) + tail, text) is not None
 
 
 def classify_failure(text: str, gate: str = "") -> dict[str, Any]:
@@ -179,7 +205,7 @@ def classify_failure(text: str, gate: str = "") -> dict[str, Any]:
     return _verdict_for(category)
 
 
-def _verdict_for(category: FailureCategory) -> dict[str, Any]:
+def _verdict_for(category: FailureCategory) -> dict[str, str | bool]:
     _, action, safe, human = _TAXONOMY[category]
     return {"category": category, "heal_action": action, "auto_apply": safe, "needs_human": human}
 

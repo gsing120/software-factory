@@ -20,6 +20,8 @@ Command-first operating guide for coding agents working in `software-factory`.
 - Rattle Sandbox demo: `python3 -m software_factory sandbox demo`
 - Rattle Anything demo: `python3 -m software_factory anything demo`
 - Rattle Loops demo: `python3 -m software_factory loops run demo`
+- Every check at once: `python3 -m software_factory check`
+- Rule enforcement audit: `python3 -m software_factory memory audit`
 
 ## Architecture Rules
 
@@ -49,7 +51,7 @@ Command-first operating guide for coding agents working in `software-factory`.
 
 ## Definition of Done
 
-1. `python3 -m unittest discover -s tests -v` passes with 0 errors.
-2. `python3 -m software_factory bench --repo .` passes 100%.
+1. `python3 -m software_factory check --full` exits 0.
+2. `bench` must not regress from docs/BENCH.md (target 100%; it joins `check` once `bench --only` exists).
 3. `python3 -m software_factory demo` exits 0 and verifies signed v2.0 receipts + proofs.
 4. No secrets, temp directories, or `.factory/worktrees/` artifacts are committed.

@@ -593,7 +593,8 @@ def _cmd_recall(args: argparse.Namespace) -> int:
 def _cmd_doctor(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     cfg = FactoryConfig.load(repo_root=repo, strict=False)
-    report = audit_repo(repo, cfg)
+    report = audit_repo(repo, cfg, determinism=True)
+    determinism = report.determinism
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
     else:
@@ -603,7 +604,16 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"  [{mark}] {chk.name:<18} {chk.points:>2}/{chk.max_points:<2}  {chk.detail}")
             if not chk.passed and chk.fix:
                 print(f"         fix: {chk.fix}")
+        if determinism is not None:
+            print(f"determinism: {determinism.score}/{determinism.max_score}")
+            for chk in determinism.checks:
+                mark = "PASS" if chk.passed else "FAIL"
+                print(f"  [{mark}] {chk.name:<18} {chk.points:>2}/{chk.max_points:<2}  {chk.detail}")
+                if not chk.passed and chk.fix:
+                    print(f"         fix: {chk.fix}")
     if report.score < args.fail_under:
+        return 1
+    if determinism is not None and determinism.score < args.determinism_fail_under:
         return 1
     return 0
 
@@ -2648,6 +2658,144 @@ def _cmd_delusional_lane(args: argparse.Namespace) -> int:
     return 0 if verdict in (None, "win") else 1
 
 
+def _split_names(raw: str) -> tuple[str, ...]:
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def _write_json(path_text: str, data: object) -> None:
+    path = Path(path_text)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    from .check import RECEIPT_HINT, build_check_receipt, run_check
+    from .ratchets import tighten
+
+    repo = Path(args.repo).resolve()
+    if args.leaf and args.full:
+        print(f"error: `sf check {args.leaf}` is a leaf and never runs the full tier; drop --full", file=sys.stderr)
+        return 2
+    if args.tighten:
+        if not args.allow_policy_change:
+            print("error: --tighten edits .factory/ratchets.toml, a policy file; add --allow-policy-change",
+                  file=sys.stderr)
+            return 2
+        try:
+            for name, (before, after) in tighten(repo).items():
+                print(f"tightened {name}: {before} -> {after}", file=sys.stderr)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    try:
+        report = run_check(
+            repo, base=args.base or None, scope=args.leaf or ("full" if args.full else "fast"),
+            only=_split_names(args.only), skip=_split_names(args.skip), strict=args.strict,
+            allow_policy_change=args.allow_policy_change, timeout_s=args.timeout or None,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    key = key_text(HmacKey.from_env()) if args.sign else ""
+    receipt = build_check_receipt(report, signing_key=key or None)
+    for target in (args.out, args.receipt):
+        if target:
+            _write_json(target, receipt)
+    if args.format == "json":
+        print(json.dumps(receipt, indent=2))
+    elif args.format == "github":
+        print(report.render_github())
+    else:
+        print(report.render_text())
+    if args.sign and not key:
+        print(RECEIPT_HINT, file=sys.stderr if args.format == "json" else sys.stdout)
+    return report.exit_code
+
+
+def _cmd_memory(args: argparse.Namespace) -> int:
+    from . import memory_audit
+    from .findings import exit_code
+    from .policy import PolicyError, resolve_base, snapshot_from_base, snapshot_from_worktree
+
+    repo = Path(args.repo).resolve()
+    try:
+        if args.memory_cmd == "link":
+            entry = memory_audit.link(repo, args.rule_id, args.reference, reattest=args.reattest)
+            print(f"linked {entry.id}: {', '.join(entry.evidence) or '(no evidence)'}")
+            print(f"{memory_audit.MEMORY_FILE} is a policy file: review the change, then "
+                  "`sf check --allow-policy-change`")
+            return 0
+        if args.memory_cmd == "render":
+            sources = FactoryConfig.load(repo_root=repo).memory.sources
+            if args.write:
+                changed = memory_audit.write_blocks(repo, sources)
+                print(f"rewrote: {', '.join(changed)}" if changed else "generated blocks are current")
+                return 0
+            stale = [f for f in memory_audit.docs_findings(repo, snapshot_from_worktree(repo))
+                     if f.rule_id == "SF-DOC-SYNC"]
+            for finding in stale:
+                print(finding.render())
+            print("generated blocks are out of date" if stale else "generated blocks are current")
+            return 1 if stale else 0
+        base = getattr(args, "base", "")
+        if base:
+            config = FactoryConfig.load(repo_root=repo)
+            policy = snapshot_from_base(repo, resolve_base(repo, base, config.base_branch))
+        else:
+            policy = snapshot_from_worktree(repo)
+        report = memory_audit.audit(repo, policy, probe=getattr(args, "probe", False))
+    except KeyError as exc:
+        print(f"error: {exc.args[0]}", file=sys.stderr)
+        return 2
+    except (PolicyError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.memory_cmd == "suggest":
+        rows = [{"id": r.id, "source": r.unit.source, "line": r.unit.line, "status": r.status,
+                 "text": r.unit.text, "suggestion": r.suggestion}
+                for r in report.rules if r.unit is not None and r.suggestion]
+        rows.sort(key=lambda row: row["status"] != "unwired")
+        if args.format == "json":
+            print(json.dumps(rows, indent=2))
+        else:
+            for row in rows:
+                print(f"{row['id']} {row['source']}:{row['line']} [{row['status']}] {row['text'][:100]}")
+                print(f"    {row['suggestion']}")
+            print(f"{len(rows)} rule(s) could climb a rung. Nothing was changed.")
+        return 0
+    data = report.to_dict()
+    if args.sample:
+        data["sample"] = memory_audit.sample(repo, report, args.sample, args.seed)
+    code = exit_code(report.verdict)
+    totals = report.score
+    short = args.fail_under and totals["determinism_bps"] < args.fail_under
+    if short and code == 0:
+        code = 1
+    if args.out:
+        _write_json(args.out, data)
+    if args.format == "json":
+        print(json.dumps(data, indent=2))
+        return code
+    for finding in report.findings:
+        print(finding.render())
+    for note in report.notes:
+        print(f"note: {note}")
+    for source in data["sources"]:
+        print(f"{source['path']}: {source['rules']} rules, {source['commands']} commands, "
+              f"{source['maps']} maps, ~{source['est_tokens']} tokens")
+    print(f"rules={totals['rules']} judgment={totals['judgment']} enforceable={totals['enforceable']} "
+          f"probed={totals['probed']} linked={totals['linked']} unwired={totals['unwired']} "
+          f"prose_only={totals['prose_only']}")
+    print(f"determinism_bps={totals['determinism_bps']} judgment_bps={totals['judgment_bps']}")
+    for row in data.get("sample", []):
+        print(f"\nsample {row['id']}: {row['text']}\n  {row['ref']}\n" +
+              "\n".join(f"  | {line}" for line in row["evidence_source"].splitlines()))
+    if short:
+        print(f"determinism_bps is below --fail-under {args.fail_under}")
+    print(f"memory audit: {report.verdict.value}")
+    return code
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sf",
@@ -2669,6 +2817,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--repo", default=".")
     p_doc.add_argument("--json", action="store_true")
     p_doc.add_argument("--fail-under", type=int, default=0)
+    p_doc.add_argument("--determinism-fail-under", type=int, default=0)
     p_doc.set_defaults(func=_cmd_doctor)
 
     p_models = sub.add_parser("models", help="Show model routing table")
@@ -2779,6 +2928,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_vchain.add_argument("--repo", default=".")
     p_vchain.add_argument("--json", action="store_true")
     p_vchain.set_defaults(func=_cmd_verify_chain)
+
+    p_check = sub.add_parser("check", help="Run every deterministic check once and report all findings")
+    p_check.add_argument("leaf", nargs="?", choices=["lint", "types"])
+    p_check.add_argument("--repo", default=".")
+    p_check.add_argument("--base", default="")
+    p_check.add_argument("--full", action="store_true")
+    p_check.add_argument("--only", default="")
+    p_check.add_argument("--skip", default="")
+    p_check.add_argument("--strict", action="store_true")
+    p_check.add_argument("--allow-policy-change", action="store_true")
+    p_check.add_argument("--format", choices=["text", "json", "github"], default="text")
+    p_check.add_argument("--out", default="")
+    p_check.add_argument("--receipt", default="")
+    p_check.add_argument("--sign", action="store_true")
+    p_check.add_argument("--tighten", action="store_true")
+    p_check.add_argument("--timeout", type=int, default=0)
+    p_check.set_defaults(func=_cmd_check)
+
+    p_mem = sub.add_parser("memory", help="Which written rules does a machine enforce (CLAUDE.md, AGENTS.md, ...)")
+    mem_sub = p_mem.add_subparsers(dest="memory_cmd", required=True)
+    pm_aud = mem_sub.add_parser("audit", help="Score every written rule against evidence that runs now")
+    pm_aud.add_argument("--repo", default=".")
+    pm_aud.add_argument("--base", default="")
+    pm_aud.add_argument("--probe", action="store_true")
+    pm_aud.add_argument("--format", choices=["text", "json"], default="text")
+    pm_aud.add_argument("--out", default="")
+    pm_aud.add_argument("--fail-under", type=int, default=0)
+    pm_aud.add_argument("--sample", type=int, default=0)
+    pm_aud.add_argument("--seed", type=int, default=0)
+    pm_sug = mem_sub.add_parser("suggest", help="The cheapest way to enforce each prose rule")
+    pm_sug.add_argument("--repo", default=".")
+    pm_sug.add_argument("--format", choices=["text", "json"], default="text")
+    pm_ren = mem_sub.add_parser("render", help="Check or rewrite the generated blocks in the rule files")
+    pm_ren.add_argument("--repo", default=".")
+    pm_mode = pm_ren.add_mutually_exclusive_group(required=True)
+    pm_mode.add_argument("--check", action="store_true")
+    pm_mode.add_argument("--write", action="store_true")
+    pm_link = mem_sub.add_parser("link", help="Record the evidence for one rule in .factory/memory.toml")
+    pm_link.add_argument("rule_id")
+    pm_link.add_argument("reference", nargs="?", default="")
+    pm_link.add_argument("--repo", default=".")
+    pm_link.add_argument("--reattest", action="store_true")
+    p_mem.set_defaults(func=_cmd_memory)
 
     p_rules = sub.add_parser("rules", help="Deterministic ban guard rules and monotonic ratchets (.factory/rules.toml)")
     rules_sub = p_rules.add_subparsers(dest="rules_cmd", required=True)

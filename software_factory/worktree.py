@@ -74,6 +74,14 @@ def sanitized_env(
     return clean
 
 
+def new_file_chunk(rel: str, content: str) -> str:
+    """An untracked file rendered as a whole-file addition, never cut short."""
+    lines = content.splitlines()
+    body = "\n".join(f"+{ln}" for ln in lines)
+    head = f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}"
+    return f"{head}\n@@ -0,0 +1,{len(lines)} @@\n{body}"
+
+
 def _git(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args],
@@ -217,9 +225,7 @@ class WorktreeManager:
                 content = full.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            lines = content.splitlines()
-            body = "\n".join(f"+{ln}" for ln in lines)
-            chunks.append(f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n{body}")
+            chunks.append(new_file_chunk(rel, content))
         return "\n\n".join(chunks)
 
     def commit_all(self, worktree_path: Path, message: str) -> str | None:

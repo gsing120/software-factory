@@ -10,7 +10,7 @@ import re
 import types
 import typing
 from collections.abc import Mapping
-from typing import ClassVar, Self, TypeVar
+from typing import ClassVar, Self, TypeAlias, TypeVar
 
 from .findings import Finding
 
@@ -21,7 +21,7 @@ class Brand(str):
     __slots__ = ()
     _pattern: ClassVar[re.Pattern[str]]
 
-    def __new__(cls, value: object) -> Self:
+    def __new__(cls, value: str) -> Self:
         if type(value) is cls:
             return value
         if not isinstance(value, str) or not cls._pattern.fullmatch(value):
@@ -39,7 +39,7 @@ class IntBrand(int):
     _lo: ClassVar[int]
     _hi: ClassVar[int | None]
 
-    def __new__(cls, value: object) -> Self:
+    def __new__(cls, value: int) -> Self:
         if type(value) is cls:
             return value
         in_range = (
@@ -153,7 +153,7 @@ _CHECKABLE = (Brand, IntBrand, HmacKey)
 _C = TypeVar("_C", bound=type)
 
 
-def _branded(hint: object) -> tuple[type, bool] | None:
+def _branded(hint: type | types.UnionType | None) -> tuple[type, bool] | None:
     """``(brand, optional)`` when an annotation names exactly one checkable type."""
     if typing.get_origin(hint) in (typing.Union, types.UnionType):
         args = typing.get_args(hint)
@@ -173,7 +173,7 @@ def checked(cls: _C) -> _C:
     original = cls.__init__
 
     @functools.wraps(original)
-    def __init__(self: object, *args: object, **kwargs: object) -> None:
+    def __init__(self, *args: str, **kwargs: str) -> None:
         original(self, *args, **kwargs)
         for name, (brand, optional) in wanted.items():
             value = getattr(self, name)
@@ -186,17 +186,20 @@ def checked(cls: _C) -> _C:
     return cls
 
 
+Sample: TypeAlias = "str | int | bytes"
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class BrandSpec:
     """A type plus the samples that prove it still rejects things."""
 
     name: str
     cls: type
-    good: tuple[object, ...]
-    bad: tuple[object, ...]
+    good: tuple[Sample, ...]
+    bad: tuple[Sample, ...]
 
 
-def _spec(cls: type, good: tuple[object, ...], bad: tuple[object, ...]) -> BrandSpec:
+def _spec(cls: type, good: tuple[Sample, ...], bad: tuple[Sample, ...]) -> BrandSpec:
     return BrandSpec(cls.__name__, cls, good, bad)
 
 
@@ -218,7 +221,7 @@ REGISTRY: Mapping[str, BrandSpec] = types.MappingProxyType({
 })
 
 
-def _accepts(cls: type, value: object) -> bool:
+def _accepts(cls: type, value: Sample) -> bool:
     try:
         cls(value)
     except (ValueError, TypeError):

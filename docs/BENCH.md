@@ -13,7 +13,7 @@ with `sf bench --repo . --write`. Regenerate after changes; never hand-edit numb
 - Photoreal Human Factory: **51,836** tris one-shot pack in **50.597s** with **100%** adversarial G1-G7 gate catch rate (0% FPR) & offline MCP Receipt v2.0 verification
 - Rattle Render (BVH + Path Tracer + Denoiser + Cache-First): **1176.87x** BVH speedup (100% exact hits), **+1.092 dB** denoiser SNR gain, **379.798 ms** progressive Pass-0 preview, **48229.2x** frame cache speedup
 - Speed proofs vs naive baselines: **530.73x** geometric mean, **12400.44x** peak measured speedup
-- Cheat & vulnerability accuracy: **20/20 (100%) caught, 0% FPR** (vs naive baseline 0/20)
+- Cheat & vulnerability accuracy: **20/20 (100%) caught, 0% FPR on our own 20 cases** (vs naive baseline 0/20)
 - Token cost of this bench: **0**
 
 ## Speed Proofs vs Naive Baselines

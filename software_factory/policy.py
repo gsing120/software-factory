@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import subprocess
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+
+from .ids import GitSha
 
 POLICY_FILES: tuple[str, ...] = (
     "factory.toml",
@@ -30,7 +32,6 @@ POLICY_FILES: tuple[str, ...] = (
     "software_factory/bans.py",
 )
 
-_SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
 class PolicyError(Exception):
@@ -54,7 +55,7 @@ def hardened_git(repo: Path, args: Sequence[str], timeout_s: int = 20) -> subpro
         raise PolicyError(f"git could not run: {exc}") from exc
 
 
-def resolve_base(repo: Path, ref: str | None, base_branch: str = "main") -> str:
+def resolve_base(repo: Path, ref: str | None, base_branch: str = "main") -> GitSha:
     """Return the 40-character commit the diff is judged against, or raise."""
     if ref is None:
         args = ["merge-base", "HEAD", f"refs/heads/{base_branch}"]
@@ -62,10 +63,10 @@ def resolve_base(repo: Path, ref: str | None, base_branch: str = "main") -> str:
         args = ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"]
     proc = hardened_git(repo, args)
     sha = proc.stdout.decode("ascii", "replace").strip()
-    if proc.returncode != 0 or not _SHA_RE.fullmatch(sha):
+    if proc.returncode != 0 or not GitSha._pattern.fullmatch(sha):
         wanted = ref or f"merge base of HEAD and {base_branch}"
         raise PolicyError(f"no base commit for {wanted!r} in {repo}; pass --base <commit>")
-    return sha
+    return GitSha(sha)
 
 
 def _file_bytes(path: Path) -> bytes | None:
@@ -101,7 +102,7 @@ class PolicySnapshot:
         return sorted(p for p in POLICY_FILES if _file_bytes(root / p) != self.files.get(p))
 
 
-def snapshot_from_base(repo: Path, base_sha: str) -> PolicySnapshot:
+def snapshot_from_base(repo: Path, base_sha: GitSha) -> PolicySnapshot:
     listed = hardened_git(repo, ["ls-tree", "-z", "--name-only", "--full-tree", base_sha, "--", *POLICY_FILES])
     if listed.returncode != 0:
         raise PolicyError(f"cannot read commit {base_sha} in {repo}")
@@ -122,3 +123,24 @@ def snapshot_from_worktree(repo: Path, source: str = "worktree") -> PolicySnapsh
     head = hardened_git(root, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
     sha = head.stdout.decode("ascii", "replace").strip() if head.returncode == 0 else ""
     return PolicySnapshot(source, sha, MappingProxyType(found))
+
+
+def rules_change_is_append_only(base_text: str, head_text: str) -> bool:
+    """True when every base rule is unchanged and each new one is an error rule with both samples."""
+    try:
+        base, head = tomllib.loads(base_text), tomllib.loads(head_text)
+    except tomllib.TOMLDecodeError:
+        return False
+    if {k: v for k, v in base.items() if k != "rules"} != {k: v for k, v in head.items() if k != "rules"}:
+        return False
+    old, new = base.get("rules", []), head.get("rules", [])
+    if not isinstance(old, list) or not isinstance(new, list) or new[: len(old)] != old or len(new) <= len(old):
+        return False
+    known = {rule.get("id") for rule in old}
+    for rule in new[len(old):]:
+        if rule.get("severity") != "error" or rule.get("id") in known:
+            return False
+        if not str(rule.get("test_positive", "")).strip() or not str(rule.get("test_negative", "")).strip():
+            return False
+        known.add(rule.get("id"))
+    return True
