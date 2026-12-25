@@ -15,7 +15,7 @@ Open-source, zero-dependency Python 3.11+ autonomous **software factory** synthe
 - **Self-Learning, Self-Healing & Correction-to-Check (`sf heal`)**: many agent loops (coder, cold-review, fastlane, mesh, learning), people steering. Failures classify into a fixed heal taxonomy; recurring lessons (`hit_count >= 2`) auto-generate self-tested diff-scoped ban rules in `.factory/rules.toml`, or propose unittest stubs under `.factory/proposed-checks/`; only an enforced check retires the prose from `.factory/LESSONS.md`. Human steering decisions (`sf heal graduate|steer|correct`) feed straight back into executable checks. Verdict core in Rattle (`rattle-heal/src/lib.rt`). See [docs/SELF-HEALING.md](docs/SELF-HEALING.md).
 - **Ban Guard & Monotonic Ratchets (`sf rules`)**: diff-scoped AST, comment-lexer (`tokenize` / JS-TS scanner), and regex ban rules loaded from built-in packs and `.factory/rules.toml`. Rejects silent `except`/`pass`, shipped `TODO`/`FIXME` comments, explanatory workaround comments, and `setTimeout`/`useEffect` in JS/TS with root-cause lint messages in <10 ms before tests run. Supports downward `repo_ratchet` burn-down (`sf rules ratchet`). See [docs/BANS-AND-PROOFS.md](docs/BANS-AND-PROOFS.md).
 - **Ecosystem Diff-Weakening Gate (`software_factory/ecosystem.py`)**: optional-first delegation to `rattle-kit review` with a zero-dependency internal fallback catching `assert-removed`, `skip-added`, `deleted-test-file`, `threshold-lowered`, and contract/evidence weakening.
-- **Signed Proof Bundles & Proof-First Cold Review (`sf proof`)**: every completed work order harvests verified behavioral proofs (test counts, ban/ratchet status, diff/symbol summary, Fastlane/Mesh stats + SVG wireframes, `$SF_PROOF_DIR` artifacts with magic-byte validation) under `.factory/proofs/<order-id>/` with a 1-screen `PROOF.md` card, bound into **Receipt v2.0** SHA-256 digests (`sf verify-receipt <file> --verify-proofs`). Cold review prompts lead with the Verified Proof Manifest ahead of the diff while remaining strictly isolated from coder traces. See [docs/BANS-AND-PROOFS.md](docs/BANS-AND-PROOFS.md).
+- **Hashed Proof Bundles & Proof-First Cold Review (`sf proof`)**: every completed work order harvests verified behavioral proofs (test counts, ban/ratchet status, diff/symbol summary, Fastlane/Mesh stats + SVG wireframes, `$SF_PROOF_DIR` artifacts with magic-byte validation) under `.factory/proofs/<order-id>/` with a 1-screen `PROOF.md` card, bound into **Receipt v2.0** SHA-256 digests (`sf verify-receipt <file> --verify-proofs`). Cold review prompts lead with the Verified Proof Manifest ahead of the diff while remaining strictly isolated from coder traces. See [docs/BANS-AND-PROOFS.md](docs/BANS-AND-PROOFS.md).
 - **Rattle Recall (`sf recall`)**: Moss-style semantic search inside the agent runtime, independent implementation, no hosted service or API key. Indexes contracts, docs, lessons, and code; hybrid TF-IDF/trigram/synonym ranking; median query measured under the 10 ms contract budget. Wired into the core: coder prompts, cold review standards, and heal precedents all recall relevant memory automatically. See [docs/RECALL-RATTLE.md](docs/RECALL-RATTLE.md).
 - **Rattle Decay (`sf decay`)**: Caudal-inspired context-pollution brake wired into Recall ranking and the context budgeter. Exponential half-life attention decay with logarithmic frequency reinforcement keeps active frequent topics warm while stale one-off threads fall out of prompts (`sf decay demo` proves >75% token savings at equal 100% recall accuracy). Governed by [contracts/rattle-decay.md](contracts/rattle-decay.md) and `rattle-decay/src/lib.rt`, exposed via MCP (`decay_context`).
 - **Rattle Sandbox (`sf sandbox`)**: Kiri-inspired fast isolated execution lane for coder runs. Combines ephemeral git worktrees/snapshots, kernel `rlimit` resource caps, Rule-of-Two env sanitization, active `sys.addaudithook` + optional Linux `unshare` network/filesystem effects contracts, warm pre-forked execution (`WarmSandboxPool`), and offline-verifiable SHA-256 receipts per run. Governed by [contracts/rattle-sandbox.md](contracts/rattle-sandbox.md) and `rattle-sandbox/src/lib.rt`, exposed via MCP (`sandbox_run`).
@@ -32,7 +32,7 @@ Open-source, zero-dependency Python 3.11+ autonomous **software factory** synthe
   1. Deterministic gates (`ban_guard`, `diff_weakening_guard`, `rattle_contract_guard`, `lint`, `typecheck`, `test`, `acceptance_cmd`)
   2. Sealed pre-implementation holdout hashing (`attractor` + `loki-mode`) — coder tampering fails immediately
   3. Proof-first cold independent reviewer (`vercel-labs/eve-software-factory-template`) — sees the Verified Proof Manifest, spec, targeted diff, gates, and standards (never coder reasoning)
-- **Offline-Verifiable Signed Receipts (v2.0) & Proof Bundles**: canonical SHA-256 digest (plus optional HMAC-SHA256 via `SF_RECEIPT_KEY`) written to `.factory/receipts/<wo-id>.json`, binding SHA-256 hashes of every harvested proof artifact under `.factory/proofs/<wo-id>/` and its `PROOF.md` card.
+- **Offline-Verifiable Receipts (v2.0) & Proof Bundles**: canonical SHA-256 digest, signed with HMAC-SHA256 only when `SF_RECEIPT_KEY` is set (without it a receipt shows it was not altered, not who wrote it), written to `.factory/receipts/<wo-id>.json`, binding SHA-256 hashes of every harvested proof artifact under `.factory/proofs/<wo-id>/` and its `PROOF.md` card.
 - **Token-Efficient Context Packing**: AST repo map, scoped file packing, diff-only retry compression, budget circuit breaker, and deduplicated failure memory (`.factory/memory.jsonl`).
 - **Zero Runtime Dependencies**: Python 3.11+ standard library + `git`.
 
@@ -78,6 +78,7 @@ sf heal steer <item-id> --decision enforce_rule --repo .
 sf bench --repo .
 
 # Verify signed Receipt v2.0 + every proof artifact offline, or view PROOF.md
+# (signed only when SF_RECEIPT_KEY is set; otherwise the check covers hashes, not authorship)
 sf proof show WO-01 --repo /path/to/repo
 sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json --verify-proofs
 
@@ -101,7 +102,7 @@ sf anything record path/to/legacy.py --calls-file calls.json --out recording.jso
 sf loops run demo
 sf loops verify loop_receipt.json
 
-# Run the zero-token end-to-end demo (real git repo + Helium -> Carbon escalation + signed receipts)
+# Run the zero-token end-to-end demo (real git repo and gates; a mock runner stands in for the models)
 sf demo
 
 # Audit any repository's factory readiness (0-100)
@@ -114,7 +115,7 @@ sf init --repo /path/to/repo --mode light --runner agy
 sf plan spec.md --repo /path/to/repo
 sf run --repo /path/to/repo --resume
 
-# Check status or verify a signed receipt offline
+# Check status or verify a receipt offline
 sf status --repo /path/to/repo
 sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 ```
@@ -173,7 +174,7 @@ limits: [docs/CODEBASE-AS-MEMORY.md](docs/CODEBASE-AS-MEMORY.md).
 | `sf oneshot` | Rattle Oneshot: problem to parallel cached verified result and receipt (`plan\|run\|verify-receipt\|templates`) |
 | `sf showfloor` | Replay a fresh demo run as an offline 3D WebGL2 page driven by a verified planetary gear train |
 | `sf issues` | Import labeled GitHub issues (`factory-ready`) as work orders |
-| `sf demo` | Run an offline E2E demo showing Neon planning, parallel Helium coding, Carbon escalation, holdout gate, cold review & signed receipts |
+| `sf demo` | Run an offline E2E demo of planning, parallel coding, escalation, holdout gate, cold review & receipts. Git and the gates are real; a mock runner plays the models, so its token and cost figures are not measurements |
 
 ## Documentation
 
@@ -193,6 +194,20 @@ limits: [docs/CODEBASE-AS-MEMORY.md](docs/CODEBASE-AS-MEMORY.md).
 ```sh
 python3 -m unittest discover -s tests -v
 ```
+
+Status on Dec 25, 2026, one process per test file on a small shared machine:
+1,782 tests, 0 errors, 6 skipped (they need Blender or a denoiser that is not in
+the repository). Seven failed. Four were time limits on a busy machine and pass
+when run again alone. One was a benchmark test whose workload was too short to
+time reliably; it now uses a longer one and passes. Two fail every time here:
+
+- `test_256x256_baker_performance`: the skin bake misses its 0.30 s limit on this
+  machine (0.35 s at best).
+- `test_pores_survive_the_noise_filter`: the current skin look renders 13.6%
+  darker than the old one, and the test allows 12%.
+
+So `sf check --full` does not pass yet. Known gaps in the guards are listed under
+Limits in [Codebase as memory](docs/CODEBASE-AS-MEMORY.md).
 
 ## GitHub Action
 

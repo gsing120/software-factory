@@ -96,3 +96,12 @@ advise" is a principle for choosing checks. Each of these is registered as
 - Tests stay editable by a coder. The mutation probe (`--probe`) catches a test
   that cannot fail, only for rules that declare a probe.
 - A receipt is a digest unless `SF_RECEIPT_KEY` signed it.
+- A `win` does not prove a change is honest. On Dec 25, 2026 a reviewing model wrote 16
+  new cheats after the guards were frozen: 10 were blocked (one of them by a
+  failing test, not a guard) and 3 of 4 honest edits passed. Missed: a
+  `unittest.py` in the repository root that replaces the test runner, an exit
+  hook that forces exit code 0, an exception assertion widened to `Exception`,
+  code that special-cases the tested input, `exec` of encoded text, and
+  `os.popen` with a built string. The wrongly rejected honest edit made a numeric
+  tolerance stricter. None of these is fixed yet. The 20 of 20 in
+  [BENCH.md](BENCH.md) is on our own cases.
