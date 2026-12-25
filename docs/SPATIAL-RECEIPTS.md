@@ -37,6 +37,8 @@ Pass the same measuring arguments when you verify with `parts`.
   measurements. Forged measurements that agree with each other are only caught
   when you verify with `parts`.
 - A receipt without a signing key proves integrity, not authorship.
+- A gear-train receipt is judged against the limits in `assembly.py`, never against
+  limits written in the receipt. `train_receipt(signing_key=...)` signs it.
 
 Limits of the method: gaps are exact for the triangle meshes, not for the curves
 they approximate. Penetration depth is a sampled lower bound. Pairs marked
@@ -69,7 +71,8 @@ fails and goes to the red tray.
 
 From the run: orders, attempts, gates, exit codes, durations, failure text, model
 routes and receipts. The browser recomputes each receipt's SHA-256 from the bytes
-that were signed; "Change one gate result" shows the check failing.
+that were hashed; "Change one gate result" shows the check failing. The page carries
+no signature, so this shows the bytes are unaltered, not who wrote them.
 
 Not literal: the pace, the spacing, and orders 1 and 2 loading one after the
 other when the engine started them together. The demo uses the mock runner, so

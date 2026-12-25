@@ -873,6 +873,13 @@ def run_all_gates(
             )
         return run_gate(g_name, g_cmd, g_cwd, timeout_s=g_timeout, env=g_env)
 
+    cache_policy = "open"
+    if gate_config.sandbox_gates:
+        cache_policy = json.dumps([
+            "sandboxed", gate_config.sandbox_network, gate_config.sandbox_filesystem,
+            gate_config.sandbox_cpu_seconds, gate_config.sandbox_memory_mb, sealed_hashes or {},
+        ], sort_keys=True)
+
     for name, cmd in commands:
         if gate_config.gate_cache:
             from .gate_cache import run_gate_cached
@@ -885,6 +892,7 @@ def run_all_gates(
                 env=env,
                 runner_fn=_exec_gate,
                 cache_stats_out=cache_stats_out,
+                policy=cache_policy,
             )
         else:
             res = _exec_gate(name, cmd, worktree_path, timeout, env)

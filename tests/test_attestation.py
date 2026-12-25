@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from software_factory.attestation import (
     RUN_MANIFEST_KIND,
@@ -239,6 +242,56 @@ class UniversalVerifierAndMcpTests(unittest.TestCase):
         self.assertEqual(detect_receipt_kind({"hello": "world"}), "unknown")
         v_unk = verify_any_receipt({"hello": "world"})
         self.assertFalse(v_unk["valid"])
+
+    def test_a_key_rejects_every_receipt_that_carries_no_signature(self) -> None:
+        from software_factory.decay import demo_decay
+        from software_factory.mesh import MeshPart, box_mesh
+        from software_factory.spatial_receipts import build_spatial_receipt
+
+        page = (Path(__file__).parent.parent / "docs" / "examples" / "showfloor.html").read_text(encoding="utf-8")
+        # The committed page holds a real measured train; measuring one again takes a minute.
+        train = json.JSONDecoder().raw_decode(page, page.index('{"', page.index('"train_receipt":')))[0]
+        cal = calibrate([0.1 * i for i in range(1, 20)], alpha=0.1)
+        block = MeshPart(name="block", category="solid", material="steel", mesh=box_mesh(1.0, 1.0, 1.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = plan_problem("remove duplicate rows from a CSV")
+            unsigned = [
+                demo_loops()["main_run"]["receipt"],
+                demo_decay()["receipt"],
+                build_spatial_receipt([block]),
+                train,
+                checker_gate(0.4, cal, checker="unslop"),
+                execute_plan(plan, workdir=Path(tmp) / "work", use_cache=False),
+            ]
+            for receipt in unsigned:
+                with self.subTest(detect_receipt_kind(receipt)):
+                    plain = verify_any_receipt(receipt)
+                    self.assertTrue(plain["valid"], plain)
+                    self.assertFalse(plain["authenticated"])
+                    keyed = verify_any_receipt(receipt, signing_key="k")
+                    self.assertFalse(keyed["valid"], keyed)
+                    self.assertFalse(keyed["authenticated"])
+
+    def test_a_forged_field_around_a_good_receipt_is_not_valid(self) -> None:
+        cal = calibrate([0.1 * i for i in range(1, 20)], alpha=0.1)
+        rejected = checker_gate(9.0, cal, checker="unslop")
+        self.assertTrue(verify_any_receipt({"receipt": rejected})["valid"])
+        forged = verify_any_receipt({"receipt": rejected, "passed": True, "verdict": "pass"})
+        self.assertFalse(forged["valid"])
+        self.assertIn("passed, verdict", "; ".join(forged["errors"]))
+
+    def test_cli_says_when_a_valid_receipt_proves_no_author(self) -> None:
+        cal = calibrate([0.1 * i for i in range(1, 20)], alpha=0.1)
+        with tempfile.TemporaryDirectory() as tmp:
+            plain, sealed = Path(tmp) / "gate.json", Path(tmp) / "gate.dsse.json"
+            receipt = checker_gate(0.3, cal, checker="gate")
+            plain.write_text(json.dumps(receipt), encoding="utf-8")
+            sealed.write_text(json.dumps(attest_receipt(receipt, b"k", keyid="k1")), encoding="utf-8")
+            for args, expected in (([str(plain)], True), ([str(sealed), "--key", "k"], False)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, {"SF_RECEIPT_KEY": ""}):
+                    self.assertEqual(cli_main(["verify-receipt", *args]), 0)
+                self.assertIs("author not checked" in out.getvalue(), expected, out.getvalue())
 
     def test_cli_and_mcp_attestation_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

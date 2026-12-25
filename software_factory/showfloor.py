@@ -1,13 +1,14 @@
 """Show floor: one offline page that replays a real factory run in 3D.
 
 ``record_run`` executes ``python -m software_factory demo`` and reads back what it
-left on disk: state, gate results and signed receipts. ``build_timeline`` turns that
+left on disk: state, gate results and sealed receipts. ``build_timeline`` turns that
 into indexing steps of a dial machine. The dial is the carrier of the planetary
 train from ``assembly.py``, so every station move is one gear-driven index.
 
 The page holds no numbers of its own. Run facts come from the recorded run, gear
 facts from a sealed train receipt, and the browser recomputes each work order's
-SHA-256 from the exact bytes the factory signed.
+SHA-256 from the exact bytes the factory hashed. Nothing on the page is signed:
+a matching hash shows the bytes were not altered, not who wrote them.
 
 Not literal: spacing and pace. The replay gives every step the same dwell; real
 gate durations are printed next to each gate. The demo uses the mock runner, so
@@ -475,7 +476,7 @@ function panel(force){
  const c=$('check');
  if(!sealed){$('hash').textContent=t.rejected&&reached===t.stops.length-1&&!live?'None. A rejected attempt gets no receipt.':'Not sealed yet';c.textContent='';c.className=''}
  else{const h=hashOf(o),ok=h===o.sha256;$('hash').textContent=h;c.className=ok?'yes':'no';
-  c.textContent=ok?'Matches the signed SHA-256':'Does not match the signed SHA-256'}
+  c.textContent=ok?'Matches the recorded SHA-256':'Does not match the recorded SHA-256'}
  if(why)$('say').textContent=`${o.id} attempt ${t.attempt} rejected. ${why}`;
  else if(sealed&&!tampered)$('say').textContent=`${o.id} sealed.`}
 $('tamper').onclick=()=>{tampered=!tampered;panel(true)};

@@ -25,9 +25,12 @@ from .dsse import (
     verify_receipt_attestation,
 )
 from .gates import verify_receipt_data, verify_receipt_file
+from .ids import HmacKey, key_text
 from .ledger import EVENT_CHAIN_GENESIS, FactoryLedger
 from .models import FactoryState, utc_now_iso
 from .proof import verify_proof_artifacts
+
+JsonValue = "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
 
 RUN_MANIFEST_SCHEMA_VERSION = "1.0"
 RUN_MANIFEST_KIND = "factory-run-manifest"
@@ -448,10 +451,25 @@ def verify_any_receipt(
     verify_orders: bool = False,
     workdir: Path | None = None,
 ) -> dict[str, Any]:
-    """Cryptographically verify any software-factory receipt or DSSE envelope offline.
+    """Verify any software-factory receipt or DSSE envelope offline.
 
     Fails closed on unrecognized schemas or tampered payloads/signatures/chains.
+    ``authenticated`` is true only when a key was given and its signature
+    matched. Without a key, ``valid`` means "not altered since it was hashed",
+    which anyone can arrange: it does not say who wrote the receipt.
     """
+    res = _judge_receipt(
+        data, HmacKey(signing_key) if signing_key else None, receipt_path, repo_root, workdir,
+        verify_proofs=verify_proofs, verify_orders=verify_orders,
+    )
+    return {**res, "authenticated": bool(res["valid"] and signing_key)}
+
+
+def _judge_receipt(
+    data: Mapping[str, JsonValue], signer: HmacKey | None, receipt_path: Path | None, repo_root: Path | None,
+    workdir: Path | None, *, verify_proofs: bool, verify_orders: bool,
+) -> dict[str, JsonValue]:
+    signing_key = key_text(signer)
     kind = detect_receipt_kind(data)
     errors: list[str] = []
     inner_kind: str = ""
@@ -467,9 +485,11 @@ def verify_any_receipt(
             inner = verify_receipt_attestation(data, signing_key.encode("utf-8"))
         except (ValueError, TypeError) as exc:
             return {"valid": False, "kind": kind, "errors": [f"DSSE verification failed: {exc}"]}
+        # The envelope's signature already covers a conformal receipt, which has none of its own.
+        inner_key = "" if detect_receipt_kind(inner) == "conformal-checker" else signing_key
         inner_res = verify_any_receipt(
             inner,
-            signing_key=signing_key,
+            signing_key=inner_key,
             receipt_path=receipt_path,
             repo_root=repo_root,
             verify_proofs=verify_proofs,
@@ -493,6 +513,14 @@ def verify_any_receipt(
                 from .anything import verify_recording_receipt
                 ok, errs = verify_recording_receipt(dict(data), receipt_key=signing_key)
                 return {"valid": ok, "kind": sub_kind, "errors": errs}
+            loose = sorted(str(k) for k in data if k != "receipt")
+            if loose:
+                return {
+                    "valid": False,
+                    "kind": sub_kind,
+                    "errors": [f"fields outside the receipt are not covered by it: {', '.join(loose)}. "
+                               "Verify the `receipt` object on its own"],
+                }
             res = verify_any_receipt(
                 inner_obj,
                 signing_key=signing_key,
@@ -540,7 +568,7 @@ def verify_any_receipt(
 
     if kind == "gear-train":
         from .assembly import verify_train_receipt
-        ok, errs = verify_train_receipt(dict(data))
+        ok, errs = verify_train_receipt(dict(data), signing_key=signing_key)
         return {"valid": ok, "kind": kind, "errors": errs}
 
     if kind == "rattle-fastlane":
@@ -590,6 +618,8 @@ def verify_any_receipt(
 
     if kind == "conformal-checker":
         ok, errs = _verify_conformal_receipt(data)
+        if signing_key:
+            ok, errs = False, [*errs, "conformal receipts carry no signature of their own: sign one with `sf attest`"]
         return {"valid": ok, "kind": kind, "errors": errs}
 
     errors.append("unrecognized receipt or attestation schema (fail-closed)")

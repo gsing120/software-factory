@@ -172,7 +172,7 @@ function panel(force){
  const c=$('check');
  if(!sealed){$('hash').textContent=t.rejected&&reached===t.stops.length-1&&!live?'None. A rejected attempt gets no receipt.':'Not sealed yet';c.textContent='';c.className=''}
  else{const h=hashOf(o),ok=h===o.sha256;$('hash').textContent=h;c.className=ok?'yes':'no';
-  c.textContent=ok?'Matches the signed SHA-256':'Does not match the signed SHA-256'}
+  c.textContent=ok?'Matches the recorded SHA-256':'Does not match the recorded SHA-256'}
  if(why)$('say').textContent=`${o.id} attempt ${t.attempt} rejected. ${why}`;
  else if(sealed&&!tampered)$('say').textContent=`${o.id} sealed.`}
 $('tamper').onclick=()=>{tampered=!tampered;panel(true)};

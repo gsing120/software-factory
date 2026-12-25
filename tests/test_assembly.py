@@ -7,6 +7,7 @@ import json
 import math
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 
 from software_factory.assembly import (
@@ -16,7 +17,7 @@ from software_factory.assembly import (
 )
 from software_factory.mesh import box_mesh, export_glb, validate_mesh_integrity
 from software_factory.scene import build_signed_receipt
-from software_factory.spatial_receipts import clearance, mass_properties
+from software_factory.spatial_receipts import Tolerances, clearance, gate, mass_properties, verify_spatial_receipt
 
 
 def gear_part(name: str, spec: GearSpec) -> Part:
@@ -209,15 +210,16 @@ class PlanetaryTest(unittest.TestCase):
 
 
 class SweepTest(unittest.TestCase):
-    """Two sweeps are shared, because each one measures real solids."""
+    """Two sweeps and one receipt are shared, because each one measures real solids."""
 
     @classmethod
     def setUpClass(cls):
-        cls.good = verify_train(steps=1)
-
         def slip(asm):
             asm.poses["planet2"] = asm.poses["planet2"].nudged([0, 0, 0, 0, 0, math.radians(1.2)])
         cls.slipped = verify_train(steps=1, tamper=slip)
+        cls.signed = train_receipt(steps=1, signing_key="k")
+        cls.receipt = {k: v for k, v in cls.signed.items() if k != "signature_hmac_sha256"}
+        cls.good = cls.receipt["sweep"]
 
     def failed(self, report):
         return {c["check"] for c in report["checks"] if not c["passed"]}
@@ -227,7 +229,7 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(self.good["verdict"], "pass")
 
     def test_a_receipt_still_verifies_after_it_is_saved_with_sorted_keys(self):
-        saved = json.loads(json.dumps(train_receipt(steps=1), sort_keys=True))
+        saved = json.loads(json.dumps(self.receipt, sort_keys=True))
         self.assertEqual(verify_train_receipt(saved), (True, []))
         saved["sweep"]["checks"].pop()
         self.assertFalse(verify_train_receipt(saved)[0])
@@ -245,6 +247,37 @@ class SweepTest(unittest.TestCase):
         ok, errors = verify_train_receipt(forged)
         self.assertFalse(ok)
         self.assertIn("sweep verdict does not follow from its measurements", errors)
+
+    def test_a_train_receipt_cannot_bring_its_own_limits(self):
+        loose = TrainLimits(max_penetration_mm=99.0, backlash_error_mm=99.0, max_residual_mm=99.0)
+        sweep = {**self.slipped, "limits": asdict(loose), **_judge(self.slipped, loose)}
+        self.assertEqual(sweep["verdict"], "pass")
+        forged = build_signed_receipt("gear-train", {**self.receipt, "sweep": sweep, "verdict": "pass"})
+        ok, errors = verify_train_receipt(forged)
+        self.assertFalse(ok)
+        self.assertIn("sweep limits are not the factory's limits", errors)
+
+    def test_a_train_receipt_cannot_bring_its_own_tolerances_at_rest(self):
+        real = self.receipt["at_rest"]
+        rest = {**real, "tolerances": {**real["tolerances"], "max_penetration_mm": 50.0}}
+        rest["checks"] = gate(rest["measurements"], Tolerances(
+            max_penetration_mm=50.0, require_supported=True, min_support_margin_mm=50.0))
+        rest = build_signed_receipt("spatial-receipts", rest)
+        self.assertEqual(verify_spatial_receipt(rest), (True, []))
+        forged = build_signed_receipt("gear-train", {**self.receipt, "at_rest": rest})
+        ok, errors = verify_train_receipt(forged)
+        self.assertFalse(ok)
+        self.assertIn("at-rest tolerances are not the factory's tolerances", errors)
+
+    def test_a_train_receipt_is_signed_when_there_is_a_key(self):
+        self.assertEqual(verify_train_receipt(self.signed, signing_key="k"), (True, []))
+        self.assertFalse(verify_train_receipt(self.signed, signing_key="other")[0])
+        self.assertFalse(verify_train_receipt(self.receipt, signing_key="k")[0])
+
+    def test_a_train_receipt_with_parts_missing_fails_instead_of_raising(self):
+        for payload in ({}, {"sweep": {"limits": {}}, "at_rest": {}, "verdict": "pass"}, {"sweep": 3}):
+            with self.subTest(payload):
+                self.assertFalse(verify_train_receipt(build_signed_receipt("gear-train", payload))[0])
 
     def test_backlash_outside_the_band_is_rejected(self):
         report = {**self.good, "design_backlash_mm": 0.3}

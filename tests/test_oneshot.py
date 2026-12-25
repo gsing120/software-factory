@@ -252,6 +252,18 @@ class CacheTests(Workspace):
     def hits(self, receipt):
         return {name for name, row in by_id(receipt).items() if row["cache"] == "hit"}
 
+    def test_replay_does_not_write_through_a_link(self):
+        code = "import os; open('new','w').write('made'); os.replace('new', 'out.txt')"
+        make = spec(step("make", code, outputs=["out.txt"]))
+        self.run_plan(make, workdir=self.tmp / "first")
+        work, outside = self.tmp / "second", self.tmp / "outside.txt"
+        work.mkdir()
+        outside.write_text("mine")
+        (work / "out.txt").symlink_to(outside)
+        row = by_id(self.run_plan(make, workdir=work))["make"]
+        self.assertNotEqual(row["cache"], "hit")
+        self.assertEqual(((work / "out.txt").read_text(), outside.read_text()), ("made", "mine"))
+
     def test_second_run_replays_everything_with_the_same_results(self):
         cold, warm = self.run_plan(self.diamond()), self.run_plan(self.diamond())
         self.assertEqual(self.hits(cold), set())

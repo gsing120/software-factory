@@ -723,6 +723,7 @@ class FactoryEngine:
                                     sealed_hashes=sealed_hashes,
                                     env=coder_env,
                                     diff_text=rb_diff,
+                                    gate_cache_dir=self._gate_cache_dir,
                                     policy=policy,
                                 )
                                 if rb_gates_ok:

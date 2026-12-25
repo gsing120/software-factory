@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
+from software_factory.action_cache import ActionCache
 from software_factory.config import FactoryConfig, GateConfig
 from software_factory.decay import AttentionLedger
 from software_factory.engine import FactoryEngine
 from software_factory.gate_cache import gate_cache_key, run_gate_cached
 from software_factory.gates import run_all_gates, run_gate
 from software_factory.ledger import FactoryLedger
-from software_factory.models import FactoryState, WorkOrder
+from software_factory.models import FactoryState, GateResult, WorkOrder
 from software_factory.runners import MockRunner
 
 
@@ -96,6 +101,67 @@ class GateCacheTests(unittest.TestCase):
             self.assertTrue(res_m.passed)
             self.assertFalse(hit_m)
             self.assertEqual(mut_stats.get("toctou_skipped"), 1)
+
+
+class GateCacheSoundnessTests(unittest.TestCase):
+    """A stored pass must never stand in for a gate that would fail now."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.wt = self.root / "wt"
+        self.wt.mkdir()
+
+    def gate(self, command: str, name: str = "test", **kwargs: Any) -> tuple[bool, bool]:
+        result, hit = run_gate_cached(
+            name, command, self.wt, cache_dir=self.root / "cache", runner_fn=run_gate, **kwargs)
+        return result.passed, hit
+
+    def test_a_change_under_a_build_directory_is_seen(self) -> None:
+        for folder in ("build", "dist", "venv", "node_modules"):
+            with self.subTest(folder):
+                target = self.wt / folder / "out.txt"
+                target.parent.mkdir()
+                target.write_text("good", encoding="utf-8")
+                command = f"grep -q good {folder}/out.txt"
+                self.assertEqual(self.gate(command), (True, False))
+                target.write_text("bad", encoding="utf-8")
+                self.assertEqual(self.gate(command), (False, False))
+
+    def test_losing_the_executable_bit_is_seen(self) -> None:
+        script = self.wt / "run.sh"
+        script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+        self.assertEqual(self.gate("./run.sh"), (True, False))
+        script.chmod(0o644)
+        self.assertEqual(self.gate("./run.sh"), (False, False))
+
+    def test_the_environment_the_gate_really_gets_is_part_of_the_key(self) -> None:
+        with mock.patch.dict(os.environ, {"GATE_MODE": "ok"}):
+            self.assertEqual(self.gate('test "$GATE_MODE" = ok'), (True, False))
+            self.assertEqual(self.gate('test "$GATE_MODE" = ok'), (True, True))
+            os.environ["GATE_MODE"] = "broken"
+            self.assertEqual(self.gate('test "$GATE_MODE" = ok'), (False, False))
+
+    def test_a_pass_from_one_policy_is_not_reused_under_another(self) -> None:
+        self.assertEqual(self.gate("true", policy="open"), (True, False))
+        self.assertEqual(self.gate("true", policy="sandboxed"), (True, False))
+        self.assertEqual(self.gate("true", policy="open"), (True, True))
+
+    def test_the_holdout_gate_always_runs(self) -> None:
+        for _ in range(2):
+            self.assertEqual(self.gate("true", name="holdout"), (True, False))
+
+    def test_a_planted_pass_is_not_served_when_there_is_a_key(self) -> None:
+        with mock.patch.dict(os.environ, {"SF_RECEIPT_KEY": "k"}):
+            self.assertEqual(self.gate("true"), (True, False))
+            self.assertEqual(self.gate("true"), (True, True))
+            key, _ = gate_cache_key(self.wt, "test", "false")
+            planted = GateResult(name="test", command="false", exit_code=0, passed=True, duration_s=0.0,
+                                 output_tail="", output_sha256="0" * 64)
+            ActionCache(self.root / "cache").put(key, json.dumps(planted.to_dict()).encode("utf-8"), metadata={})
+            self.assertEqual(self.gate("false"), (False, False))
 
 
 class SandboxedGateTests(unittest.TestCase):

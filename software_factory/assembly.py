@@ -838,34 +838,48 @@ def _judge(r: Mapping[str, Any], lim: TrainLimits) -> dict[str, Any]:
     return {"checks": checks, "verdict": "pass" if all(c["passed"] for c in checks) else "reject"}
 
 
-def train_receipt(spec: PlanetarySpec = PlanetarySpec(), *, steps: int = 12) -> dict[str, Any]:
+AT_REST = Tolerances(max_penetration_mm=1e-6, require_supported=True, min_support_margin_mm=50.0)
+
+
+def train_receipt(spec: PlanetarySpec = PlanetarySpec(), *, steps: int = 12, signing_key: str = "") -> dict[str, Any]:
     """Seal the sweep together with a whole-assembly spatial receipt."""
     asm = build_planetary(spec)
     drive_sun(asm, 0.0)
     parts = asm.placed()
     spatial = build_spatial_receipt(
-        parts, Tolerances(max_penetration_mm=1e-6, require_supported=True, min_support_margin_mm=50.0),
-        title="planetary train at rest", ground_z=GROUND_Z, exact_within_mm=1.0,
+        parts, AT_REST, title="planetary train at rest", ground_z=GROUND_Z, exact_within_mm=1.0,
         densities={name: DENSITY[p.material] for name, p in asm.parts.items()})
     sweep = verify_train(spec, steps=steps)
     both = sweep["verdict"] == "pass" and spatial["verdict"] == "pass"
     return build_signed_receipt(TOOL, {"spec": _rounded(asdict(spec)), "sweep": sweep, "at_rest": spatial,
-                                       "verdict": "pass" if both else "reject"})
+                                       "verdict": "pass" if both else "reject"}, signing_key=signing_key)
 
 
-def verify_train_receipt(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
-    """Check both seals and recompute both verdicts from the recorded numbers."""
-    ok, errors = verify_signed_receipt(dict(receipt), expected_tool=TOOL)
+def verify_train_receipt(receipt: Mapping[str, Any], *, signing_key: str = "") -> tuple[bool, list[str]]:
+    """Check both seals and recompute both verdicts from the recorded numbers.
+
+    The limits come from this module, never from the receipt. Without a key,
+    invented measurements that agree with each other still pass: only the
+    signature, or running ``verify_train`` again, shows who measured what.
+    """
+    ok, errors = verify_signed_receipt(dict(receipt), expected_tool=TOOL, signing_key=signing_key)
     if not ok:
         return False, errors
-    sweep = receipt["sweep"]
-    judged = _judge(sweep, TrainLimits(**sweep["limits"]))
-    if by_check(judged["checks"]) != by_check(sweep["checks"]) or judged["verdict"] != sweep["verdict"]:
-        errors.append("sweep verdict does not follow from its measurements")
-    errors += verify_spatial_receipt(receipt["at_rest"])[1]
-    want = "pass" if judged["verdict"] == receipt["at_rest"]["verdict"] == "pass" else "reject"
-    if receipt["verdict"] != want:
-        errors.append(f"verdict should be {want!r}")
+    try:
+        sweep, rest = receipt["sweep"], receipt["at_rest"]
+        judged = _judge(sweep, TrainLimits())
+        if sweep["limits"] != asdict(TrainLimits()):
+            errors.append("sweep limits are not the factory's limits")
+        if rest.get("tolerances") != _rounded(asdict(AT_REST)):
+            errors.append("at-rest tolerances are not the factory's tolerances")
+        if by_check(judged["checks"]) != by_check(sweep["checks"]) or judged["verdict"] != sweep["verdict"]:
+            errors.append("sweep verdict does not follow from its measurements")
+        errors += verify_spatial_receipt(rest)[1]
+        want = "pass" if judged["verdict"] == rest["verdict"] == "pass" else "reject"
+        if receipt["verdict"] != want:
+            errors.append(f"verdict should be {want!r}")
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        errors.append(f"receipt is malformed: {type(exc).__name__}: {exc}")
     return not errors, errors
 
 

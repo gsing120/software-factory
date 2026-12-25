@@ -877,7 +877,7 @@ class _Executor:
             return None
         for rel, data in files.items():
             target = self.workdir / rel if self.workdir else Path(rel)
-            if not target.parent.resolve().is_relative_to(self.workdir or Path()):
+            if target.is_symlink() or not target.parent.resolve().is_relative_to(self.workdir or Path()):
                 return None
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
@@ -1341,13 +1341,14 @@ def _dispatch(args: argparse.Namespace) -> int:
             print(f"{name:15s} {summary}")
         return 0
     if args.command == "verify-receipt":
-        ok, errors = verify_oneshot_receipt_file(
-            args.path, signing_key=os.environ.get("SF_RECEIPT_KEY", ""), workdir=args.workdir or None
-        )
+        key = os.environ.get("SF_RECEIPT_KEY", "")
+        ok, errors = verify_oneshot_receipt_file(args.path, signing_key=key, workdir=args.workdir or None)
         if args.json:
-            print(json.dumps({"ok": ok, "errors": errors}, indent=1))
+            print(json.dumps({"ok": ok, "authenticated": bool(ok and key), "errors": errors}, indent=1))
         else:
             print(f"Receipt {'VALID' if ok else 'INVALID'}: {args.path}")
+            if ok and not key:
+                print("  unsigned check: contents match their own hash; author not checked (set SF_RECEIPT_KEY)")
             for error in errors:
                 print(f"  - {error}")
         return 0 if ok else 1

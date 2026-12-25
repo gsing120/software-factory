@@ -93,10 +93,12 @@ after an edit most tests run again. That is slower than guessing, and never stal
 Each step is a link in a hash chain with its times, exit code, output hashes,
 cache state and check result. `verify-receipt` runs nothing. It checks the hashes,
 then recomputes the verdict, the critical path, the counts and the ratio from the
-steps, so a receipt that was edited and hashed again still fails.
+steps, so changing the verdict or the counts and hashing again still fails. Editing
+the steps as well, so that everything agrees, is only caught by a signature.
 
 Set `SF_RECEIPT_KEY` to sign receipts. Without it a receipt proves that it was not
-altered by accident or carelessly. It does not prove who wrote it.
+altered by accident or carelessly. It does not prove who wrote it, and
+`verify-receipt` says so under `VALID`.
 
 A speed-up is only printed against a receipt from the same plan on the same input
 files, run with `--sequential --no-cache`:
