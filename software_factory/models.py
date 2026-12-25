@@ -6,6 +6,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from .ids import LessonId
+from .lifecycle import (
+    AttemptOutcome,
+    LessonStatus,
+    OrderStatus,
+    ReviewDecision,
+    RunStatus,
+    advance,
+    parse_state,
+)
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -160,9 +171,17 @@ class ReviewFinding:
         )
 
 
+def _review_decision(raw: object) -> ReviewDecision:
+    """Anything a reviewer says that is not a known decision asks for changes."""
+    try:
+        return parse_state(ReviewDecision, raw)
+    except ValueError:
+        return ReviewDecision.REQUEST_CHANGES
+
+
 @dataclass
 class ReviewVerdict:
-    decision: str = "approve"  # approve | request_changes | escalate
+    decision: ReviewDecision = ReviewDecision.APPROVE
     summary: str = ""
     findings: list[ReviewFinding] = field(default_factory=list)
     model_id: str = ""
@@ -182,7 +201,7 @@ class ReviewVerdict:
         if not data:
             return None
         return cls(
-            decision=str(data.get("decision", "request_changes")),
+            decision=_review_decision(data.get("decision")),
             summary=str(data.get("summary", "")),
             findings=[ReviewFinding.from_dict(f) for f in data.get("findings", [])],
             model_id=str(data.get("model_id", "")),
@@ -200,8 +219,14 @@ class AttemptRecord:
     duration_s: float = 0.0
     gates: list[GateResult] = field(default_factory=list)
     review: ReviewVerdict | None = None
-    outcome: str = "pending"  # passed | gate_failed | review_rejected | escalated | error | tamper
+    outcome: AttemptOutcome = AttemptOutcome.PENDING
     reason: str = ""
+
+    def set_outcome(self, new: AttemptOutcome) -> None:
+        """Move ``outcome``; an illegal move raises, a repeat is a no-op."""
+        current = parse_state(AttemptOutcome, self.outcome)
+        if new != current:
+            self.outcome = advance(current, new)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -228,7 +253,7 @@ class AttemptRecord:
             duration_s=float(data.get("duration_s", 0.0)),
             gates=[GateResult.from_dict(g) for g in data.get("gates", [])],
             review=ReviewVerdict.from_dict(data.get("review")),
-            outcome=str(data.get("outcome", "pending")),
+            outcome=parse_state(AttemptOutcome, data.get("outcome") or "pending"),
             reason=str(data.get("reason", "")),
         )
 
@@ -249,7 +274,7 @@ class WorkOrder:
     complexity: float = 0.3
     tags: list[str] = field(default_factory=list)
     priority: int = 10
-    status: str = "pending"  # pending | running | done | failed | blocked
+    status: OrderStatus = OrderStatus.PENDING
     assigned_tier: str = ""
     attempts: list[AttemptRecord] = field(default_factory=list)
     branch: str = ""
@@ -266,6 +291,12 @@ class WorkOrder:
             if rec.review:
                 acc = acc + rec.review.tokens
         return acc
+
+    def set_status(self, new: OrderStatus) -> None:
+        """Move ``status``; an illegal move raises, a repeat is a no-op."""
+        current = parse_state(OrderStatus, self.status)
+        if new != current:
+            self.status = advance(current, new)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -311,7 +342,7 @@ class WorkOrder:
             complexity=float(data.get("complexity", 0.3)),
             tags=[str(x) for x in data.get("tags", [])],
             priority=int(data.get("priority", 10)),
-            status=str(data.get("status", "pending")),
+            status=parse_state(OrderStatus, data.get("status") or "pending"),
             assigned_tier=str(data.get("assigned_tier", "")),
             attempts=[AttemptRecord.from_dict(a) for a in data.get("attempts", [])],
             branch=str(data.get("branch", "")),
@@ -383,12 +414,18 @@ class FailureLesson:
     created_at: str = field(default_factory=utc_now_iso)
     hit_count: int = 1
     category: str = ""
-    status: str = "observed"  # observed | proposed_check | enforced_rule | enforced_test | dismissed
+    status: LessonStatus = LessonStatus.OBSERVED
     check_id: str = ""
     sample_bad_snippet: str = ""
     fix_guidance: str = ""
     banned_pattern: str = ""
     blocks_prevented: int = 0
+
+    def set_status(self, new: LessonStatus) -> None:
+        """Move ``status``; an illegal move raises, a repeat is a no-op."""
+        current = parse_state(LessonStatus, self.status)
+        if new != current:
+            self.status = advance(current, new)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -410,14 +447,14 @@ class FailureLesson:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FailureLesson:
         return cls(
-            id=str(data["id"]),
+            id=LessonId(str(data["id"])),
             signature=str(data.get("signature", "")),
             file_globs=[str(x) for x in data.get("file_globs", [])],
             lesson=str(data.get("lesson", "")),
             created_at=str(data.get("created_at", utc_now_iso())),
             hit_count=int(data.get("hit_count", 1)),
             category=str(data.get("category", "")),
-            status=str(data.get("status", "observed")),
+            status=parse_state(LessonStatus, data.get("status") or "observed"),
             check_id=str(data.get("check_id", "")),
             sample_bad_snippet=str(data.get("sample_bad_snippet", "")),
             fix_guidance=str(data.get("fix_guidance", "")),
@@ -434,7 +471,7 @@ class FactoryState:
     mode: str
     orders: list[WorkOrder] = field(default_factory=list)
     total_usage: TokenUsage = field(default_factory=TokenUsage)
-    status: str = "planned"  # planned | running | completed | failed | budget_exceeded
+    status: RunStatus = RunStatus.PLANNED
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
     error: str = ""
@@ -450,6 +487,12 @@ class FactoryState:
             acc = acc + order.total_usage()
         self.total_usage = acc
         return acc
+
+    def set_status(self, new: RunStatus) -> None:
+        """Move ``status``; an illegal move raises, a repeat is a no-op."""
+        current = parse_state(RunStatus, self.status)
+        if new != current:
+            self.status = advance(current, new)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -474,7 +517,7 @@ class FactoryState:
             repo_root=str(data.get("repo_root", ".")),
             base_branch=str(data.get("base_branch", "main")),
             mode=str(data.get("mode", "light")),
-            status=str(data.get("status", "planned")),
+            status=parse_state(RunStatus, data.get("status") or "planned"),
             created_at=str(data.get("created_at", utc_now_iso())),
             updated_at=str(data.get("updated_at", utc_now_iso())),
             total_usage=TokenUsage.from_dict(data.get("total_usage")),

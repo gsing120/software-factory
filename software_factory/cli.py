@@ -23,6 +23,7 @@ from .bans import (
 )
 from .blueprints import BLUEPRINTS, build_rattle_arena_runner
 from .config import (
+    ConfigError,
     VALID_ROUTING_PRESETS,
     VALID_SPINES,
     FactoryConfig,
@@ -32,6 +33,7 @@ from .doctor import audit_repo
 from .engine import FactoryEngine
 from .fastlane import benchmark_commands, demo_fastlane, plan_fastlane, scan_repo
 from .gates import verify_receipt_file
+from .ids import HmacKey, key_text
 from .intake import fetch_github_issues, parse_markdown_spec
 from .learning import (
     demo_learning,
@@ -348,7 +350,9 @@ def _cmd_model(args: argparse.Namespace) -> int:
             exported = str(export_obj(mesh, out))
         elif ext == ".glb":
             from .mesh import MaterialSpec, MeshPart, export_glb
-            exported = str(export_glb([MeshPart(name="mesh", mesh=mesh, material=MaterialSpec())], out))
+            part = MeshPart(name="mesh", category="part", material="mesh", mesh=mesh)
+            materials = {"mesh": MaterialSpec(name="mesh", color_hex="#b8bcc4")}
+            exported = str(export_glb([part], materials, out))
         elif ext == ".3mf":
             from .mesh import export_3mf
             exported = str(export_3mf(mesh, out))
@@ -588,7 +592,7 @@ def _cmd_recall(args: argparse.Namespace) -> int:
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
-    cfg = FactoryConfig.load(repo_root=repo)
+    cfg = FactoryConfig.load(repo_root=repo, strict=False)
     report = audit_repo(repo, cfg)
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
@@ -817,7 +821,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 def _cmd_verify_receipt(args: argparse.Namespace) -> int:
     from .attestation import verify_any_receipt_file
 
-    key = args.key if args.key is not None else os.environ.get("SF_RECEIPT_KEY", "")
+    key = key_text(args.key if args.key is not None else HmacKey.from_env())
     repo_arg = getattr(args, "repo", "") or ""
     workdir_arg = getattr(args, "workdir", "") or ""
     res = verify_any_receipt_file(
@@ -847,7 +851,7 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
 def _cmd_attest(args: argparse.Namespace) -> int:
     from .attestation import attest_receipt_file
 
-    key = args.key if args.key is not None else os.environ.get("SF_RECEIPT_KEY", "")
+    key = key_text(args.key if args.key is not None else HmacKey.from_env())
     if not key:
         print("error: DSSE attestation requires --key or SF_RECEIPT_KEY", file=sys.stderr)
         return 2
@@ -3388,4 +3392,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2

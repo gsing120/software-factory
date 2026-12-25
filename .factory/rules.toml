@@ -93,3 +93,39 @@ allow_prefixes = ["software_factory"]
 message = "software_factory must stay Python 3.11+ standard library only with zero third-party runtime dependencies. Replace third-party imports with stdlib modules (urllib, tomllib, sqlite3, ast, subprocess)."
 test_positive = "import requests\n"
 test_negative = "import urllib.request\nfrom software_factory.models import GateResult\n"
+
+[[rules]]
+id = "SF-VOCAB"
+severity = "error"
+engine = "python_ast"
+scope = "diff_added"
+file_globs = ["software_factory/*.py"]
+ast_check = "vocab_literal"
+message = "A state word that no lifecycle knows. Comparing with a typo is a silent False. Use the enum member from software_factory/lifecycle.py, for example OrderStatus.FAILED."
+test_positive = "if order.status == 'faild':\n    pass\n"
+test_negative = "if order.status == 'failed':\n    pass\n"
+
+[[rules]]
+id = "SF-LIFECYCLE"
+severity = "error"
+engine = "python_ast"
+scope = "repo_ratchet"
+file_globs = ["software_factory/*.py", "!software_factory/lifecycle.py", "!software_factory/models.py"]
+ast_check = "lifecycle_assign"
+max_count = 27
+initial_count = 27
+message = "Direct assignment skips the transition table. Use order.set_status(OrderStatus.DONE), which raises on an illegal move."
+test_positive = "order.status = new_status\n"
+test_negative = "order.set_status(new_status)\n"
+
+[[rules]]
+id = "SF-BRAND-BYPASS"
+severity = "error"
+engine = "python_ast"
+scope = "diff_added"
+file_globs = ["software_factory/*.py", "!software_factory/ids.py"]
+ast_check = "banned_call"
+banned_calls = ["str.__new__", "int.__new__", "object.__new__"]
+message = "This builds a branded id without validating it. Call the type, for example OrderId(value)."
+test_positive = "x = str.__new__(OrderId, 'junk')\n"
+test_negative = "x = OrderId('wo-1')\n"

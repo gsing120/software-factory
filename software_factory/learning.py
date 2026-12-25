@@ -28,35 +28,46 @@ from typing import Any
 
 from .bans import BanRule, scan_repo_baseline, self_test_rules, upsert_rule_in_file
 from .ledger import FactoryLedger
+from .lifecycle import FailureCategory
 from .models import FailureLesson, utc_now_iso
 
 ENFORCED_SECTION_HEADER = "## Enforced Deterministically (Not Injected Into Prompts)"
 
-# category -> (keywords, heal action, safe to auto-apply, needs human)
-_TAXONOMY: list[tuple[str, tuple[str, ...], str, bool, bool]] = [
-    ("tamper", ("tamper", "sealed", "holdout", "hash mismatch"),
-     "quarantine work order and escalate to human steering", False, True),
-    ("contract", (
-        "contract", "ensures", "weakening", "clause",
-        "assert-removed", "skip-added", "deleted-test-file",
-        "threshold-lowered", "diff weakening",
-    ),
-     "route to Carbon contract review; never weaken the clause automatically", False, True),
-    ("auth", ("auth", "rate limit", "429", "credential", "login"),
-     "pause loop, back off, and ask human to reauthorize", False, True),
-    ("context", ("context", "token", "too long", "overflow"),
-     "shrink context pack, diff-only retry, keep lessons", True, False),
-    ("timeout", ("timeout", "timed out", "deadline"),
-     "split work order, raise tier, retry once with smaller scope", True, False),
-    ("typecheck", ("typecheck", "mypy", "type error", "tsc"),
-     "retry with failing gate tail and matched lessons, escalate tier on repeat", True, False),
-    ("ban", ("banned [", "ban_guard", "ratchet exceeded"),
-     "retry with ban remediation message; fix root cause and never suppress the check", True, False),
-    ("lint", ("lint", "ruff", "eslint", "format"),
-     "auto-format scope files and rerun lint gate only", True, False),
-    ("test", ("test", "assert", "failed", "failure"),
-     "retry with counterexample and matched lessons, escalate tier on repeat", True, False),
-]
+# category -> (keywords, heal action, safe to auto-apply, needs human). Order is match order.
+_TAXONOMY: dict[FailureCategory, tuple[tuple[str, ...], str, bool, bool]] = {
+    FailureCategory.TAMPER: (
+        ("tamper", "sealed", "holdout", "hash mismatch"),
+        "quarantine work order and escalate to human steering", False, True),
+    FailureCategory.CONTRACT: (
+        ("contract", "ensures", "weakening", "clause",
+         "assert-removed", "skip-added", "deleted-test-file",
+         "threshold-lowered", "diff weakening"),
+        "route to Carbon contract review; never weaken the clause automatically", False, True),
+    FailureCategory.AUTH: (
+        ("auth", "unauthorized", "authentication", "authorization", "rate limit", "429", "credential", "login"),
+        "pause loop, back off, and ask human to reauthorize", False, True),
+    FailureCategory.CONTEXT: (
+        ("context", "token", "too long", "overflow"),
+        "shrink context pack, diff-only retry, keep lessons", True, False),
+    FailureCategory.TIMEOUT: (
+        ("timeout", "timeouterror", "timed out", "deadline"),
+        "split work order, raise tier, retry once with smaller scope", True, False),
+    FailureCategory.TYPECHECK: (
+        ("typecheck", "mypy", "type error", "tsc"),
+        "retry with failing gate tail and matched lessons, escalate tier on repeat", True, False),
+    FailureCategory.BAN: (
+        ("banned [", "ban_guard", "ratchet exceeded"),
+        "retry with ban remediation message; fix root cause and never suppress the check", True, False),
+    FailureCategory.LINT: (
+        ("lint", "ruff", "eslint", "format"),
+        "auto-format scope files and rerun lint gate only", True, False),
+    FailureCategory.TEST: (
+        ("test", "assert", "assertion", "assertionerror", "failed", "failure"),
+        "retry with counterexample and matched lessons, escalate tier on repeat", True, False),
+    FailureCategory.UNKNOWN: (
+        (),
+        "record lesson, retry once at higher tier, then human steering", False, True),
+}
 
 
 def may_auto_promote_check(
@@ -128,15 +139,49 @@ LOOPS = [
 ]
 
 
-def classify_failure(text: str) -> dict[str, Any]:
+# When a named gate failed, the gate says what kind of failure it is; its output does not.
+_GATE_CATEGORY: dict[str, FailureCategory] = {
+    "typecheck": FailureCategory.TYPECHECK,
+    "lint": FailureCategory.LINT,
+    "unslop_guard": FailureCategory.LINT,
+    "ban_guard": FailureCategory.BAN,
+    "rattle_shield": FailureCategory.BAN,
+    "test": FailureCategory.TEST,
+    "acceptance": FailureCategory.TEST,
+    "holdout": FailureCategory.TEST,
+    "rattle_fastlane": FailureCategory.TEST,
+    "teardown_completeness": FailureCategory.TEST,
+    "sealed_integrity": FailureCategory.TAMPER,
+    "rattle_contract_guard": FailureCategory.CONTRACT,
+    "contract_guard": FailureCategory.CONTRACT,
+    "diff_weakening": FailureCategory.CONTRACT,
+    "diff_weakening_guard": FailureCategory.CONTRACT,
+    "policy": FailureCategory.CONTRACT,
+}
+
+
+def _mentions(text: str, keyword: str) -> bool:
+    """Whole-word match with simple endings, so ``auth`` does not match ``author``."""
+    head = r"(?<![a-z0-9])" if keyword[:1].isalnum() else ""
+    tail = r"(?:s|es|ed|ing)?(?![a-z0-9])" if keyword[-1:].isalnum() else ""
+    return re.search(head + re.escape(keyword) + tail, text) is not None
+
+
+def classify_failure(text: str, gate: str = "") -> dict[str, Any]:
+    named = "test" if gate.startswith("extra_") else gate
+    if named in _GATE_CATEGORY:
+        return _verdict_for(_GATE_CATEGORY[named])
     lowered = text.lower()
-    for category, keywords, action, safe, human in _TAXONOMY:
-        if any(keyword in lowered for keyword in keywords):
-            return {"category": category, "heal_action": action,
-                    "auto_apply": safe, "needs_human": human}
-    return {"category": "unknown",
-            "heal_action": "record lesson, retry once at higher tier, then human steering",
-            "auto_apply": False, "needs_human": True}
+    category = next(
+        (c for c, (keywords, *_) in _TAXONOMY.items() if any(_mentions(lowered, k) for k in keywords)),
+        FailureCategory.UNKNOWN,
+    )
+    return _verdict_for(category)
+
+
+def _verdict_for(category: FailureCategory) -> dict[str, Any]:
+    _, action, safe, human = _TAXONOMY[category]
+    return {"category": category, "heal_action": action, "auto_apply": safe, "needs_human": human}
 
 
 def _slug_id(raw: str) -> str:

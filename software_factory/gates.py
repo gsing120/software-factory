@@ -20,6 +20,7 @@ from .ecosystem import (
     review_diff_weakening,
     run_unslop_scan,
 )
+from .ids import HmacKey, key_text
 from .models import GateResult, ProofArtifact, Receipt, ReviewVerdict, TokenUsage, WorkOrder
 from .proof import verify_proof_artifacts
 
@@ -485,11 +486,14 @@ def check_shield_gate(
     fail_under: int = 80,
 ) -> GateResult:
     """Run Rattle Shield security scan as a deterministic factory gate."""
-    from .shield import scan_diff_text, scan_repo
+    from .shield import scan_diff_text, scan_path
 
     start = time.monotonic()
-    rep = scan_diff_text(diff_text, repo_root=worktree_path) if diff_text.strip() else scan_repo(worktree_path, fail_under=fail_under)
-    passed = rep.get("verdict") == "win"
+    if diff_text.strip():
+        rep = scan_diff_text(diff_text, repo_root=worktree_path, fail_under=fail_under)
+    else:
+        rep = scan_path(worktree_path, fail_under=fail_under)
+    passed = rep.get("verdict") == "pass"
     msg = (
         f"rattle_shield verdict={rep.get('verdict')} score={rep.get('score')} "
         f"findings={len(rep.get('findings') or [])}"
@@ -764,13 +768,13 @@ def build_receipt(
     review: ReviewVerdict | None,
     usage: TokenUsage,
     sealed_files_verified: list[str],
-    signing_key: str | None = None,
+    signing_key: HmacKey | str | None = None,
     proofs: list[ProofArtifact] | None = None,
     proof_card_path: str = "",
     proof_dir: str = "",
 ) -> Receipt:
     """Build a canonical offline-verifiable receipt (Receipt v2.0, SHA-256 + optional HMAC)."""
-    key = os.environ.get("SF_RECEIPT_KEY", "") if signing_key is None else signing_key
+    key = key_text(HmacKey.from_env() if signing_key is None else signing_key)
     route = [
         {"attempt": str(rec.attempt), "tier": rec.tier, "model_id": rec.model_id, "outcome": rec.outcome}
         for rec in order.attempts

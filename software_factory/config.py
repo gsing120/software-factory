@@ -2,11 +2,51 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import tomllib
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+
+
+class ConfigError(ValueError):
+    """A policy file that cannot be trusted as written."""
+
+    def __init__(self, table: str, key: str, hint: str) -> None:
+        self.table, self.key, self.hint = table, key, hint
+        where = " ".join(part for part in (f"[{table}]" if table else "", key) if part)
+        super().__init__(f"{where} {hint}".strip())
+
+
+def nearest(name: str, known: Iterable[str]) -> str:
+    """The tail of an unknown-name message: the closest known name, or all of them."""
+    names = sorted(known)
+    close = difflib.get_close_matches(name, names, n=1, cutoff=0.6)
+    return f" Did you mean {close[0]}?" if close else f" Known: {', '.join(names)}."
+
+
+_KINDS: dict[str, tuple[type | tuple[type, ...], str]] = {
+    "str": (str, "a string"),
+    "bool": (bool, "true or false"),
+    "int": (int, "a whole number"),
+    "float": ((int, float), "a number"),
+    "tuple[str, ...]": (list, "a list of strings"),
+}
+
+
+def typed_value(table: str, key: str, value: object, annotation: str) -> object:
+    """Check a TOML value against a field annotation. Nothing is coerced between kinds."""
+    kind, label = _KINDS[annotation]
+    good = isinstance(value, kind) and (annotation == "bool" or not isinstance(value, bool))
+    if good and annotation == "tuple[str, ...]":
+        good = all(isinstance(item, str) for item in value)
+    if not good:
+        raise ConfigError(table, key, f"must be {label}, got {type(value).__name__}")
+    if annotation == "float":
+        return float(value)
+    return tuple(value) if annotation == "tuple[str, ...]" else value
 
 
 @dataclass(frozen=True)
@@ -308,6 +348,69 @@ class GateConfig:
 
 
 @dataclass
+class CheckConfig:
+    """``[check]``: how ``sf check`` runs."""
+
+    typecheck: str = "auto"
+    full_timeout_s: int = 1800
+    strict: bool = False
+
+
+@dataclass
+class MemoryConfig:
+    """``[memory]``: which instruction files the audit reads."""
+
+    sources: tuple[str, ...] = ("AGENTS.md", "SKILL.md", "CONTRIBUTING.md")
+    require_registration: bool = False
+    judgment_cap_bps: int = 3000
+
+
+TYPECHECK_MODES = ("auto", "required", "off")
+_TIERS = ("orchestrator", "coder", "coder_retry", "hard", "reviewer", "reviewer_hard", "triage")
+
+
+def _schema(cls: type, *, skip: tuple[str, ...] = ()) -> dict[str, str]:
+    return {f.name: str(f.type) for f in fields(cls) if f.name not in skip}
+
+
+def _read_table(
+    table: str, data: object, homes: Mapping[str, Mapping[str, str]], strict: bool,
+    schema: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    known = homes[table] if schema is None else schema
+    if not isinstance(data, dict):
+        raise ConfigError(table, "", "must be a table")
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        if key in known:
+            out[key] = typed_value(table, key, value, known[key])
+        elif strict:
+            home = next((name for name, other in homes.items() if key in other), "")
+            hint = (f"is not a setting in [{table}]. It belongs in [{home}]." if home
+                    else f"is not a setting.{nearest(key, known)}")
+            raise ConfigError(table, key, hint)
+    return out
+
+
+def _env_number(environ: Mapping[str, str], name: str, cast: Callable[[str], int] | Callable[[str], float]) -> Any:
+    try:
+        return cast(environ[name])
+    except ValueError:
+        raise ConfigError("", name, "must be a number") from None
+
+
+def parse_factory_toml(text: str, *, strict: bool = True) -> FactoryConfig:
+    """Build a config from TOML text alone: no files, no environment."""
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError("", "factory.toml", f"is not valid TOML: {exc}") from exc
+    config = FactoryConfig._from_toml_dict(raw, strict=strict)
+    config.validate()
+    return config
+
+
+@dataclass
 class FactoryConfig:
     """Top-level configuration loaded from ``factory.toml`` and ``SF_*`` env vars."""
 
@@ -328,6 +431,8 @@ class FactoryConfig:
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     gates: GateConfig = field(default_factory=GateConfig)
     models: dict[str, ModelProfile] = field(default_factory=default_model_profiles)
+    check: CheckConfig = field(default_factory=CheckConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
 
     def validate(self) -> None:
         if self.mode not in {"light", "dark"}:
@@ -340,6 +445,12 @@ class FactoryConfig:
             raise ValueError(
                 f"factory.routing_preset must be one of {VALID_ROUTING_PRESETS}, got {self.routing_preset!r}"
             )
+        if self.check.typecheck not in TYPECHECK_MODES:
+            raise ConfigError("check", "typecheck", f"must be one of: {', '.join(TYPECHECK_MODES)}")
+        if self.check.full_timeout_s <= 0:
+            raise ConfigError("check", "full_timeout_s", "must be positive")
+        if not 0 <= self.memory.judgment_cap_bps <= 10000:
+            raise ConfigError("memory", "judgment_cap_bps", "must be between 0 and 10000")
         self.budget.validate()
         for required in ("orchestrator", "coder", "coder_retry", "hard", "reviewer"):
             if required not in self.models:
@@ -358,6 +469,8 @@ class FactoryConfig:
         repo_root: Path | None = None,
         config_path: Path | None = None,
         env: dict[str, str] | None = None,
+        *,
+        strict: bool = True,
     ) -> FactoryConfig:
         environ = dict(os.environ if env is None else env)
         cfg = cls()
@@ -370,9 +483,9 @@ class FactoryConfig:
                 target_path = candidate
 
         if target_path is not None and target_path.is_file():
-            raw = tomllib.loads(target_path.read_text(encoding="utf-8"))
-            explicit_models = bool(raw.get("models"))
-            cfg = cls._from_toml_dict(raw)
+            text = target_path.read_text(encoding="utf-8")
+            cfg = parse_factory_toml(text, strict=strict)
+            explicit_models = bool(tomllib.loads(text).get("models"))
 
         # Environment overrides (SF_*)
         if environ.get("SF_SPINE"):
@@ -392,11 +505,11 @@ class FactoryConfig:
         if environ.get("SF_MODE"):
             cfg.mode = environ["SF_MODE"].strip().lower()
         if environ.get("SF_MAX_TOKENS"):
-            cfg.budget.max_total_tokens = int(environ["SF_MAX_TOKENS"])
+            cfg.budget.max_total_tokens = _env_number(environ, "SF_MAX_TOKENS", int)
         if environ.get("SF_MAX_COST_USD"):
-            cfg.budget.max_cost_usd = float(environ["SF_MAX_COST_USD"])
+            cfg.budget.max_cost_usd = _env_number(environ, "SF_MAX_COST_USD", float)
         if environ.get("SF_MAX_PARALLEL"):
-            cfg.budget.max_parallel = int(environ["SF_MAX_PARALLEL"])
+            cfg.budget.max_parallel = _env_number(environ, "SF_MAX_PARALLEL", int)
         if environ.get("SF_TRANSACTIONAL_DARK"):
             cfg.transactional_dark = environ["SF_TRANSACTIONAL_DARK"].strip().lower() in {"1", "true", "yes"}
         if environ.get("SF_REBASE_ON_CONFLICT"):
@@ -412,67 +525,50 @@ class FactoryConfig:
         return cfg
 
     @classmethod
-    def _from_toml_dict(cls, raw: dict[str, Any]) -> FactoryConfig:
-        factory_tbl = raw.get("factory", {})
-        budget_tbl = raw.get("budget", {})
-        gates_tbl = raw.get("gates", {})
-        models_tbl = raw.get("models", {})
+    def _from_toml_dict(cls, raw: dict[str, Any], *, strict: bool = True) -> FactoryConfig:
+        homes = {
+            "factory": _schema(cls, skip=("budget", "gates", "models", "check", "memory")),
+            "budget": _schema(BudgetConfig),
+            "gates": _schema(GateConfig),
+            "check": _schema(CheckConfig),
+            "memory": _schema(MemoryConfig),
+        }
+        tables = (*homes, "models")
+        for name, value in raw.items():
+            if name in tables or not strict:
+                continue
+            if isinstance(value, dict):
+                close = difflib.get_close_matches(name, tables, n=1, cutoff=0.6)
+                hint = f" Did you mean [{close[0]}]?" if close else ""
+                raise ConfigError(name, "", f"is not a known table.{hint}")
+            home = next((table for table, keys in homes.items() if name in keys), "factory")
+            raise ConfigError("", name, f"is outside any table. It belongs in [{home}].")
 
-        routing_preset = str(factory_tbl.get("routing_preset", "antigravity")).strip().lower()
-        models = get_preset_profiles(routing_preset)
-        for tier, data in models_tbl.items():
-            if isinstance(data, dict):
-                models[tier] = ModelProfile.from_dict(tier, data)
+        read = {table: _read_table(table, raw.get(table, {}), homes, strict) for table in homes}
+        factory = read["factory"]
+        for name in ("mode", "runner", "spine", "routing_preset"):
+            if name in factory:
+                factory[name] = factory[name].strip().lower()
+        models = get_preset_profiles(factory.get("routing_preset", "antigravity"))
+        profile_schema = _schema(ModelProfile)
+        declared = raw.get("models", {})
+        if not isinstance(declared, dict):
+            raise ConfigError("models", "", "must be a table of tiers")
+        for tier, data in declared.items():
+            if strict and tier not in _TIERS:
+                raise ConfigError("models", tier, f"is not a routing tier.{nearest(tier, _TIERS)}")
+            values = _read_table(f"models.{tier}", data, {f"models.{tier}": profile_schema}, strict)
+            if "model_id" not in values:
+                raise ConfigError(f"models.{tier}", "model_id", "is required")
+            models[tier] = ModelProfile(**{"tier": tier, **values})
 
-        budget = BudgetConfig(
-            max_total_tokens=int(budget_tbl.get("max_total_tokens", 250_000)),
-            max_cost_usd=float(budget_tbl.get("max_cost_usd", 5.0)),
-            max_wall_seconds=int(budget_tbl.get("max_wall_seconds", 1800)),
-            max_attempts_per_order=int(budget_tbl.get("max_attempts_per_order", 4)),
-            max_helium_attempts=int(budget_tbl.get("max_helium_attempts", 2)),
-            max_parallel=int(budget_tbl.get("max_parallel", 2)),
-        )
-        raw_packs = gates_tbl.get("ban_packs", ("agent-hygiene", "python-stdlib", "ts-react"))
-        ban_packs = tuple(str(p) for p in raw_packs) if isinstance(raw_packs, (list, tuple)) else ("agent-hygiene",)
-        gates = GateConfig(
-            lint_cmd=str(gates_tbl.get("lint_cmd", "")),
-            typecheck_cmd=str(gates_tbl.get("typecheck_cmd", "")),
-            test_cmd=str(gates_tbl.get("test_cmd", "python3 -m unittest discover -s tests -v")),
-            extra_cmds=tuple(str(c) for c in gates_tbl.get("extra_cmds", ())),
-            gate_timeout_s=int(gates_tbl.get("gate_timeout_s", 180)),
-            rattle_guard=bool(gates_tbl.get("rattle_guard", False)),
-            fastlane_guard=bool(gates_tbl.get("fastlane_guard", False)),
-            ban_guard=bool(gates_tbl.get("ban_guard", True)),
-            ban_packs=ban_packs,
-            rules_file=str(gates_tbl.get("rules_file", ".factory/rules.toml")),
-            diff_weakening_guard=bool(gates_tbl.get("diff_weakening_guard", True)),
-            unslop_guard=bool(gates_tbl.get("unslop_guard", False)),
-            unslop_min_score=int(gates_tbl.get("unslop_min_score", 80)),
-            gate_cache=bool(gates_tbl.get("gate_cache", False)),
-            sandbox_gates=bool(gates_tbl.get("sandbox_gates", False)),
-            sandbox_network=str(gates_tbl.get("sandbox_network", "none")),
-            sandbox_filesystem=str(gates_tbl.get("sandbox_filesystem", "workspace")),
-            sandbox_cpu_seconds=int(gates_tbl.get("sandbox_cpu_seconds", 30)),
-            sandbox_memory_mb=int(gates_tbl.get("sandbox_memory_mb", 512)),
-        )
         return cls(
-            mode=str(factory_tbl.get("mode", "light")).lower(),
-            runner=str(factory_tbl.get("runner", "agy")).lower(),
-            spine=str(factory_tbl.get("spine", "none")).lower(),
-            routing_preset=routing_preset,
-            agy_bin=str(factory_tbl.get("agy_bin", "")),
-            cmd_template=str(factory_tbl.get("cmd_template", "")),
-            base_branch=str(factory_tbl.get("base_branch", "main")),
-            keep_failed_worktrees=bool(factory_tbl.get("keep_failed_worktrees", True)),
-            transactional_dark=bool(factory_tbl.get("transactional_dark", False)),
-            rebase_on_conflict=bool(factory_tbl.get("rebase_on_conflict", True)),
-            decay_context=bool(factory_tbl.get("decay_context", True)),
-            decay_threshold=float(factory_tbl.get("decay_threshold", 0.20)),
-            agent_timeout_s=int(factory_tbl.get("agent_timeout_s", 300)),
-            sealed_files=tuple(str(p) for p in factory_tbl.get("sealed_files", ())),
-            budget=budget,
-            gates=gates,
+            **factory,
+            budget=BudgetConfig(**read["budget"]),
+            gates=GateConfig(**read["gates"]),
             models=models,
+            check=CheckConfig(**read["check"]),
+            memory=MemoryConfig(**read["memory"]),
         )
 
     def to_toml(self) -> str:

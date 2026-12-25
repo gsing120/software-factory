@@ -72,7 +72,7 @@ def _detect_test_command(repo_root: Path) -> str:
 
 def audit_repo(repo_root: Path, config: FactoryConfig | None = None) -> DoctorReport:
     root = Path(repo_root).resolve()
-    cfg = config if config is not None else FactoryConfig.load(repo_root=root)
+    cfg = config if config is not None else FactoryConfig.load(repo_root=root, strict=False)
     checks: list[CheckResult] = []
 
     # 1. Git repository (15 pts)

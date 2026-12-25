@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 import hashlib
 import io
 import json
@@ -23,7 +23,11 @@ import tokenize
 import tomllib
 from typing import Any
 
+from .config import ConfigError, nearest, typed_value
+from .ids import RuleId
+from .lifecycle import VOCAB
 from .models import GateResult
+from .ratchets import is_lane
 
 RULES_SCHEMA_VERSION = "1.0"
 MAX_OUTPUT_TAIL_CHARS = 4000
@@ -61,6 +65,7 @@ _C_STYLE_EXTS: frozenset[str] = frozenset({
 
 _PYTHON_EXTS: frozenset[str] = frozenset({".py", ".pyi"})
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_HUNK_OLD_RE = re.compile(r"^@@ -\d+(?:,(\d+))? ")
 _SHELL_SUBPROCESS_CALLS: frozenset[str] = frozenset({
     "subprocess.run",
     "subprocess.Popen",
@@ -145,7 +150,7 @@ class BanRule:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BanRule:
         return cls(
-            id=str(data["id"]),
+            id=RuleId(str(data["id"])),
             severity=str(data.get("severity", "error")),
             engine=str(data.get("engine", "regex")),
             scope=str(data.get("scope", "diff_added")),
@@ -438,15 +443,20 @@ def parse_added_lines(diff_text: str) -> dict[str, dict[int, str]]:
 
     current_file: str | None = None
     new_line: int | None = None
+    old_left = new_left = 0
 
-    for raw_line in diff_text.splitlines():
+    # Split on "\n" only, as git does: form feeds and friends are content, not line breaks.
+    for raw_line in diff_text.split("\n"):
+        raw_line = raw_line.removesuffix("\r")
         if raw_line.startswith("diff --git "):
             current_file = None
             new_line = None
+            old_left = new_left = 0
             continue
-        if raw_line.startswith("--- "):
+        in_hunk = old_left > 0 or new_left > 0
+        if not in_hunk and raw_line.startswith("--- "):
             continue
-        if raw_line.startswith("+++ "):
+        if not in_hunk and raw_line.startswith("+++ "):
             target = raw_line[4:].split("\t", 1)[0].strip()
             if target.startswith('"') and target.endswith('"') and len(target) >= 2:
                 target = target[1:-1]
@@ -458,24 +468,26 @@ def parse_added_lines(diff_text: str) -> dict[str, dict[int, str]]:
                 current_file = _normalize_rel_path(target)
             new_line = None
             continue
-
-        hunk = _HUNK_HEADER_RE.match(raw_line)
-        if hunk:
-            new_line = int(hunk.group(1))
+        match = _HUNK_HEADER_RE.match(raw_line)
+        if match:
+            new_line = int(match.group(1))
+            new_left = int(match.group(2)) if match.group(2) is not None else 1
+            counts = _HUNK_OLD_RE.match(raw_line)
+            old_left = int(counts.group(1)) if counts and counts.group(1) is not None else 1
             continue
-
-        if current_file is None or new_line is None:
+        if new_line is None or not raw_line or raw_line.startswith("\\"):
             continue
-
+        # Hunk counts advance even for a deleted file, or the next header reads as content.
+        if raw_line.startswith("-"):
+            old_left -= 1
+            continue
         if raw_line.startswith("+"):
-            added.setdefault(current_file, {})[new_line] = raw_line[1:]
-            new_line += 1
-        elif raw_line.startswith("-"):
-            continue
-        elif raw_line.startswith("\\"):
-            continue
+            if current_file is not None:
+                added.setdefault(current_file, {})[new_line] = raw_line[1:]
         else:
-            new_line += 1
+            old_left -= 1
+        new_line += 1
+        new_left -= 1
 
     return added
 
@@ -712,14 +724,54 @@ def _merge_rule_override(base: BanRule, raw: dict[str, Any]) -> BanRule:
     return BanRule.from_dict(merged)
 
 
+_RULE_CHOICES: dict[str, tuple[str, ...]] = {
+    "severity": ("error", "warning"),
+    "engine": ("regex", "python_ast", "comment_audit"),
+    "scope": ("diff_added", "changed_files", "repo_ratchet"),
+}
+_RULE_LISTS = ("file_globs", "patterns", "banned_calls", "allow_prefixes")
+_RULE_COUNTS = ("max_count", "initial_count")
+
+
+def _check_rule_entry(entry: object) -> dict[str, Any]:
+    if not isinstance(entry, dict) or not entry.get("id"):
+        raise ConfigError("rules", "id", "is missing: every [[rules]] entry needs an id")
+    name = f"rule {entry['id']}"
+    known = [f.name for f in fields(BanRule)]
+    for key, value in entry.items():
+        if key not in known:
+            raise ConfigError("rules", key, f"is not a setting in {name}.{nearest(key, known)}")
+        if key in _RULE_COUNTS:
+            typed_value("rules", f"{name} {key}", value, "int")
+        elif key in _RULE_LISTS:
+            if not isinstance(value, str):
+                typed_value("rules", f"{name} {key}", value, "tuple[str, ...]")
+        else:
+            typed_value("rules", f"{name} {key}", value, "str")
+        if key in _RULE_CHOICES and value not in _RULE_CHOICES[key]:
+            raise ConfigError("rules", key, f"in {name} must be one of: {', '.join(_RULE_CHOICES[key])}")
+    return entry
+
+
+def parse_rules_toml(text: str) -> list[dict[str, Any]]:
+    """Validate the ``[[rules]]`` entries of a rules file. A typo never drops a rule quietly."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError("rules", "rules.toml", f"is not valid TOML: {exc}") from exc
+    for key in data:
+        if key not in ("schema_version", "rules"):
+            raise ConfigError("rules", key, f"is not part of a rules file.{nearest(key, ('schema_version', 'rules'))}")
+    raw_rules = data.get("rules", [])
+    if not isinstance(raw_rules, list):
+        raise ConfigError("rules", "rules", "must be a [[rules]] array of tables")
+    return [_check_rule_entry(entry) for entry in raw_rules]
+
+
 def _load_rules_toml_only(rules_path: Path) -> list[dict[str, Any]]:
     if not rules_path.is_file():
         return []
-    data = tomllib.loads(rules_path.read_text(encoding="utf-8"))
-    raw_rules = data.get("rules", [])
-    if not isinstance(raw_rules, list):
-        raise ValueError(f"{rules_path}: expected [[rules]] array of tables")
-    return [entry for entry in raw_rules if isinstance(entry, dict) and entry.get("id")]
+    return parse_rules_toml(rules_path.read_text(encoding="utf-8"))
 
 
 def load_ban_rules(
@@ -846,6 +898,73 @@ def _is_dynamic_command_expr(expr: ast.expr) -> bool:
     return False
 
 
+def _string_literals(node: ast.expr) -> list[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, (ast.Tuple, ast.Set, ast.List)):
+        return [text for item in node.elts for text in _string_literals(item)]
+    return []
+
+
+def _vocab_typos(tree: ast.AST) -> list[tuple[int, int]]:
+    """Lines where a state field meets a word that no lifecycle knows."""
+    spans: list[tuple[int, int]] = []
+
+    def judge(node: ast.AST, field: str, value: ast.expr) -> None:
+        if any(word not in VOCAB[field] for word in _string_literals(value)):
+            spans.append((node.lineno, node.end_lineno or node.lineno))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            sides = [node.left, *node.comparators]
+            for side in sides:
+                if isinstance(side, ast.Attribute) and side.attr in VOCAB:
+                    for other in sides:
+                        judge(node, side.attr, other)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Attribute) and target.attr in VOCAB:
+                    judge(node, target.attr, node.value)
+        elif isinstance(node, ast.keyword) and node.arg in VOCAB:
+            judge(node.value, node.arg, node.value)
+    return sorted(set(spans))
+
+
+def _written_state_fields(target: ast.expr) -> int:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return sum(_written_state_fields(item) for item in target.elts)
+    if isinstance(target, ast.Starred):
+        return _written_state_fields(target.value)
+    if isinstance(target, ast.Attribute):
+        return int(target.attr in VOCAB)
+    if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute):
+        key = target.slice
+        return int(target.value.attr == "__dict__" and isinstance(key, ast.Constant) and key.value in VOCAB)
+    return 0
+
+
+def _state_assignments(tree: ast.AST) -> list[tuple[int, int]]:
+    """Writes to a state field that do not go through the transition table."""
+    spans: list[tuple[int, int]] = []
+    for node in ast.walk(tree):
+        written = 0
+        if isinstance(node, ast.Assign):
+            written = sum(_written_state_fields(target) for target in node.targets)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            written = _written_state_fields(node.target)
+        elif (
+            isinstance(node, ast.Call)
+            and _dotted_name(node.func) == "setattr"
+            and len(node.args) > 1
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value in VOCAB
+        ):
+            written = 1
+        if written:
+            spans.extend([(node.lineno, node.end_lineno or node.lineno)] * written)
+    return spans
+
+
 def _scan_python_ast(
     rel_path: str,
     source: str,
@@ -937,6 +1056,10 @@ def _scan_python_ast(
                 end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
                 hits.append((node.lineno, end_ln, line_text(node.lineno)))
 
+    elif check in ("vocab_literal", "lifecycle_assign") and not is_lane(rel_path):
+        finder = _vocab_typos if check == "vocab_literal" else _state_assignments
+        hits.extend((line, end, line_text(line)) for line, end in finder(tree))
+
     hits.sort(key=lambda item: (item[0], item[1]))
     return hits
 
@@ -958,7 +1081,7 @@ def scan_file_for_rule(
         compiled = [re.compile(pat) for pat in rule.patterns if pat]
         if not compiled:
             return []
-        for line_no, line_text in enumerate(source.splitlines(), start=1):
+        for line_no, line_text in enumerate(source.replace("\r\n", "\n").split("\n"), start=1):
             in_added = added_lines is not None and line_no in added_lines
             if rule.scope == "diff_added" and added_lines is not None and not in_added:
                 continue
@@ -1097,6 +1220,37 @@ def scan_repo_baseline(
     return violations
 
 
+def _unparseable(
+    root: Path, added_by_file: dict[str, dict[int, str]], rules: Sequence[BanRule]
+) -> list[BanViolation]:
+    """Changed Python files that AST rules apply to but cannot read."""
+    found: list[BanViolation] = []
+    ast_globs = [rule.file_globs for rule in rules if rule.engine == "python_ast"]
+    for rel_path in sorted(added_by_file):
+        target = root / rel_path
+        if Path(rel_path).suffix not in _PYTHON_EXTS or not target.is_file():
+            continue
+        if not any(match_file_globs(rel_path, globs) for globs in ast_globs):
+            continue
+        source = _read_text_file(target)
+        if source is None:
+            continue
+        try:
+            ast.parse(source, filename=rel_path)
+        except (SyntaxError, ValueError) as exc:
+            found.append(BanViolation(
+                rule_id="SF-UNPARSEABLE",
+                severity="error",
+                file=rel_path,
+                line=getattr(exc, "lineno", None) or 1,
+                snippet="",
+                message="This file does not parse, so the AST rules cannot see into it. Fix the syntax error.",
+                origin_lesson_id="",
+                in_diff=True,
+            ))
+    return found
+
+
 def check_bans(
     worktree_path: Path,
     diff_text: str = "",
@@ -1148,6 +1302,8 @@ def check_bans(
                 )
                 if not in_diff_hits:
                     violations.extend(all_hits)
+
+    violations.extend(_unparseable(root, added_by_file, active_rules))
 
     has_blocking_error = any(v.severity == "error" for v in violations) or bool(ratchet_failures)
     passed = not has_blocking_error

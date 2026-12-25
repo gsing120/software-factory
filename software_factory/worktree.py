@@ -218,7 +218,7 @@ class WorktreeManager:
             except OSError:
                 continue
             lines = content.splitlines()
-            body = "\n".join(f"+{ln}" for ln in lines[:200])
+            body = "\n".join(f"+{ln}" for ln in lines)
             chunks.append(f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n{body}")
         return "\n\n".join(chunks)
 

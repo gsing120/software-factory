@@ -6,8 +6,8 @@ Cursor) can call recall, healing classification, mesh contract checks,
 hotspot scans, and the doctor without adopting the whole factory.
 
 Dual protocol: current MCP revision 2026-07-28 (stateless, server/discover,
-per-request _meta) and legacy 2024-11-05 (initialize handshake). Read-only
-tools only: nothing here writes to a repo, sends mail, or spends tokens.
+per-request _meta) and legacy 2024-11-05 (initialize handshake). Every tool
+declares ``writes``: whether it can create or change files or run code.
 """
 
 from __future__ import annotations
@@ -448,7 +448,7 @@ def _tool_loops_run(args: dict[str, Any]) -> dict[str, Any]:
     from .loops import run_loop_from_spec_file
 
     spec_path = Path(str(args["spec_path"])).resolve()
-    return run_loop_from_spec_file(spec_path, signing_key=str(args.get("signing_key") or ""))
+    return run_loop_from_spec_file(spec_path, hmac_key=str(args.get("signing_key") or "") or None)
 
 
 def _tool_loops_verify(args: dict[str, Any]) -> dict[str, Any]:
@@ -457,7 +457,7 @@ def _tool_loops_verify(args: dict[str, Any]) -> dict[str, Any]:
     raw = args["receipt"]
     data = json.loads(Path(str(raw)).resolve().read_text(encoding="utf-8")) if isinstance(raw, str) else dict(raw)
     receipt = data.get("receipt") if isinstance(data.get("receipt"), dict) else data
-    ok, errs = verify_loop_receipt(receipt, signing_key=str(args.get("signing_key") or ""))
+    ok, errs = verify_loop_receipt(receipt, key=str(args.get("signing_key") or "") or None)
     return {"tool": "rattle-loops", "verified": ok, "errors": errs}
 
 
@@ -1030,18 +1030,21 @@ TOOLS: dict[str, dict[str, Any]] = {
             "top_k": {"type": "integer", "default": 5}},
             "required": ["query"]},
         "handler": _tool_recall_query,
+        "writes": False,
     },
     "heal_classify": {
         "description": "Classify a failure into the factory taxonomy: safe auto-heal or human steering. Auth, tamper and contract failures never auto-heal.",
         "inputSchema": {"type": "object", "properties": {
             "failure": {"type": "string"}}, "required": ["failure"]},
         "handler": _tool_heal_classify,
+        "writes": False,
     },
     "heal_report": {
         "description": "Self-healing report for a repo: loops, lessons, auto-healable vs needs-human, recalled precedents.",
         "inputSchema": {"type": "object", "properties": {
             "repo": {"type": "string", "default": "."}}},
         "handler": _tool_heal_report,
+        "writes": False,
     },
     "mesh_eval": {
         "description": "Evaluate a Rattle Mesh pipe line like box(4,2,0.4) | bevel(0.08) and check the watertight contract. CSG booleans route to external Sculta.",
@@ -1050,6 +1053,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "max_triangles": {"type": "integer", "default": 200000}},
             "required": ["pipe"]},
         "handler": _tool_mesh_eval,
+        "writes": False,
     },
     "fast_scan": {
         "description": "Rank performance hotspot hypotheses across 12+ languages. Confirm with an A/B benchmark before optimizing.",
@@ -1057,6 +1061,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "repo": {"type": "string", "default": "."},
             "limit": {"type": "integer", "default": 10}}},
         "handler": _tool_fast_scan,
+        "writes": False,
     },
     "trace_report": {
         "description": "Unified factory observability: logs, metrics, attempt traces, classified errors, steering replay, correlated by order id.",
@@ -1064,12 +1069,14 @@ TOOLS: dict[str, dict[str, Any]] = {
             "repo": {"type": "string", "default": "."},
             "query": {"type": "string", "default": ""}}},
         "handler": _tool_trace_report,
+        "writes": False,
     },
     "doctor": {
         "description": "Audit a repo's factory readiness 0-100: tests, guidance, contracts, gates.",
         "inputSchema": {"type": "object", "properties": {
             "repo": {"type": "string", "default": "."}}},
         "handler": _tool_doctor,
+        "writes": False,
     },
     "unslop_scan": {
         "description": "Optional-first rattle-unslop anti-slop scan over a repo, path, or unified diff (falls back to stdlib scanner if rattle-unslop is absent).",
@@ -1080,6 +1087,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "min_score": {"type": "integer", "default": 80},
             "force_fallback": {"type": "boolean", "default": False}}},
         "handler": _tool_unslop_scan,
+        "writes": False,
     },
     "browse_page": {
         "description": "Rattle Browse headless stdlib page inspector (fetch, extract, links, forms) with SSRF/XSS/prompt-injection brakes and a per-page SHA-256 proof receipt.",
@@ -1090,6 +1098,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "allow_private_hosts": {"type": "boolean", "default": False}},
             "required": ["target"]},
         "handler": _tool_browse_page,
+        "writes": False,
     },
     "shield_scan": {
         "description": "Rattle Shield securitymaxxing static scanner for XSS sinks, insecure uploads, unverified webhooks, hardcoded secrets, and missing authz with root-cause fixes and SHA-256 receipt.",
@@ -1100,6 +1109,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "filename": {"type": "string", "default": "<input>"},
             "fail_under": {"type": "integer", "default": 80}}},
         "handler": _tool_shield_scan,
+        "writes": False,
     },
     "shield_verify": {
         "description": "Verify a Rattle Shield SHA-256/HMAC receipt offline.",
@@ -1108,6 +1118,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "signing_key": {"type": "string", "default": ""}},
             "required": ["receipt"]},
         "handler": _tool_shield_verify,
+        "writes": False,
     },
     "scene_render": {
         "description": "Rattle Scene one-sentence-to-3D generator across 7 skills (teardown, anatomy, factory-skill, machine, tinycharts, seecode, anima) with animated offline SVG, watertight 3D mesh stats, and SHA-256 receipt.",
@@ -1116,6 +1127,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "skill": {"type": "string", "default": ""}},
             "required": ["sentence"]},
         "handler": _tool_scene_render,
+        "writes": False,
     },
     "teardown_analyze": {
         "description": "Rattle Teardown clean-room feature dissection: maps entry points, files, symbols, call graph edges (Python AST + JS/TS regex), data flow, contract surface (CLI flags, enums, constants, config classes), and external deps with an offline-verifiable SHA-256 receipt. Analyze only code you have legal rights to inspect.",
@@ -1126,6 +1138,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "include_vendor": {"type": "boolean", "default": False}},
             "required": ["feature"]},
         "handler": _tool_teardown_analyze,
+        "writes": False,
     },
     "teardown_inventory": {
         "description": "Rattle Teardown repository inventory: enumerate candidate features, CLI entrypoints/flags, enums, Literal vocabularies, constants, config schemas, doc headings, and skipped vendored/minified trees without needing a feature name.",
@@ -1134,6 +1147,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "max_features": {"type": "integer", "default": 120},
             "include_vendor": {"type": "boolean", "default": False}}},
         "handler": _tool_teardown_inventory,
+        "writes": False,
     },
     "teardown_contract": {
         "description": "Extract a clean-room Rattle contract (.md + .rt) draft from an analyzed repository feature.",
@@ -1143,6 +1157,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "target_project": {"type": "string", "default": ""}},
             "required": ["feature"]},
         "handler": _tool_teardown_contract,
+        "writes": False,
     },
     "teardown_rebuild": {
         "description": "Emit a clean-room factory WorkOrder JSON payload from an analyzed repository feature.",
@@ -1154,6 +1169,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "order_id": {"type": "string", "default": ""}},
             "required": ["feature"]},
         "handler": _tool_teardown_rebuild,
+        "writes": False,
     },
     "teardown_completeness_gate": {
         "description": "Hard-blocking Rattle Teardown Completeness Gate: compares upstream fine-feature manifest against rebuilt target, checks license firewall & clean-room shingle overlap, scores built/partial/missing/waived, and emits signed receipt + gap WorkOrders.",
@@ -1168,6 +1184,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "signing_key": {"type": "string", "default": ""}},
             "required": ["upstream", "target"]},
         "handler": _tool_teardown_completeness_gate,
+        "writes": False,
     },
     "human_head_morph": {
         "description": "Rattle Head Morph (clean-room stdlib, inspired by Google GNM, Apache-2.0): inspect/apply 26 parametric head morph sliders, 20-class semantic expression & identity sampling/blending, Mari UDIM 1001-1007 mapping, and 68-channel OpenXR blendshapes.",
@@ -1182,6 +1199,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "pose": {"type": "object"},
             "seed": {"type": "integer", "default": 0}}},
         "handler": _tool_human_head_morph,
+        "writes": False,
     },
     "human_photo_fit": {
         "description": "Rattle Photo-Fit (clean-room stdlib, inspired by Google GNM Prediction, Apache-2.0): multi-stage photo-fit optimization interface over single/multi-image or video scenarios with warmup-cosine schedules, fitted HeadMorphSliders + HumanDNA + OpenXR weights, and Receipt v2.0.",
@@ -1193,6 +1211,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "signing_key": {"type": "string", "default": ""},
             "demo": {"type": "boolean", "default": False}}},
         "handler": _tool_human_photo_fit,
+        "writes": False,
     },
     "multiview_capture_verify": {
         "description": "Rattle Multiview (clean-room stdlib, inspired by Ant Research 4DAnyone, Apache-2.0): validated multi-view capture planning, calibrated OpenCV dataset rendering, pure-stdlib visual-hull carving, and C1-C5 reconstruction & resume-invariance contract verification with Receipt v2.0.",
@@ -1215,6 +1234,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "voxel_size": {"type": "number", "default": 0.09},
             "signing_key": {"type": "string", "default": ""}}},
         "handler": _tool_multiview_capture_verify,
+        "writes": True,
     },
     "decay_context": {
         "description": "Rattle Decay (Caudal context-pollution brake): compute decayed attention scores over context items or repo ledger, evict stale threads while preserving frequent topics, and return token savings with a SHA-256 receipt.",
@@ -1226,6 +1246,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "half_life": {"type": "number", "default": 6.0},
             "threshold": {"type": "number", "default": 0.20}}},
         "handler": _tool_decay_context,
+        "writes": False,
     },
     "sandbox_run": {
         "description": "Rattle Sandbox (Kiri-style fast isolated execution): run a command inside an ephemeral worktree/snapshot with OS resource limits, sanitized env, filesystem/network effects contract, and a per-run SHA-256 proof receipt.",
@@ -1243,6 +1264,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "use_worktree": {"type": "boolean", "default": True}},
             "required": ["command"]},
         "handler": _tool_sandbox_run,
+        "writes": True,
     },
     "anything_record": {
         "description": "Rattle Anything: capture deterministic behavior traces of a Python module's functions (inputs, outputs, exceptions, topological order) with a SHA-256 receipt, and optionally extract a clean-room Rattle contract.",
@@ -1254,6 +1276,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "target_name": {"type": "string", "default": ""}},
             "required": ["module"]},
         "handler": _tool_anything_record,
+        "writes": True,
     },
     "anything_verify": {
         "description": "Rattle Anything: differentially verify a migrated piece candidate against every recorded trace; a piece only counts when 100% of traces match.",
@@ -1265,6 +1288,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "float_tol": {"type": "number", "default": 1e-9}},
             "required": ["recording", "piece"]},
         "handler": _tool_anything_verify,
+        "writes": True,
     },
     "loops_demo": {
         "description": "Rattle Loops: run the verified maker-checker agent loop demo proving a half-done attempt is rejected with a FailurePacket, iterated to completion, bound into a hash-chained SHA-256 receipt, and integrated with self-healing lessons.",
@@ -1273,6 +1297,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "max_tokens": {"type": "integer", "default": 12000},
             "max_seconds": {"type": "number", "default": 30.0}}},
         "handler": _tool_loops_demo,
+        "writes": False,
     },
     "loops_run": {
         "description": "Run a verified Rattle Loops maker-checker loop from a JSON spec file.",
@@ -1281,6 +1306,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "signing_key": {"type": "string", "default": ""}},
             "required": ["spec_path"]},
         "handler": _tool_loops_run,
+        "writes": True,
     },
     "loops_verify": {
         "description": "Verify a Rattle Loops hash-chained SHA-256/HMAC receipt offline.",
@@ -1289,6 +1315,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "signing_key": {"type": "string", "default": ""}},
             "required": ["receipt"]},
         "handler": _tool_loops_verify,
+        "writes": False,
     },
     "human_create": {
         "description": "Photoreal Human Factory: compile a single natural-language sentence into an 84-parameter HumanDNA, seamless subdivided rig (65 bones, 52 ARKit/FACS blendshapes), 5 XPBD-draped outfits, studio renders, offline WebGL2 viewer, G1-G7 visual gates, PROOF.md, and signed Receipt v2.0.",
@@ -1303,6 +1330,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "signing_key": {"type": "string", "default": ""}},
             "required": ["sentence"]},
         "handler": _tool_human_create,
+        "writes": True,
     },
     "human_match": {
         "description": "Photoreal Human Factory: invert one or more reference portrait PNG images (plus optional prompt) into a matched HumanDNA and full G1-G7 verified photoreal human pack with Receipt v2.0.",
@@ -1316,6 +1344,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "signing_key": {"type": "string", "default": ""}},
             "required": ["reference_images"]},
         "handler": _tool_human_match,
+        "writes": True,
     },
     "human_render": {
         "description": "Photoreal Human Factory: render a calibrated studio PNG view from an existing dna.json with configurable pose, FACS expression, 3-point lighting preset, and camera.",
@@ -1330,6 +1359,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "texture_res": {"type": "integer", "default": 128}},
             "required": ["dna_path"]},
         "handler": _tool_human_render,
+        "writes": True,
     },
     "human_verify": {
         "description": "Photoreal Human Factory: verify a Receipt v2.0 offline via constant-time SHA-256/HMAC digest checks, on-disk proof file re-hashing + anti-cheat integrity validation, and zero-CDN offline safety.",
@@ -1339,6 +1369,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "signing_key": {"type": "string", "default": ""}},
             "required": ["receipt_path"]},
         "handler": _tool_human_verify,
+        "writes": False,
     },
     "render_pathtrace": {
         "description": "Rattle Render: pure-stdlib SAH BVH path tracer with Christensen-Burley SSS skin, 3D Marschner hair curves, equirectangular HDRI 2D CDF importance sampling, fitted ACES Filmic, spiral tiled parallelism, À-Trous denoising, cache-first scene graph, optional progressive preview, and Receipt v2.0.",
@@ -1353,6 +1384,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "hair_strands": {"type": "integer", "default": 32},
             "out_dir": {"type": "string", "default": ""}}},
         "handler": _tool_render_pathtrace,
+        "writes": True,
     },
     "render_benchmark": {
         "description": "Rattle Render Benchmark: measure SAH BVH vs naive O(N) raytracer speedup & 100% hit exactness, tiled multi-core determinism, cache-first scene graph reuse, progressive preview latency, Tier-0 vs path-traced PSNR/SSIM, optional live Blender Cycles comparison, and Receipt v2.0 verification.",
@@ -1363,6 +1395,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "include_blender": {"type": "boolean", "default": False},
             "out_dir": {"type": "string", "default": ""}}},
         "handler": _tool_render_benchmark,
+        "writes": True,
     },
     "verify_receipt": {
         "description": "Universal offline receipt and attestation verifier: auto-detects and cryptographically verifies Receipt v1/v2, Factory Run Manifests, DSSE in-toto PAE envelopes, Rattle Loops, Oneshot, Spatial, Gear Train, Fastlane, Shield, Sandbox, Decay, Recall, Browse, Scene, Teardown, Anything, and Split-Conformal checker receipts (fail-closed).",
@@ -1375,12 +1408,14 @@ TOOLS: dict[str, dict[str, Any]] = {
             "verify_orders": {"type": "boolean", "default": False}},
             "required": ["receipt"]},
         "handler": _tool_verify_receipt,
+        "writes": False,
     },
     "verify_event_chain": {
         "description": "Verify the cryptographic SHA-256 hash chain of a repository's .factory/events.jsonl ledger offline.",
         "inputSchema": {"type": "object", "properties": {
             "repo": {"type": "string", "default": "."}}},
         "handler": _tool_verify_event_chain,
+        "writes": True,
     },
     "simulate_dag": {
         "description": "Pre-flight DAG execution simulator (zero tokens): computes waves, critical path, scope-overlap bottlenecks, model routing, expected/worst-case token & USD cost envelopes, and budget feasibility.",
@@ -1393,6 +1428,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "max_tokens": {"type": "integer"},
             "max_cost_usd": {"type": "number"}}},
         "handler": _tool_simulate_dag,
+        "writes": False,
     },
     "conformal_calibrate": {
         "description": "Split-conformal distribution-free gate calibration (read-only): computes finite-sample coverage threshold from held-out scores and optionally evaluates a candidate score with an offline-verifiable SHA-256 checker receipt.",
@@ -1405,6 +1441,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "reject_trivial": {"type": "boolean", "default": False}},
             "required": ["scores"]},
         "handler": _tool_conformal_calibrate,
+        "writes": False,
     },
     "gepa_evolve": {
         "description": "GEPA Pareto frontier selection and reflective mutation packet synthesis (or full zero-token Pareto maker-checker evolution demo).",
@@ -1415,6 +1452,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "seed": {"type": "integer", "default": 0},
             "round_index": {"type": "integer", "default": 0}}},
         "handler": _tool_gepa_evolve,
+        "writes": False,
     },
     "oneshot_plan": {
         "description": "Rattle Oneshot planner (read-only): compiles a problem sentence into a validated parallel/cached DAG plan without executing or writing files.",
@@ -1423,6 +1461,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "repo": {"type": "string", "default": ""}},
             "required": ["problem"]},
         "handler": _tool_oneshot_plan,
+        "writes": False,
     },
     "assembly_verify_train": {
         "description": "Constraint-based planetary gear-train verification (read-only): verifies involute geometry, contact ratio, mobility, and closed-form kinematic drive (fast default) or full 3D tooth-sweep spatial receipt when full_sweep=true.",
@@ -1435,6 +1474,7 @@ TOOLS: dict[str, dict[str, Any]] = {
             "full_sweep": {"type": "boolean", "default": False},
             "steps": {"type": "integer", "default": 1}}},
         "handler": _tool_assembly_verify_train,
+        "writes": False,
     },
 }
 
