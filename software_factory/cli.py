@@ -2479,7 +2479,93 @@ def _cmd_multiview(args: argparse.Namespace) -> int:
     return 0 if res["verdict"] == "win" else 1
 
 
+def _cmd_vrooom(args: argparse.Namespace) -> int:
+    """``sf render vrooom``: the optional software-Vulkan lane."""
+    from . import vk_icd
+
+    if args.vrooom_cmd == "doctor":
+        report = vk_icd.vk_doctor(args.role, do_probe=args.probe)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            driver = report["driver"]
+            print(f"sf render vrooom doctor [{report['role']}]: {report['state']}  {report['reason']}".rstrip())
+            if driver["name"]:
+                print(f"  driver: {driver['name']} on {driver['device_name']} (Vulkan {driver['api_version']}, "
+                      f"reports conformance {driver['conformance_version']})")
+            print(f"  manifests found: {report['manifests_found']}; searched: {', '.join(report['searched'])}")
+            for bad in report["manifest_errors"]:
+                print(f"  rejected manifest {bad['file']}: {bad['code']}")
+            print(f"  {report['conformance_caveat']}")
+            print(f"  {report['attribution']}")
+        ready = report["state"] == vk_icd.VkState.READY.value
+        return 3 if args.require and not ready else 0
+
+    if args.vrooom_cmd == "bench":
+        roles = [r.strip() for r in args.roles.split(",") if r.strip()]
+        try:
+            report = vk_icd.run_vk_bench(width=args.width, height=args.height, runs=args.runs,
+                                         threads=args.threads, roles=roles)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        receipt = vk_icd.build_vk_receipt(report)
+        verified, errors = vk_icd.verify_vk_receipt(receipt)
+        if args.out:
+            out_dir = Path(args.out)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "vk-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        if args.json:
+            print(json.dumps(receipt, indent=2))
+        else:
+            for row in receipt["rows"]:
+                timing = (f"median {row['ms_median']} ms, first {row['first_run_ms']} ms" if row["state"] == "ran"
+                          else row["not_run_reason"])
+                ratio = f", {row['speedup_milli'] / 1000:.2f}x of {row['speedup_baseline']}" \
+                    if row["speedup_milli"] else ""
+                print(f"  {row['backend']:13s} {row['workload']:14s} {row['state']:7s} {timing}{ratio}")
+            print(f"  receipt: {'verified' if verified else 'INVALID: ' + '; '.join(errors)}, "
+                  f"signed={receipt['signed']}")
+            print(f"  {receipt['conformance_caveat']}")
+        return 0 if verified else 1
+
+    # frame
+    from .materials import encode_png_rgba
+
+    report = vk_icd.vk_doctor(args.role, do_probe=True)
+    if report["state"] != vk_icd.VkState.READY.value:
+        outcome: dict[str, object] = {"state": "not_run",
+                                      "not_run_reason": f"{report['state']}: {report['reason']}".rstrip(": ")}
+    else:
+        found = [m for m in vk_icd.discover_icds() if isinstance(m, vk_icd.IcdManifest)]
+        manifest = vk_icd.select_icd(found, args.role, os.environ)
+        assert manifest is not None  # READY means this same lookup found one
+        if args.workload == "clear_readback":
+            outcome = vk_icd.clear_readback(manifest, args.width, args.height, runs=1)
+        else:
+            with tempfile.TemporaryDirectory(prefix="sf-vk-") as tmp:
+                scene = vk_icd.export_scene(Path(tmp) / "scene.json", args.width, args.height)
+                outcome = vk_icd.helper_frame(manifest, scene, args.width, args.height, runs=1, threads=None,
+                                              timeout_s=vk_icd.Seconds(120.0))
+    payload: dict[str, object] = {"role": args.role, "workload": args.workload, "state": outcome["state"],
+                                  "not_run_reason": outcome["not_run_reason"]}
+    rgba = outcome.get("rgba")
+    if isinstance(rgba, bytes):
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(encode_png_rgba(args.width, args.height, rgba))
+        payload.update(out=str(out), frame_sha256=outcome["frame_sha256"])
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(" ".join(f"{k}={v}" for k, v in payload.items() if v != ""))
+    return 0 if outcome["state"] == "ran" else 3
+
+
 def _cmd_render(args: argparse.Namespace) -> int:
+    if args.render_cmd == "vrooom":
+        return _cmd_vrooom(args)
+
     from .materials import encode_png_rgba
     from .rattle_render import (
         PathTraceConfig,
@@ -2514,6 +2600,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
                 f"fork={doc['fork_available']} blender={doc['tier1_backends']['blender']['available']} "
                 f"({doc['blender_version'] or 'not installed'})"
             )
+            vk = doc["software_vulkan"]
+            print(f"Software Vulkan: {vk['icd_manifests']} ICD manifest(s), vrooom {vk['vrooom_state']}")
             for feat in doc["features"]:
                 print(f"  - {feat}")
         return 0
@@ -3634,6 +3722,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_render = sub.add_parser("render", help="Rattle Render: pure-stdlib SAH BVH path tracer, denoiser, SSS, hair curves, HDRI, ACES & benchmarks")
     render_sub = p_render.add_subparsers(dest="render_cmd", required=True)
+
+    pr_vk = render_sub.add_parser("vrooom", help="Optional software-Vulkan lane (VROOOM if installed; never required)")
+    vk_sub = pr_vk.add_subparsers(dest="vrooom_cmd", required=True)
+    vk_doc = vk_sub.add_parser("doctor", help="Find a Vulkan ICD and say what state it is in")
+    vk_doc.add_argument("--role", choices=["vrooom", "lavapipe", "swiftshader"], default="vrooom")
+    vk_doc.add_argument("--probe", action="store_true", help="Ask the driver who it is, in a child process")
+    vk_doc.add_argument("--require", action="store_true", help="Exit 3 unless the state is ready")
+    vk_doc.add_argument("--json", action="store_true")
+    vk_bench = vk_sub.add_parser("bench", help="Tier-0 renderer plus each Vulkan role; missing ones are labelled")
+    vk_bench.add_argument("--width", type=int, default=256)
+    vk_bench.add_argument("--height", type=int, default=256)
+    vk_bench.add_argument("--runs", type=int, default=5)
+    vk_bench.add_argument("--threads", type=int, default=None)
+    vk_bench.add_argument("--roles", default="vrooom,lavapipe,swiftshader")
+    vk_bench.add_argument("--out", default="", help="Folder for vk-receipt.json")
+    vk_bench.add_argument("--json", action="store_true")
+    vk_frame = vk_sub.add_parser("frame", help="Write one frame as PNG (clear_readback or, with a helper, the scene)")
+    vk_frame.add_argument("--out", required=True)
+    vk_frame.add_argument("--role", choices=["vrooom", "lavapipe", "swiftshader"], default="vrooom")
+    vk_frame.add_argument("--width", type=int, default=256)
+    vk_frame.add_argument("--height", type=int, default=256)
+    vk_frame.add_argument("--workload", choices=["clear_readback", "scene_raster"], default="clear_readback")
+    vk_frame.add_argument("--json", action="store_true")
 
     pr_demo = render_sub.add_parser("demo", help="Run end-to-end Rattle Render demo + PROOF.md + Receipt v2.0")
     pr_demo.add_argument("--out", default="", help="Output directory")

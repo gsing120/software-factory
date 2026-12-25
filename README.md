@@ -158,6 +158,7 @@ limits: [docs/CODEBASE-AS-MEMORY.md](docs/CODEBASE-AS-MEMORY.md).
 | `sf check [lint\|types]` | Every deterministic check at once, all findings, one verdict (`--full` adds tests and probes) |
 | `sf memory audit\|suggest\|render\|link` | Which written rules a machine enforces, proven on every run |
 | `sf improve log\|list\|triage\|apply\|verify` | Shared log of failures self-heal did not fix; repeats become checks ([docs](docs/IMPROVE.md)) |
+| `sf render vrooom doctor\|bench\|frame` | Optional software-Vulkan lane; reports `absent` when no driver is installed ([docs](docs/VROOOM.md)) |
 | `sf models` | Print routing table (`--preset antigravity\|hybrid-claude\|claude`) |
 | `sf plan <spec.md>` | Decompose a spec into a validated DAG (`--offline` uses deterministic markdown parser) |
 | `sf run` | Execute the autonomous DAG (`--resume`, `--mode light\|dark`, `--transactional`, `--runner agy\|cmd\|mock`) |
@@ -180,6 +181,7 @@ limits: [docs/CODEBASE-AS-MEMORY.md](docs/CODEBASE-AS-MEMORY.md).
 - [Architecture & Token Economics](docs/ARCHITECTURE.md)
 - [Ban Guard, Ecosystem Gates & Proof Bundles](docs/BANS-AND-PROOFS.md)
 - [Codebase as Memory](docs/CODEBASE-AS-MEMORY.md)
+- [VROOOM optional lane](docs/VROOOM.md)
 - [FactoryBench Published Numbers](docs/BENCH.md)
 - [Rattle Fastlane](docs/FASTLANE-RATTLE.md) · [Rattle Mesh](docs/MESH-RATTLE.md) · [Self-Healing Factory](docs/SELF-HEALING.md) · [Rattle Recall](docs/RECALL-RATTLE.md) · [Rattle Trace](docs/TRACE-RATTLE.md)
 - [Contributing](CONTRIBUTING.md)

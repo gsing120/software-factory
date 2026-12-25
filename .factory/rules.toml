@@ -129,3 +129,14 @@ banned_calls = ["str.__new__", "int.__new__", "object.__new__"]
 message = "This builds a branded id without validating it. Call the type, for example OrderId(value)."
 test_positive = "x = str.__new__(OrderId, 'junk')\n"
 test_negative = "x = OrderId('wo-1')\n"
+
+[[rules]]
+id = "SF-DOC-CTS"
+severity = "error"
+engine = "regex"
+scope = "diff_added"
+file_globs = ["README.md", "docs/**/*.md", "docs/*.md"]
+patterns = ["(?i)vrooom(?:(?!\\bnot\\b|\\bnever\\b).){0,80}?\\b(?:certified|conformant)\\b"]
+message = "Docs must not claim VROOOM is certified or conformant: it is not Khronos CTS-certified and reports conformanceVersion 0.0.0.0. Say what is true, for example 'not certified'."
+test_positive = "VROOOM is a Khronos certified Vulkan driver.\n"
+test_negative = "VROOOM is not Khronos CTS-certified, and nothing here says it is.\n"

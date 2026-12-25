@@ -3973,6 +3973,8 @@ def benchmark_markdown(report: dict[str, Any]) -> str:
 
 def rattle_render_doctor() -> dict[str, Any]:
     """Inspect Rattle Render capabilities, CPU parallelism, and optional Tier-1 Blender Cycles."""
+    from .gpu import software_vulkan
+
     backends = detect_tier1_backends()
     blender_ver = ""
     if backends["blender"]["available"] and backends["blender"]["path"]:
@@ -4003,6 +4005,7 @@ def rattle_render_doctor() -> dict[str, Any]:
         "fork_available": os.name == "posix" and "fork" in multiprocessing.get_all_start_methods(),
         "tier1_backends": backends,
         "blender_version": blender_ver,
+        "software_vulkan": software_vulkan(os.environ),
     }
 
 

@@ -50,6 +50,14 @@ def _env_disabled(env: Mapping[str, str]) -> Optional[str]:
     return None
 
 
+def software_vulkan(env: Mapping[str, str]) -> dict[str, object]:
+    """Manifest count and VROOOM state from files alone; nothing native is loaded."""
+    from .vk_icd import vk_doctor
+
+    report = vk_doctor("vrooom", env=env)
+    return {"icd_manifests": report["manifests_found"], "vrooom_state": report["state"]}
+
+
 def detect_gpu(
     *,
     env: Optional[Mapping[str, str]] = None,
@@ -123,6 +131,7 @@ def detect_gpu(
         "libraries": libraries,
         "optional_modules_present_not_imported": modules_present,
         "vulkan_icd_filenames": vulkan_icd,
+        "software_vulkan": software_vulkan(environ),
         "metal_possible_unverified": metal_possible,
         "signals": signals,
         # The honest part: detection is not acceleration.
