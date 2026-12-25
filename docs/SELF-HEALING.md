@@ -23,18 +23,25 @@ signatures (`.factory/memory.jsonl`, matched back into coder prompts by scope):
     recognized anti-patterns like silent `except`/`pass`, `time.sleep`,
     `setTimeout`, `useEffect`, non-stdlib imports, `shell=True`) generate a
     self-tested diff-scoped `BanRule` in `.factory/rules.toml`.
-  - Behavioral/logic regressions generate an executable `unittest` stub under
-    `.factory/proposed-checks/test_lesson_<id>.py` ready for graduation into
-    `tests/`.
+  - Behavioral/logic regressions generate a `unittest` stub under
+    `.factory/proposed-checks/test_lesson_<id>.py`. The stub asserts nothing
+    about your code, so it is a **proposal**: the lesson stays `proposed_check`,
+    its prose stays active and the graduation rate does not count it. A person
+    writes the real test under `tests/`.
+  - The graduation rate counts a rule only while its samples self-test, and a
+    test only while a `[[rule.probe]]` on it in `.factory/memory.toml` passes.
   - Once enforced (`enforced_rule` / `enforced_test`), a lesson retires from
     active `.factory/LESSONS.md` prompt injection (`context.stable_prefix`
     strips the `## Enforced Deterministically` footer), reclaiming prompt tokens.
 - **People steer & feed back:** judgment calls (`contract`, `tamper`, `auth`)
   never auto-promote; they queue in `.factory/steering-queue.json`. Human
   decisions via `sf heal steer`, `sf heal graduate`, or `sf heal correct`
-  verify and write new rules into `.factory/rules.toml` (or regression tests
-  into `tests/`), clear the queue item, and log decisions to
+  verify and write new rules into `.factory/rules.toml` (or a test proposal
+  into `.factory/proposed-checks/`), clear the queue item, and log decisions to
   `.factory/steering-decisions.jsonl`.
+- **The engine stops for a person:** a contract, tamper or auth failure is not
+  retried and not escalated. Contract and tamper fail the order. An auth failure
+  leaves it pending for `resume` and ends the run.
 - **Rattle verdict core:** `rattle-heal/src/lib.rt` states both `may_auto_heal`
   and `may_auto_promote_check` as `@total` functions with `ensures` clauses,
   mirrored in `software_factory/learning.py`.

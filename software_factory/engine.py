@@ -19,13 +19,14 @@ from .context import (
     pack_cold_review_prompt,
     pack_planner_prompt,
 )
-from .gates import build_receipt, run_all_gates, snapshot_files
+from .gates import build_receipt, check_order_bounds, run_all_gates, snapshot_files
 from .ledger import (
     FactoryLedger,
     mark_blocked_dependents,
     select_runnable,
     validate_dag,
 )
+from .lifecycle import AttemptOutcome, OrderStatus, RunStatus
 from .models import (
     AttemptRecord,
     FactoryState,
@@ -34,6 +35,7 @@ from .models import (
     TokenUsage,
     WorkOrder,
 )
+from .policy import resolve_base, snapshot_from_worktree
 from .proof import harvest_proof_bundle, write_proof_card
 from .router import choose_coder_route, choose_reviewer_route
 from .runners import AgentRunner
@@ -59,7 +61,6 @@ PLAN_SCHEMA = {
                     "holdout_cmd": {"type": "string"},
                     "proof_cmds": {"type": "array", "items": {"type": "string"}},
                     "sealed_files": {"type": "array", "items": {"type": "string"}},
-                    "weakening_allowance": {"type": "string"},
                     "complexity": {"type": "number"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "priority": {"type": "integer"},
@@ -118,6 +119,7 @@ class FactoryEngine:
         self.log_fn = log_fn or (lambda msg: None)
         self._state_lock = threading.Lock()
         self._attention_path = self.ledger.factory_dir / "attention.json"
+        self._held_for_human: set[str] = set()
         self._gate_cache_dir = self.ledger.factory_dir / "gate-cache"
 
     def _prepare_attention_for_attempt(self, order: WorkOrder, sealed_list: list[str]) -> tuple[object | None, int | None]:
@@ -142,6 +144,21 @@ class FactoryEngine:
 
     def _log(self, message: str) -> None:
         self.log_fn(message)
+
+    def _stop_for_human(self, order: WorkOrder, reason: str, category: str, decision: str) -> None:
+        """No retry and no escalation: fail the order and queue the question for a person."""
+        from .learning import add_steering_item
+
+        with self._state_lock:
+            add_steering_item(self.repo_root, {
+                "order_id": order.id,
+                "category": category,
+                "lesson": reason[:200],
+                "decision_needed": decision,
+            })
+        order.set_status(OrderStatus.FAILED)
+        order.error = reason
+        self._log(f"[{order.id}] STOPPED for a person ({category}): {reason}")
 
     def _check_budget(self, state: FactoryState, start_monotonic: float) -> str | None:
         usage = state.recompute_usage()
@@ -175,6 +192,11 @@ class FactoryEngine:
 
         orders = [WorkOrder.from_dict(item) for item in result.parsed_json["orders"]]
         validate_dag(orders)
+        for order in orders:
+            # Only a person may let an order weaken a contract or a test.
+            if order.weakening_allowance:
+                self.ledger.append_event("planner_allowance_ignored", order_id=order.id)
+                order.weakening_allowance = ""
 
         base_branch = self.worktrees.ensure_branch_exists(self.config.base_branch)
         state = FactoryState(
@@ -184,7 +206,7 @@ class FactoryEngine:
             mode=self.config.mode,
             orders=orders,
             total_usage=result.usage,
-            status="planned",
+            status=RunStatus.PLANNED,
         )
         self.ledger.save_state(state)
         self.ledger.append_event(
@@ -210,10 +232,11 @@ class FactoryEngine:
 
         if resume:
             for order in state.orders:
-                if order.status == "running":
-                    order.status = "pending"
-        state.status = "running"
+                if order.status == OrderStatus.RUNNING:
+                    order.set_status(OrderStatus.PENDING)
+        state.set_status(RunStatus.RUNNING)
         state.error = ""
+        self._held_for_human.clear()
         staging_branch = ""
         pre_run_head = ""
         merge_target = state.base_branch
@@ -248,7 +271,7 @@ class FactoryEngine:
 
                     budget_reason = self._check_budget(state, start_monotonic)
                     if budget_reason:
-                        state.status = "budget_exceeded"
+                        state.set_status(RunStatus.BUDGET_EXCEEDED)
                         state.error = budget_reason
                         self.ledger.save_state(state)
                         self.ledger.append_event("budget_exceeded", reason=budget_reason)
@@ -257,9 +280,12 @@ class FactoryEngine:
 
                     slots = self.config.budget.max_parallel - len(in_flight)
                     active_ids = set(in_flight.values())
-                    ready = select_runnable(state.orders, active_ids, slots)
+                    ready = [
+                        o for o in select_runnable(state.orders, active_ids, slots)
+                        if o.id not in self._held_for_human
+                    ]
                     for order in ready:
-                        order.status = "running"
+                        order.set_status(OrderStatus.RUNNING)
                         fut = pool.submit(
                             self._execute_order, state, order, start_monotonic, merge_target
                         )
@@ -278,7 +304,10 @@ class FactoryEngine:
                     if exc is not None:
                         with self._state_lock:
                             order = state.order_map()[oid]
-                            order.status = "failed"
+                            if order.status == OrderStatus.RUNNING:
+                                order.set_status(OrderStatus.FAILED)
+                            elif order.status == OrderStatus.PENDING:
+                                self._held_for_human.add(oid)
                             order.error = str(exc)
                             self.ledger.save_state(state)
                             self.ledger.append_event("order_crashed", order_id=oid, error=str(exc))
@@ -287,12 +316,10 @@ class FactoryEngine:
             mark_blocked_dependents(state.orders)
             if not budget_reason:
                 statuses = {o.status for o in state.orders}
-                if all(s == "done" for s in statuses):
-                    state.status = "completed"
-                elif statuses & {"failed", "blocked"}:
-                    state.status = "failed"
-                else:
-                    state.status = "completed"
+                waiting = bool(self._held_for_human) or bool(
+                    statuses & {OrderStatus.FAILED, OrderStatus.BLOCKED}
+                )
+                state.set_status(RunStatus.FAILED if waiting else RunStatus.COMPLETED)
             if staging_branch:
                 if state.status == "completed":
                     ok_prom, prom_sha, prom_err = self.worktrees.promote_staging(
@@ -307,7 +334,7 @@ class FactoryEngine:
                             merge_sha=prom_sha,
                         )
                     else:
-                        state.status = "failed"
+                        state.set_status(RunStatus.FAILED)
                         state.error = f"transactional promotion failed: {prom_err}"
                         self.worktrees.delete_branch(staging_branch)
                         self.ledger.append_event(
@@ -375,6 +402,12 @@ class FactoryEngine:
         effective_target = target_branch or state.base_branch
         wt_path, branch = self.worktrees.create(order.id, effective_target)
         order.branch = branch
+        # Held before the coder runs: what the order starts from, and the rules that judge it.
+        start_sha = resolve_base(wt_path, "HEAD")
+        rules_file = self.config.gates.rules_file
+        policy = snapshot_from_worktree(
+            wt_path, "start", extra=() if Path(rules_file).is_absolute() else (rules_file,),
+        )
         sealed_list = list(dict.fromkeys([*self.config.sealed_files, *order.sealed_files]))
         sealed_hashes = snapshot_files(wt_path, sealed_list) if sealed_list else {}
 
@@ -391,7 +424,7 @@ class FactoryEngine:
                 with self._state_lock:
                     budget_reason = self._check_budget(state, start_monotonic)
                 if budget_reason:
-                    order.status = "pending"
+                    order.set_status(OrderStatus.PENDING)
                     order.error = budget_reason
                     return
 
@@ -447,7 +480,7 @@ class FactoryEngine:
                 )
 
                 if not run_res.ok:
-                    record.outcome = "error"
+                    record.set_outcome(AttemptOutcome.ERROR)
                     record.reason = (run_res.raw_stderr or run_res.output_text or "coder exited non-zero")[:300]
                     with self._state_lock:
                         order.attempts.append(record)
@@ -468,7 +501,13 @@ class FactoryEngine:
                             "lesson": record.reason[:200],
                             "decision_needed": verdict["heal_action"],
                         })
-                        order.status = "pending" if verdict["category"] == "auth" else "failed"
+                        if verdict["category"] == "auth":
+                            # Stays queued for `resume`, but not for this run: the
+                            # scheduler would pick it straight up again.
+                            order.set_status(OrderStatus.PENDING)
+                            self._held_for_human.add(order.id)
+                        else:
+                            order.set_status(OrderStatus.FAILED)
                         order.error = f"{verdict['category']}: {record.reason}"
                         self._log(f"[{order.id}] STEERING ({verdict['category']}): {verdict['heal_action']}")
                         return
@@ -494,6 +533,8 @@ class FactoryEngine:
                     ban_report_out=ban_reports,
                     gate_cache_dir=self._gate_cache_dir,
                     cache_stats_out=cache_stats,
+                    policy=policy,
+                    start_sha=start_sha,
                 )
                 if cache_stats:
                     self.ledger.append_event(
@@ -508,7 +549,7 @@ class FactoryEngine:
                 if not gates_ok:
                     failed_gate = next((g for g in gate_results if not g.passed), gate_results[-1])
                     is_tamper = failed_gate.name == "sealed_integrity"
-                    record.outcome = "tamper" if is_tamper else "gate_failed"
+                    record.set_outcome(AttemptOutcome.TAMPER if is_tamper else AttemptOutcome.GATE_FAILED)
                     record.reason = f"{failed_gate.name}: {failed_gate.output_tail[:240]}"
                     with self._state_lock:
                         order.attempts.append(record)
@@ -526,7 +567,7 @@ class FactoryEngine:
 
                     from .learning import classify_failure, normalize_signature
                     sig = normalize_signature(f"{failed_gate.name}:{failed_gate.output_tail[:200]}")
-                    verdict_cls = classify_failure(f"{failed_gate.name} {failed_gate.output_tail[:200]}")
+                    verdict_cls = classify_failure(failed_gate.output_tail[:200], gate=failed_gate.name)
                     self.ledger.record_lesson(
                         signature=sig,
                         file_globs=order.scope_files,
@@ -534,17 +575,12 @@ class FactoryEngine:
                         category=verdict_cls["category"],
                     )
 
-                    if is_tamper:
-                        from .learning import add_steering_item
-                        add_steering_item(self.repo_root, {
-                            "order_id": order.id,
-                            "category": "tamper",
-                            "lesson": record.reason[:200],
-                            "decision_needed": "quarantine work order and escalate to human steering",
-                        })
-                        order.status = "failed"
-                        order.error = record.reason
-                        self._log(f"[{order.id}] REJECTED: {record.reason}")
+                    if is_tamper or verdict_cls["needs_human"]:
+                        self._stop_for_human(
+                            order, record.reason, str(verdict_cls["category"]),
+                            "quarantine work order and escalate to human steering" if is_tamper
+                            else str(verdict_cls["heal_action"]),
+                        )
                         return
 
                     if sig == last_signature:
@@ -646,7 +682,24 @@ class FactoryEngine:
                 record.review = verdict
 
                 if verdict.decision == "approve":
-                    record.outcome = "passed"
+                    # Gates, proof commands and the reviewer all ran inside the tree
+                    # since it was judged, so judge the bounds again before commit.
+                    late = [
+                        g for g in check_order_bounds(wt_path, policy, start_sha, order.scope_files)
+                        if not g.passed
+                    ]
+                    if late:
+                        record.set_outcome(AttemptOutcome.GATE_FAILED)
+                        record.reason = f"{late[0].name}: {late[0].output_tail[:240]}"
+                        record.gates = [*record.gates, *late]
+                        self._stop_for_human(
+                            order, record.reason, "contract",
+                            "the tree changed after its gates passed; review it before any merge",
+                        )
+                        with self._state_lock:
+                            self.ledger.save_state(state)
+                        return
+                    record.set_outcome(AttemptOutcome.PASSED)
                     commit_sha = self.worktrees.commit_all(
                         wt_path,
                         f"factory({order.id}): {order.title}",
@@ -670,6 +723,7 @@ class FactoryEngine:
                                     sealed_hashes=sealed_hashes,
                                     env=coder_env,
                                     diff_text=rb_diff,
+                                    policy=policy,
                                 )
                                 if rb_gates_ok:
                                     gate_results = rb_gate_results
@@ -693,9 +747,9 @@ class FactoryEngine:
                             else:
                                 merge_err = f"{merge_err}; {rb_err}"
                         if not merged:
-                            record.outcome = "error"
+                            record.set_outcome(AttemptOutcome.ERROR)
                             record.reason = merge_err
-                            order.status = "failed"
+                            order.set_status(OrderStatus.FAILED)
                             order.error = merge_err
                             with self._state_lock:
                                 self.ledger.save_state(state)
@@ -724,7 +778,7 @@ class FactoryEngine:
                     receipt_path = self.ledger.write_receipt(order.id, receipt.to_dict())
                     order.receipt_path = str(receipt_path)
                     order.proof_card_path = str(proof_card_file)
-                    order.status = "done"
+                    order.set_status(OrderStatus.DONE)
                     order.error = ""
                     succeeded = True
                     with self._state_lock:
@@ -746,12 +800,12 @@ class FactoryEngine:
                     return
 
                 if verdict.decision == "escalate":
-                    record.outcome = "escalated"
+                    record.set_outcome(AttemptOutcome.ESCALATED)
                     record.reason = verdict.summary or "reviewer requested Carbon escalation"
                     force_carbon = True
                     last_failure_reason = f"escalate: {record.reason}"
                 else:
-                    record.outcome = "review_rejected"
+                    record.set_outcome(AttemptOutcome.REVIEW_REJECTED)
                     record.reason = verdict.summary or "cold reviewer requested changes"
                     last_failure_reason = record.reason
 
@@ -790,7 +844,7 @@ class FactoryEngine:
                 with self._state_lock:
                     self.ledger.save_state(state)
 
-            order.status = "failed"
+            order.set_status(OrderStatus.FAILED)
             order.error = last_failure_reason or "exhausted max_attempts_per_order"
             with self._state_lock:
                 self.ledger.save_state(state)

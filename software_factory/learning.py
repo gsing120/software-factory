@@ -23,12 +23,13 @@ from __future__ import annotations
 import json
 import re
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .bans import BanRule, scan_repo_baseline, self_test_rules, upsert_rule_in_file
+from .bans import BanRule, load_ban_rules, scan_repo_baseline, self_test_rules, upsert_rule_in_file
 from .ledger import FactoryLedger
-from .lifecycle import FailureCategory
+from .lifecycle import FailureCategory, LessonStatus
 from .models import FailureLesson, utc_now_iso
 
 ENFORCED_SECTION_HEADER = "## Enforced Deterministically (Not Injected Into Prompts)"
@@ -521,7 +522,7 @@ def graduate_lesson(
     sample_bad: str = "",
     sample_good: str = "",
 ) -> dict[str, Any]:
-    """Graduate a recorded lesson into an active `.factory/rules.toml` rule or test file."""
+    """Graduate a lesson into an active `.factory/rules.toml` rule, or propose a test for it."""
     root = Path(repo).resolve()
     ledger = FactoryLedger(root / ".factory")
     lessons = ledger.load_lessons()
@@ -566,21 +567,22 @@ def graduate_lesson(
         }
 
     if chosen_mode == "test":
-        slug = _slug_id(target.id)
-        tests_dir = root / "tests"
-        tests_dir.mkdir(parents=True, exist_ok=True)
-        test_path = tests_dir / f"test_lesson_{slug}.py"
+        # A generated stub asserts nothing about the code, so it is a proposal:
+        # it stays out of tests/ and the prose lesson stays active.
+        test_path = root / ".factory" / "proposed-checks" / f"test_lesson_{_slug_id(target.id)}.py"
+        test_path.parent.mkdir(parents=True, exist_ok=True)
         test_path.write_text(_render_test_stub(target), encoding="utf-8")
         rel_test = test_path.relative_to(root).as_posix()
-        ledger.update_lesson_status(target.id, "enforced_test", rel_test)
+        ledger.update_lesson_status(target.id, LessonStatus.PROPOSED_CHECK, rel_test)
         _remove_from_steering_queue(root, target.id)
         promote_lessons(root, rules_file=rules_file)
         return {
-            "graduated": True,
+            "graduated": False,
             "mode": "test",
             "lesson_id": target.id,
             "check_id": rel_test,
             "test_file": str(test_path),
+            "next_step": "write a real test under tests/ and give it a [[rule.probe]] in .factory/memory.toml",
         }
 
     raise ValueError(f"Unknown graduate mode {mode!r}; expected 'auto', 'rule', or 'test'")
@@ -846,6 +848,32 @@ def promote_lessons(
     }
 
 
+def _count_live_checks(repo: Path, lessons: Sequence[FailureLesson]) -> int:
+    """Lessons whose check still works: a self-testing rule, or a test a probe can break."""
+    claimed = [item for item in lessons if item.status in {"enforced_rule", "enforced_test"}]
+    if not claimed:
+        return 0
+    try:
+        rules = {rule.id: rule for rule in load_ban_rules(repo)}
+    except ValueError:
+        rules = {}
+    live = 0
+    for lesson in claimed:
+        if lesson.status == "enforced_rule":
+            rule = rules.get(lesson.check_id)
+            live += int(rule is not None and not self_test_rules([rule]))
+        else:
+            live += int(_probe_passes(repo, lesson.check_id))
+    return live
+
+
+def _probe_passes(repo: Path, test_file: str) -> bool:
+    """True when memory.toml holds a probe on ``test_file`` and that probe passes now."""
+    from .memory_audit import probe_passes
+
+    return probe_passes(repo, test_file)
+
+
 def heal_report(repo: Path) -> dict[str, Any]:
     repo = Path(repo).resolve()
     ledger = FactoryLedger(repo / ".factory")
@@ -882,7 +910,7 @@ def heal_report(repo: Path) -> dict[str, Any]:
         except json.JSONDecodeError:
             state = {"status": "unreadable_state_file"}
 
-    enforced_checks = sum(1 for item in lessons if item.status in {"enforced_rule", "enforced_test"})
+    enforced_checks = _count_live_checks(repo, lessons)
     pending_proposals = sum(1 for item in lessons if item.status == "proposed_check")
     active_md = sum(
         1 for item in lessons

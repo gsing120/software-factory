@@ -511,6 +511,28 @@ def _run_probe(repo: Path, ref: str, probe: Probe, imports: Sequence[str]) -> tu
     return True, RuleState.PROBED, "the test fails when the code is broken"
 
 
+def probe_passes(repo: Path, test_file: str) -> bool:
+    """True when a ``[[rule.probe]]`` on ``test_file`` breaks the code and the test notices."""
+    memory_path = Path(repo) / MEMORY_FILE
+    if not memory_path.is_file():
+        return False
+    try:
+        entries = parse_memory_toml(memory_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    wanted = f"test:{test_file}::"
+    for entry in entries:
+        for probe in entry.probes:
+            if probe.evidence.startswith(wanted):
+                result = resolve_evidence(
+                    probe.evidence, Path(repo), snapshot_from_worktree(Path(repo)),
+                    probe=True, probes=entry.probes,
+                )
+                if result.status == RuleState.PROBED:
+                    return True
+    return False
+
+
 def resolve_evidence(
     ref: str, repo: Path, policy: PolicySnapshot, *, probe: bool = False, probes: Sequence[Probe] = (),
 ) -> EvidenceResult:

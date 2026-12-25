@@ -116,14 +116,15 @@ class CorrectionToCheckTests(unittest.TestCase):
             stub = Path(promo["proposed_test_stubs"][0]["stub_path"])
             self.assertTrue(stub.is_file())
 
-            # Graduate behavioral stub into tests/
+            # A behavioural stub is a proposal: it stays out of tests/
             grad = graduate_lesson(repo, behavioral.id, mode="test")
-            self.assertTrue(grad["graduated"])
+            self.assertFalse(grad["graduated"])
             test_file = Path(grad["test_file"])
             self.assertTrue(test_file.is_file())
-            # Generated test stub itself executes cleanly with unittest
+            self.assertEqual(test_file.parent, repo.resolve() / ".factory" / "proposed-checks")
+            # Generated test stub itself executes cleanly
             proc = subprocess.run(
-                ["python3", "-m", "unittest", str(test_file)],
+                ["python3", str(test_file)],
                 cwd=str(repo),
                 capture_output=True,
                 text=True,

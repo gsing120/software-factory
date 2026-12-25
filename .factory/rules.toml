@@ -112,7 +112,7 @@ engine = "python_ast"
 scope = "repo_ratchet"
 file_globs = ["software_factory/*.py", "!software_factory/lifecycle.py", "!software_factory/models.py"]
 ast_check = "lifecycle_assign"
-max_count = 27
+max_count = 6
 initial_count = 27
 message = "Direct assignment skips the transition table. Use order.set_status(OrderStatus.DONE), which raises on an illegal move."
 test_positive = "order.status = new_status\n"

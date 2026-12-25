@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import hmac
 import json
 import os
 import re
+import shlex
 import subprocess
+import sys
 import time
-from pathlib import Path
+from collections.abc import Sequence
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .bans import BanReport, check_bans
+from .bans import BanReport, BanRule, check_bans, rules_from_text, self_test_rules
 from .config import GateConfig
 from .ecosystem import (
     format_unslop_findings,
@@ -20,8 +24,9 @@ from .ecosystem import (
     review_diff_weakening,
     run_unslop_scan,
 )
-from .ids import HmacKey, key_text
+from .ids import GitSha, HmacKey, key_text
 from .models import GateResult, ProofArtifact, Receipt, ReviewVerdict, TokenUsage, WorkOrder
+from .policy import PolicyError, PolicySnapshot, hardened_git, rules_change_is_append_only
 from .proof import verify_proof_artifacts
 
 RECEIPT_SCHEMA_VERSION = "2.0"
@@ -342,6 +347,25 @@ def verify_sealed_integrity(root: Path, before: dict[str, str]) -> list[str]:
     return tampered
 
 
+_OWN_ROOT = str(Path(__file__).resolve().parents[1])
+_SF_CALL = re.compile(r"(?<![\w./-])python3?(?:\.\d+)? -m software_factory(?![\w.])")
+_PLAIN_CHECK = re.compile(r"python3?(?:\.\d+)? -m software_factory check(?: (?!--repo)[\w./=-]+)*")
+
+
+def trusted_command(command: str, cwd: Path) -> str:
+    """Start every ``python -m software_factory`` call from this install, not from the judged tree.
+
+    ``-P`` keeps the working folder off the import path, so a coder's own copy of
+    the checker cannot judge the coder. The configured string is what gets recorded.
+    """
+    if not _SF_CALL.search(command):
+        return command
+    own = shlex.quote(_OWN_ROOT)
+    prefix = f"PYTHONPATH={own}${{PYTHONPATH:+:$PYTHONPATH}} {shlex.quote(sys.executable)} -P -m software_factory"
+    judged = f" --repo {shlex.quote(str(cwd))}" if _PLAIN_CHECK.fullmatch(command.strip()) else ""
+    return _SF_CALL.sub(lambda _: prefix, command) + judged
+
+
 def run_gate(
     name: str,
     command: str,
@@ -353,7 +377,7 @@ def run_gate(
     start = time.monotonic()
     try:
         proc = subprocess.run(
-            command,
+            trusted_command(command, cwd),
             shell=True,
             cwd=str(cwd),
             capture_output=True,
@@ -535,7 +559,7 @@ def run_gate_sandboxed(
         wall_timeout_s=float(min(timeout_s, max(1, gate_config.gate_timeout_s))),
     )
     sb = run_in_sandbox(
-        command,
+        trusted_command(command, Path(cwd).resolve()),
         repo=Path(cwd).resolve(),
         limits=limits,
         effects=effects,
@@ -572,6 +596,103 @@ def run_gate_sandboxed(
     )
 
 
+_TOOL_DIRS = frozenset({
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules",
+    ".factory", ".factory-proof-stage",
+})
+
+
+def _bound_result(name: str, passed: bool, message: str) -> GateResult:
+    tail = message[:MAX_OUTPUT_TAIL_CHARS]
+    return GateResult(
+        name=name, command=f"sf-{name}-bound", exit_code=0 if passed else 1, passed=passed,
+        duration_s=0.0, output_tail=tail, output_sha256=_sha256_bytes(tail.encode("utf-8")),
+    )
+
+
+def _appends_working_rules(snapshot: PolicySnapshot, worktree: Path, rules_file: str) -> str | None:
+    """The working rules file, when all it does is add error rules that pass their own samples."""
+    local = Path(worktree) / rules_file
+    if local.is_symlink() or not local.is_file():
+        return None
+    before = snapshot.text(rules_file) or ""
+    mine = local.read_text(encoding="utf-8", errors="replace")
+    if not rules_change_is_append_only(before, mine):
+        return None
+    try:
+        known = {rule.id for rule in rules_from_text(before, packs=())}
+        added = [rule for rule in rules_from_text(mine, packs=()) if rule.id not in known]
+    except ValueError:
+        return None
+    return None if self_test_rules(added) else mine
+
+
+def snapshot_ban_rules(
+    snapshot: PolicySnapshot, worktree: Path, rules_file: str, packs: Sequence[str],
+) -> list[BanRule]:
+    """The rules as they stood before the coder ran, plus any error rule the coder added."""
+    rules = rules_from_text(snapshot.text(rules_file) or "", packs=packs)
+    mine = _appends_working_rules(snapshot, worktree, rules_file)
+    if mine is not None:
+        known = {rule.id for rule in rules}
+        rules += [rule for rule in rules_from_text(mine, packs=()) if rule.id not in known]
+    return rules
+
+
+def changed_paths(worktree: Path, start_sha: GitSha) -> list[str]:
+    """Every path that differs from the order's starting commit, including untracked files."""
+    found: set[str] = set()
+    for args in (
+        ["diff", "--name-only", "--no-renames", "-z", start_sha, "--"],
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+    ):
+        proc = hardened_git(worktree, args)
+        if proc.returncode != 0:
+            raise PolicyError(f"git {args[0]} failed in {worktree}")
+        found.update(p for p in proc.stdout.decode("utf-8", "replace").split("\0") if p)
+    return sorted(found)
+
+
+def _in_scope(path: PurePosixPath, scope_files: Sequence[str]) -> bool:
+    name = path.as_posix()
+    for entry in scope_files:
+        wanted = entry.strip().removeprefix("./").rstrip("/")
+        if wanted and (name == wanted or name.startswith(wanted + "/") or fnmatch.fnmatch(name, wanted)):
+            return True
+    return False
+
+
+def check_order_bounds(
+    worktree: Path, snapshot: PolicySnapshot, start_sha: GitSha, scope_files: Sequence[str],
+) -> list[GateResult]:
+    """Who may change what: policy files are held still and edits stay inside the order's scope."""
+    try:
+        touched = [
+            p for p in snapshot.touched(worktree)
+            if not (p.endswith("rules.toml") and _appends_working_rules(snapshot, worktree, p) is not None)
+        ]
+        if touched:
+            return [_bound_result("policy", False, (
+                f"changed policy files: {', '.join(touched)}. These judge the coder, so a person "
+                "has to approve the change."
+            ))]
+        results = [_bound_result("policy", True, "policy files unchanged")]
+        if not scope_files:
+            return [*results, _bound_result("scope", True, "scope not set")]
+        outside = [
+            p for p in changed_paths(worktree, start_sha)
+            if not _TOOL_DIRS.intersection(p.split("/")) and not p.endswith(".pyc")
+            and p not in snapshot.watched and not _in_scope(PurePosixPath(p), scope_files)
+        ]
+    except (OSError, PolicyError) as exc:
+        return [_bound_result("policy", False, f"cannot establish what changed: {exc}")]
+    if outside:
+        return [*results, _bound_result("scope", False, (
+            f"changed outside this order's scope_files: {', '.join(outside[:20])}. Revert those files."
+        ))]
+    return [*results, _bound_result("scope", True, "all changes are inside scope_files")]
+
+
 def run_all_gates(
     worktree_path: Path,
     gate_config: GateConfig,
@@ -582,6 +703,8 @@ def run_all_gates(
     ban_report_out: list[BanReport] | None = None,
     gate_cache_dir: Path | None = None,
     cache_stats_out: dict[str, int] | None = None,
+    policy: PolicySnapshot | None = None,
+    start_sha: GitSha | None = None,
 ) -> tuple[bool, list[GateResult]]:
     """Run Brake 1 (deterministic gates, ban guard, ecosystem diff review, Rattle guard) and Brake 2 (sealed holdouts)."""
     results: list[GateResult] = []
@@ -617,6 +740,13 @@ def run_all_gates(
             )
         )
 
+    # Policy snapshot: the coder cannot edit the rules that judge it, nor leave its scope.
+    if policy is not None and start_sha is not None:
+        bounds = check_order_bounds(worktree_path, policy, start_sha, order.scope_files)
+        results.extend(bounds)
+        if not all(g.passed for g in bounds):
+            return False, results
+
     # Rattle contract-first & ICM check.md guard when enabled or contracts/ exists
     rattle_ran = False
     if gate_config.rattle_guard or (Path(worktree_path) / "contracts").is_dir():
@@ -643,9 +773,15 @@ def run_all_gates(
 
     # Deterministic diff-scoped ban & ratchet guard (fails in <10ms before slow tests)
     if gate_config.ban_guard:
+        held = (
+            snapshot_ban_rules(policy, worktree_path, gate_config.rules_file, gate_config.ban_packs)
+            if policy is not None and not Path(gate_config.rules_file).is_absolute()
+            else None
+        )
         ban_res, ban_rep = check_bans(
             worktree_path,
             diff_text=diff_text,
+            rules=held,
             packs=gate_config.ban_packs,
             rules_file=gate_config.rules_file,
         )

@@ -85,6 +85,7 @@ class PolicySnapshot:
     source: str
     base_sha: str
     files: Mapping[str, bytes]
+    watched: tuple[str, ...] = POLICY_FILES
 
     @property
     def sha256(self) -> str:
@@ -99,7 +100,7 @@ class PolicySnapshot:
 
     def touched(self, worktree: Path) -> list[str]:
         root = Path(worktree)
-        return sorted(p for p in POLICY_FILES if _file_bytes(root / p) != self.files.get(p))
+        return sorted(p for p in self.watched if _file_bytes(root / p) != self.files.get(p))
 
 
 def snapshot_from_base(repo: Path, base_sha: GitSha) -> PolicySnapshot:
@@ -117,12 +118,16 @@ def snapshot_from_base(repo: Path, base_sha: GitSha) -> PolicySnapshot:
     return PolicySnapshot("base", base_sha, MappingProxyType(files))
 
 
-def snapshot_from_worktree(repo: Path, source: str = "worktree") -> PolicySnapshot:
+def snapshot_from_worktree(
+    repo: Path, source: str = "worktree", extra: Sequence[str] = (),
+) -> PolicySnapshot:
+    """Policy files as they are on disk now; ``extra`` names more files to hold still."""
     root = Path(repo)
-    found = {p: raw for p in POLICY_FILES if (raw := _file_bytes(root / p)) is not None}
+    watched = tuple(dict.fromkeys([*POLICY_FILES, *extra]))
+    found = {p: raw for p in watched if (raw := _file_bytes(root / p)) is not None}
     head = hardened_git(root, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
     sha = head.stdout.decode("ascii", "replace").strip() if head.returncode == 0 else ""
-    return PolicySnapshot(source, sha, MappingProxyType(found))
+    return PolicySnapshot(source, sha, MappingProxyType(found), watched)
 
 
 def rules_change_is_append_only(base_text: str, head_text: str) -> bool:

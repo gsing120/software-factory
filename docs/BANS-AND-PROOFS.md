@@ -36,7 +36,8 @@ internal scanner otherwise. Both catch:
 - `contract-removed` / `contract-changed` / `removed-evidence`
 
 Legitimate refactors can supply an explicit written `weakening_allowance` on
-the work order, recorded in the audit output.
+the work order, recorded in the audit output. A person sets it: the engine
+drops any allowance the planner writes.
 
 ## 3. Signed Proof Bundles & Proof-First Cold Review (`software_factory/proof.py`)
 

@@ -419,7 +419,8 @@ def _cmd_heal(args: argparse.Namespace) -> int:
         print(
             json.dumps(result, indent=2)
             if args.json
-            else f"Graduated {result['lesson_id']} ({result['mode']}) -> {result['check_id']}"
+            else f"{'Graduated' if result['graduated'] else 'Proposed, not yet enforced:'} "
+            f"{result['lesson_id']} ({result['mode']}) -> {result['check_id']}"
         )
         return 0
     if args.heal_cmd == "steer":
