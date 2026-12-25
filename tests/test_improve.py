@@ -88,6 +88,8 @@ class Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, ENV_CLEAR)
         env.start()
         self.addCleanup(env.stop)
+        # `sf check --full` marks its test run; these tests start their own checks on throwaway repos.
+        os.environ.pop("SF_CHECK_DEPTH", None)
         self.path = self.root / "store" / "factory-improvements.jsonl"
         self.store = improve.ImproveStore(self.path)
 

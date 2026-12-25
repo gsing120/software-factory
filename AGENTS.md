@@ -22,6 +22,9 @@ Command-first operating guide for coding agents working in `software-factory`.
 - Rattle Loops demo: `python3 -m software_factory loops run demo`
 - Every check at once: `python3 -m software_factory check`
 - Rule enforcement audit: `python3 -m software_factory memory audit`
+- Shared log of failures heal did not fix: `python3 -m software_factory improve list`
+- Optional browser engine status: `python3 -m software_factory browse doctor`
+- Optional software Vulkan status: `python3 -m software_factory render vrooom doctor`
 
 ## Architecture Rules
 
