@@ -10,9 +10,9 @@ with `sf bench --repo . --write`. Regenerate after changes; never hand-edit numb
 - Rattle Sandbox isolated execution: **16.23x** faster than naive copy + cold subprocess
 - Rattle Anything differential migration: **4/4** pieces verified across **46** recorded traces (buggy candidate rejected)
 - Rattle Loops maker-checker verification: **5/5** criteria verified across **3** chained iterations (half-done attempt rejected, **14** heal lessons recorded)
-- Photoreal Human Factory: **51,836** tris one-shot pack in **8.048s** with **100%** adversarial G1-G7 gate catch rate (0% FPR) & offline MCP Receipt v2.0 verification
+- Human Factory: **51,836** tris one-shot pack in **8.048s** with **100%** adversarial G1-G7 gate catch rate (0% FPR) & offline MCP Receipt v2.0 verification
 - Rattle Render (BVH + Path Tracer + Denoiser + Cache-First): **251.83x** BVH speedup (100% exact hits), **+1.092 dB** denoiser SNR gain, **50.02 ms** progressive Pass-0 preview, **5750.2x** frame cache speedup
-- Speed proofs vs naive baselines: **214.37x** geometric mean, **10577.58x** peak measured speedup
+- Speed proofs vs naive baselines: **214.37x** geometric mean, **10577.58x** peak measured speedup. The baselines are plain or uncached versions written for this bench, not other tools, and none of this says how much faster a real run is
 - Cheat & vulnerability accuracy: **20/20 (100%) caught, 0% FPR on our own 20 cases** (vs naive baseline 0/20)
 - Token cost of this bench: **0**
 

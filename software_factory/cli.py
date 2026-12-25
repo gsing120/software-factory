@@ -852,6 +852,8 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         if ok:
             inner = f" -> {res['inner_kind']}" if res.get("inner_kind") else ""
             print(f"VALID ({kind}{inner}): {args.receipt}")
+            if not res.get("authenticated"):
+                print("  unsigned check: contents match their own hash; author not checked (pass --key or SF_RECEIPT_KEY)")
         else:
             print(f"INVALID ({kind}): {args.receipt}")
             for err in errors:
@@ -3637,10 +3639,10 @@ def build_parser() -> argparse.ArgumentParser:
     pl_plan.add_argument("--json", action="store_true")
     p_loops.set_defaults(func=_cmd_loops)
 
-    p_human = sub.add_parser("human", help="Photoreal Human Factory: one-sentence & reference-photo verified 3D human pipeline")
+    p_human = sub.add_parser("human", help="Human Factory: one-sentence & reference-photo verified 3D human pipeline")
     human_sub = p_human.add_subparsers(dest="human_cmd", required=True)
 
-    phm_create = human_sub.add_parser("create", help="Compile one sentence into a full G1-G7 verified photoreal human pack")
+    phm_create = human_sub.add_parser("create", help="Compile one sentence into a full G1-G7 verified human pack")
     phm_create.add_argument("sentence", help="Natural-language character description")
     phm_create.add_argument("--out", required=True, help="Output directory for generated human pack")
     phm_create.add_argument("--tier", choices=["auto", "tier0-stdlib-pbr", "tier1-cycles"], default="auto")
@@ -3681,7 +3683,7 @@ def build_parser() -> argparse.ArgumentParser:
     phm_doctor = human_sub.add_parser("doctor", help="Inspect Tier-0 stdlib PBR modules and optional Tier-1 render backends")
     phm_doctor.add_argument("--json", action="store_true")
 
-    phm_demo = human_sub.add_parser("demo", help="Run the one-shot Photoreal Human Factory demo pack")
+    phm_demo = human_sub.add_parser("demo", help="Run the one-shot Human Factory demo pack")
     phm_demo.add_argument("--out", default="", help="Optional output directory (defaults to a temp directory)")
     phm_demo.add_argument("--subdiv", type=int, default=1)
     phm_demo.add_argument("--tex-res", type=int, default=128)

@@ -2159,7 +2159,7 @@ def render_human_proof_md(
     signed = bool(receipt.get("signature_hmac_sha256"))
 
     lines: list[str] = [
-        f"# Photoreal Human Factory Proof Card: `{pack_id}`",
+        f"# Human Factory Proof Card: `{pack_id}`",
         "",
         f"- **Verdict**: `{verdict}` ({passed_checks}/{total_checks} checks passed)",
         f"- **Render Backend**: `{backend}`",

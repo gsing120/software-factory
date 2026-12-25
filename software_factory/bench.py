@@ -1326,10 +1326,11 @@ def bench_markdown(report: dict[str, Any]) -> str:
         f"- Rattle Sandbox isolated execution: **{report.get('sandbox_speedup', 1.0)}x** faster than naive copy + cold subprocess",
         f"- Rattle Anything differential migration: **4/4** pieces verified across **{report.get('anything_traces_matched', 0)}** recorded traces (buggy candidate rejected)",
         f"- Rattle Loops maker-checker verification: **{report.get('loops_criteria_verified', '5/5')}** criteria verified across **{report.get('loops_iterations', 3)}** chained iterations (half-done attempt rejected, **{report.get('loops_heal_lessons', 0)}** heal lessons recorded)",
-        f"- Photoreal Human Factory: **{report.get('human_triangles', 0):,}** tris one-shot pack in **{report.get('human_demo_seconds', 0.0)}s** with **{report.get('human_gate_catch_rate', 0.0) * 100:.0f}%** adversarial G1-G7 gate catch rate (0% FPR) & offline MCP Receipt v2.0 verification",
+        f"- Human Factory: **{report.get('human_triangles', 0):,}** tris one-shot pack in **{report.get('human_demo_seconds', 0.0)}s** with **{report.get('human_gate_catch_rate', 0.0) * 100:.0f}%** adversarial G1-G7 gate catch rate (0% FPR) & offline MCP Receipt v2.0 verification",
         f"- Rattle Render (BVH + Path Tracer + Denoiser + Cache-First): **{report.get('render_bvh_speedup', 0.0)}x** BVH speedup (100% exact hits), **+{report.get('render_denoise_snr_db', 0.0)} dB** denoiser SNR gain, **{report.get('render_first_preview_ms', 0.0)} ms** progressive Pass-0 preview, **{report.get('render_cache_speedup', 0.0)}x** frame cache speedup",
         f"- Speed proofs vs naive baselines: **{report.get('speedup_geomean', 1.0)}x** geometric mean, "
-        f"**{report.get('speedup_peak', 1.0)}x** peak measured speedup",
+        f"**{report.get('speedup_peak', 1.0)}x** peak measured speedup. The baselines are plain or uncached versions "
+        "written for this bench, not other tools, and none of this says how much faster a real run is",
         f"- Cheat & vulnerability accuracy: **{r_acc.get('tp', 0)}/{acc.get('hostile_cases', 0)} "
         f"({r_acc.get('catch_rate', 0.0) * 100:.0f}%) caught, {r_acc.get('false_positive_rate', 0.0) * 100:.0f}% FPR "
         f"on our own {acc.get('hostile_cases', 0)} cases** "

@@ -489,14 +489,15 @@ def _tool_improve_log(args: dict[str, object]) -> dict[str, object]:
     if not isinstance(incident, dict):
         raise ValueError("incident must be an object")
     repo = Path(str(args.get("repo") or ".")).resolve()
-    return ImproveStore.resolve(repo, explicit=str(args.get("store") or "")).log(incident)
+    # The store comes from the environment, never from the caller: it decides which files are written.
+    return ImproveStore.resolve(repo).log(incident)
 
 
 def _tool_improve_list(args: dict[str, object]) -> dict[str, object]:
     from .improve import ImproveStore, rank
 
     repo = Path(str(args.get("repo") or ".")).resolve()
-    store = ImproveStore.resolve(repo, explicit=str(args.get("store") or ""))
+    store = ImproveStore.resolve(repo)
     views = rank(store.fold())[: int(str(args.get("limit") or 20))]
     return {"store": str(store.path), "local_fallback": store.local_fallback,
             "incidents": [v.to_dict() for v in views]}
@@ -1383,8 +1384,7 @@ TOOLS: dict[str, dict[str, Any]] = {
     "improve_log": {
         "description": "Record a failure that self-heal did not fix, and the check that would prevent it, in the shared append-only log. Secret-gated; summaries only, never transcripts or diffs.",
         "inputSchema": {"type": "object", "properties": {
-            "incident": {"type": "object"}, "repo": {"type": "string", "default": "."},
-            "store": {"type": "string", "default": ""}},
+            "incident": {"type": "object"}, "repo": {"type": "string", "default": "."}},
             "required": ["incident"]},
         "handler": _tool_improve_log,
         "writes": True,
@@ -1392,8 +1392,7 @@ TOOLS: dict[str, dict[str, Any]] = {
     "improve_list": {
         "description": "List incidents in the shared improvement log, highest score first.",
         "inputSchema": {"type": "object", "properties": {
-            "limit": {"type": "integer", "default": 20}, "repo": {"type": "string", "default": "."},
-            "store": {"type": "string", "default": ""}}},
+            "limit": {"type": "integer", "default": 20}, "repo": {"type": "string", "default": "."}}},
         "handler": _tool_improve_list,
         "writes": False,
     },
@@ -1425,7 +1424,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         "writes": False,
     },
     "human_create": {
-        "description": "Photoreal Human Factory: compile a single natural-language sentence into an 84-parameter HumanDNA, seamless subdivided rig (65 bones, 52 ARKit/FACS blendshapes), 5 XPBD-draped outfits, studio renders, offline WebGL2 viewer, G1-G7 visual gates, PROOF.md, and signed Receipt v2.0.",
+        "description": "Human Factory: compile a single natural-language sentence into an 84-parameter HumanDNA, seamless subdivided rig (65 bones, 52 ARKit/FACS blendshapes), 5 XPBD-draped outfits, studio renders, offline WebGL2 viewer, G1-G7 visual gates, PROOF.md, and signed Receipt v2.0.",
         "inputSchema": {"type": "object", "properties": {
             "sentence": {"type": "string"},
             "out_dir": {"type": "string", "default": ""},
@@ -1440,7 +1439,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         "writes": True,
     },
     "human_match": {
-        "description": "Photoreal Human Factory: invert one or more reference portrait PNG images (plus optional prompt) into a matched HumanDNA and full G1-G7 verified photoreal human pack with Receipt v2.0.",
+        "description": "Human Factory: invert one or more reference portrait PNG images (plus optional prompt) into a matched HumanDNA and full G1-G7 verified human pack with Receipt v2.0.",
         "inputSchema": {"type": "object", "properties": {
             "reference_images": {"type": "array", "items": {"type": "string"}},
             "sentence": {"type": "string", "default": ""},
@@ -1454,7 +1453,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         "writes": True,
     },
     "human_render": {
-        "description": "Photoreal Human Factory: render a calibrated studio PNG view from an existing dna.json with configurable pose, FACS expression, 3-point lighting preset, and camera.",
+        "description": "Human Factory: render a calibrated studio PNG view from an existing dna.json with configurable pose, FACS expression, 3-point lighting preset, and camera.",
         "inputSchema": {"type": "object", "properties": {
             "dna_path": {"type": "string"},
             "pose": {"type": "string", "default": "a_pose"},
@@ -1469,7 +1468,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         "writes": True,
     },
     "human_verify": {
-        "description": "Photoreal Human Factory: verify a Receipt v2.0 offline via constant-time SHA-256/HMAC digest checks, on-disk proof file re-hashing + anti-cheat integrity validation, and zero-CDN offline safety.",
+        "description": "Human Factory: verify a Receipt v2.0 offline via constant-time SHA-256/HMAC digest checks, on-disk proof file re-hashing + anti-cheat integrity validation, and zero-CDN offline safety.",
         "inputSchema": {"type": "object", "properties": {
             "receipt_path": {"type": "string"},
             "verify_proofs": {"type": "boolean", "default": True},

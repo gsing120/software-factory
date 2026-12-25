@@ -124,6 +124,15 @@ class RunCheckTests(CheckCase):
         self.assertEqual(report.verdict, Verdict.WIN, states)
         self.assertEqual(report.exit_code, 0)
 
+    def test_a_win_on_an_empty_diff_says_so(self) -> None:
+        clean = run_check(self.repo)
+        self.assertIn("judged no lines", clean.render_text())
+        self.assertEqual(build_check_receipt(clean)["changed_files"], 0)
+        self.write("extra.py", "VALUE = 1\n")
+        edited = run_check(self.repo)
+        self.assertNotIn("judged no lines", edited.render_text())
+        self.assertEqual(build_check_receipt(edited)["changed_files"], 1)
+
     def test_reports_all_findings_not_first(self) -> None:
         self.write("app.py", APP + "\nprint(add(1, 2))\n")
         self.write("broken.py", "def f(:\n")

@@ -105,6 +105,7 @@ class CheckReport:
     duration_ms: int
     crashed: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    changed_files: int = 0
 
     @property
     def verdict(self) -> Verdict:
@@ -737,6 +738,9 @@ def run_check(
     except ValueError as exc:
         config = FactoryConfig()
         notes.append(f"base factory.toml does not load, defaults used: {exc}")
+    if not diff_text.strip():
+        notes.append(f"note: nothing differs from the base commit {base_sha[:12]}, so the checks that read a diff "
+                     "(bans, weakening, secrets) judged no lines; name an earlier commit with --base to judge some")
     limit = timeout_s if timeout_s is not None else config.check.full_timeout_s
     ctx = CheckContext(root, base_sha, diff_text, changed, policy, config, limit, allow_policy_change, notes)
     strict = strict or config.check.strict
@@ -763,6 +767,7 @@ def run_check(
         recorded, tuple(results), base_sha, head.stdout.decode("ascii", "replace").strip(),
         bool(status.stdout.strip()), tree_sha256(root), policy.source, policy.sha256, touched,
         bool(touched) and allow_policy_change, int((time.monotonic() - start) * 1000), tuple(crashed), tuple(notes),
+        len(changed),
     )
 
 
@@ -791,6 +796,7 @@ def build_check_receipt(report: CheckReport, signing_key: HmacKey | str | None =
         "exit_code": report.exit_code,
         "repo": {"base": report.base_sha, "head": report.head_sha, "dirty": report.dirty,
                  "tree_sha256": report.tree_sha256},
+        "changed_files": report.changed_files,
         "policy": {"source": report.policy_source, "sha256": report.policy_sha256,
                    "touched": list(report.policy_touched), "change_acknowledged": report.change_acknowledged},
         "checks": [
