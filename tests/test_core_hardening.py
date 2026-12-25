@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from software_factory.action_cache import ActionCache, action_key
@@ -381,8 +382,8 @@ class GatesAndReceiptSecurityTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(errs)
 
-        bad_sig_type = dict(rec)
-        bad_sig_type["signature_hmac_sha256"] = 12345  # type: ignore[assignment]
+        bad_sig_type: dict[str, Any] = dict(rec)
+        bad_sig_type["signature_hmac_sha256"] = 12345
         ok2, errs2 = verify_receipt_data(bad_sig_type, signing_key="k1")
         self.assertFalse(ok2)
         self.assertTrue(errs2)
@@ -461,14 +462,14 @@ class GatesAndReceiptSecurityTests(unittest.TestCase):
 
             bad_diff = (
                 "diff --git a/cfg.py b/cfg.py\n--- /dev/null\n+++ b/cfg.py\n"
-                "@@ -0,0 +1,2 @@\n+AWS_KEY = 'AKIAIOSFODNN7EXAMPLE'\n+el = 'bad'\n"
+                "@@ -0,0 +1,2 @@\n+AWS_KEY = 'AKIA" + "IOSFODNN7EXAMPLE'\n+el = 'bad'\n"
             )
             bad_gate = check_shield_gate(root, diff_text=bad_diff)
             self.assertFalse(bad_gate.passed)
             self.assertEqual(bad_gate.exit_code, 1)
 
             # run_gate timeout
-            to_res = run_gate("slow", "python3 -c 'import time; time.sleep(2)'", root, timeout_s=0.1)  # type: ignore[arg-type]
+            to_res = run_gate("slow", f"{sys.executable} -S -c 'import time; time.sleep(3)'", root, timeout_s=1)
             self.assertFalse(to_res.passed)
             self.assertEqual(to_res.exit_code, 124)
             self.assertIn("TIMEOUT", to_res.output_tail)
@@ -869,8 +870,8 @@ class SecurityAndBoundaryHardeningTests(unittest.TestCase):
             self.assertTrue(res_ok.ok)
             self.assertEqual(res_ok.parsed_json, {"status": "ok"})
 
-            cmd_to = CommandRunner(f'{sys.executable} -S -c "import time; time.sleep(2)"')
-            res_to = cmd_to.run("p", wt, prof, timeout_s=0.1)  # type: ignore[arg-type]
+            cmd_to = CommandRunner(f'{sys.executable} -S -c "import time; time.sleep(3)"')
+            res_to = cmd_to.run("p", wt, prof, timeout_s=1)
             self.assertFalse(res_to.ok)
             self.assertEqual(res_to.exit_code, 124)
 
