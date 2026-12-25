@@ -1176,11 +1176,19 @@ def _cmd_browse(args: argparse.Namespace) -> int:
                 f"tamper_detected={result['tamper_detected']}"
             )
         return 0 if result["verdict"] == "win" else 1
+    if args.browse_cmd in {"doctor", "bench", "verify"}:
+        return _cmd_browse_engine(args)
+    if args.engine == "static" and (args.screenshot or args.pdf):
+        print("sf browse: --screenshot and --pdf need --engine obscura", file=sys.stderr)
+        return 2
     result = browse_target(
         args.target,
         mode=args.browse_cmd,
         allow_network=not args.no_network,
         allow_private_hosts=args.allow_private,
+        engine=args.engine,
+        screenshot=args.screenshot or None,
+        pdf=args.pdf or None,
     )
     if args.json:
         print(json.dumps(result, indent=2))
@@ -1198,7 +1206,57 @@ def _cmd_browse(args: argparse.Namespace) -> int:
                 print(f"  form#{idx} {fm.get('method')} {fm.get('action')} inputs={len(fm.get('inputs', []))} csrf={fm.get('has_csrf_field')}")
         elif result.get("text"):
             print(result["text"][:400])
-    return 0 if result.get("verdict") == "win" else 1
+        for reason in result.get("reasons") or []:
+            print(f"  reason: {reason}")
+        for artifact in result.get("artifacts") or []:
+            print(f"  {artifact['kind']}: {artifact['path']} sha256={artifact['sha256'][:16]}...")
+    verdict = result.get("verdict")
+    return 0 if verdict == "win" else 3 if verdict == "incomplete" else 1
+
+
+def _cmd_browse_engine(args: argparse.Namespace) -> int:
+    from .browse import verify_page_receipt
+    from .browse_engine import detect_obscura, engine_doctor, run_browse_bench
+
+    if args.browse_cmd == "verify":
+        data = json.loads(Path(args.receipt).read_text(encoding="utf-8"))
+        receipt = data.get("receipt") if isinstance(data.get("receipt"), dict) else data
+        ok, errors = verify_page_receipt(receipt, signing_key=os.environ.get("SF_RECEIPT_KEY", ""),
+                                         artifacts_dir=args.artifacts_dir or None)
+        print(json.dumps({"verified": ok, "errors": errors}, indent=2) if args.json
+              else f"Rattle Browse receipt: {'verified' if ok else 'FAILED'} {'; '.join(errors)}".rstrip())
+        return 0 if ok else 1
+    if args.browse_cmd == "doctor":
+        report = engine_doctor()
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            engine = report["engine"]
+            print(f"sf browse doctor: static lane available; obscura {engine['state']} "
+                  f"(available: {str(report['available']).lower()})")
+            print(f"  {engine['reason']}")
+            for kind, state in engine["capabilities"].items():
+                print(f"  {kind}: {state}")
+            print(f"  {report['attribution']}")
+        return 0
+    report = run_browse_bench(Path(args.fixtures) if args.fixtures else None,
+                              engine=detect_obscura(), runs=args.runs)
+    if args.out:
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "browse-bench.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for row in report["rows"]:
+            if row["state"] == "not_run":
+                print(f"  {row['fixture']:<17} {row['lane']:<8} not_run {row['not_run_reason']}")
+                continue
+            memory = row["memory"]
+            print(f"  {row['fixture']:<17} {row['lane']:<8} success={str(row['success']).lower():<5} "
+                  f"median {row['ms_median']} ms  {memory['metric']}={memory['value']}")
+        print(f"  {report['memory_note']}")
+    return 0
 
 
 def _cmd_shield(args: argparse.Namespace) -> int:
@@ -3361,7 +3419,23 @@ def build_parser() -> argparse.ArgumentParser:
         pb.add_argument("target")
         pb.add_argument("--no-network", action="store_true")
         pb.add_argument("--allow-private", action="store_true")
+        pb.add_argument("--engine", choices=("static", "obscura"), default="static",
+                        help="obscura runs JavaScript through an engine you installed yourself")
+        pb.add_argument("--screenshot", default="", metavar="PATH", help="PNG of the page (--engine obscura)")
+        pb.add_argument("--pdf", default="", metavar="PATH", help="PDF of the page (--engine obscura)")
         pb.add_argument("--json", action="store_true")
+    pb_doctor = browse_sub.add_parser("doctor", help="Which browser engines are usable here")
+    pb_doctor.add_argument("--json", action="store_true")
+    pb_bench = browse_sub.add_parser("bench", help="Static lane against the engine on loopback fixtures")
+    pb_bench.add_argument("--fixtures", default="", help="folder with manifest.json (default: built-in pages)")
+    pb_bench.add_argument("--engine", choices=("obscura",), default="obscura")
+    pb_bench.add_argument("--runs", type=int, default=5)
+    pb_bench.add_argument("--out", default="")
+    pb_bench.add_argument("--json", action="store_true")
+    pb_verify = browse_sub.add_parser("verify", help="Verify a page receipt and its screenshot/PDF hashes")
+    pb_verify.add_argument("receipt")
+    pb_verify.add_argument("--artifacts-dir", default="")
+    pb_verify.add_argument("--json", action="store_true")
     pb_plan = browse_sub.add_parser("plan", help="Scaffold Rattle browse contract + .rt verdict core")
     pb_plan.add_argument("--repo", default=".")
     pb_plan.add_argument("--json", action="store_true")

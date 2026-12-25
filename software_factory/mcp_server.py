@@ -19,7 +19,10 @@ import tempfile
 import time
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Mapping
+
+if TYPE_CHECKING:
+    from .browse_engine import EngineInfo
 
 CURRENT_PROTOCOL_VERSION = "2026-07-28"
 LEGACY_PROTOCOL_VERSION = "2024-11-05"
@@ -109,7 +112,52 @@ def _tool_browse_page(args: dict[str, Any]) -> dict[str, Any]:
         mode=str(args.get("mode") or "fetch"),
         allow_network=bool(args.get("allow_network", True)),
         allow_private_hosts=bool(args.get("allow_private_hosts", False)),
+        engine=str(args.get("engine") or "static"),
     )
+
+
+def _engine_tools() -> tuple[str, ...]:
+    from .browse_engine import available_mcp_tools, detect_obscura
+
+    return available_mcp_tools(detect_obscura())
+
+
+def _engine_for(tool: str) -> tuple[EngineInfo, dict[str, object] | None]:
+    """The detected engine, and the refusal to return when it cannot serve ``tool``."""
+    from .browse_engine import available_mcp_tools, detect_obscura
+
+    engine = detect_obscura()
+    if tool in available_mcp_tools(engine):
+        return engine, None
+    return engine, {"ok": False, "error": "engine_absent", "reason": engine.reason, "engine": engine.public()}
+
+
+def _tool_browse_snapshot(args: Mapping[str, object]) -> dict[str, object]:
+    from .browse_engine import browse_with_engine
+
+    engine, refused = _engine_for("browse_snapshot")
+    return refused or browse_with_engine(str(args["target"]), "extract", engine=engine)
+
+
+def _tool_browse_screenshot(args: Mapping[str, object]) -> dict[str, object]:
+    from .browse_engine import browse_with_engine
+
+    engine, refused = _engine_for("browse_screenshot")
+    keep = Path(tempfile.mkdtemp(prefix="sf-mcp-browse-"))
+    return refused or browse_with_engine(str(args["target"]), "extract", engine=engine,
+                                         screenshot=keep / "screenshot.png")
+
+
+def _tool_browse_pdf(args: Mapping[str, object]) -> dict[str, object]:
+    from .browse_engine import browse_with_engine
+
+    engine, refused = _engine_for("browse_pdf")
+    keep = Path(tempfile.mkdtemp(prefix="sf-mcp-browse-"))
+    return refused or browse_with_engine(str(args["target"]), "extract", engine=engine, pdf=keep / "page.pdf")
+
+
+_ENGINE_URL_SCHEMA: dict[str, object] = {"type": "object", "properties": {"target": {"type": "string"}},
+                                         "required": ["target"]}
 
 
 def _tool_shield_scan(args: dict[str, Any]) -> dict[str, Any]:
@@ -1115,10 +1163,32 @@ TOOLS: dict[str, dict[str, Any]] = {
             "target": {"type": "string"},
             "mode": {"type": "string", "enum": ["fetch", "extract", "links", "forms"], "default": "fetch"},
             "allow_network": {"type": "boolean", "default": True},
-            "allow_private_hosts": {"type": "boolean", "default": False}},
+            "allow_private_hosts": {"type": "boolean", "default": False},
+            "engine": {"type": "string", "enum": ["static", "obscura"], "default": "static"}},
             "required": ["target"]},
         "handler": _tool_browse_page,
         "writes": False,
+    },
+    "browse_snapshot": {
+        "description": "Text, markdown and receipt of a JavaScript page through the optional Obscura engine (same SSRF, robots and injection brakes).",
+        "inputSchema": _ENGINE_URL_SCHEMA,
+        "handler": _tool_browse_snapshot,
+        "writes": False,
+        "needs_engine": True,
+    },
+    "browse_screenshot": {
+        "description": "PNG of a page through the optional Obscura engine, saved to a temporary folder and hashed into the receipt.",
+        "inputSchema": _ENGINE_URL_SCHEMA,
+        "handler": _tool_browse_screenshot,
+        "writes": False,
+        "needs_engine": True,
+    },
+    "browse_pdf": {
+        "description": "PDF of a page through the optional Obscura engine, saved to a temporary folder and hashed into the receipt.",
+        "inputSchema": _ENGINE_URL_SCHEMA,
+        "handler": _tool_browse_pdf,
+        "writes": False,
+        "needs_engine": True,
     },
     "shield_scan": {
         "description": "Rattle Shield securitymaxxing static scanner for XSS sinks, insecure uploads, unverified webhooks, hardcoded secrets, and missing authz with root-cause fixes and SHA-256 receipt.",
@@ -1548,9 +1618,11 @@ def handle_message(message: dict[str, Any]) -> dict[str, Any] | None:
                 "classify failures before retrying, never weaken a contract."),
         }, new_style)
     if method == "tools/list":
+        usable = _engine_tools() if any(spec.get("needs_engine") for spec in TOOLS.values()) else ()
         tools = [{"name": name, "description": spec["description"],
                   "inputSchema": spec["inputSchema"]}
-                 for name, spec in TOOLS.items()]
+                 for name, spec in TOOLS.items()
+                 if not spec.get("needs_engine") or name in usable]
         payload: dict[str, Any] = {"tools": tools}
         if new_style:
             payload["ttlMs"] = 300_000

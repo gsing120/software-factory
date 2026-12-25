@@ -588,7 +588,8 @@ def render_blocks(repo: Path) -> dict[str, str]:
     lines.append("")
     for name, spec in TOOLS.items():
         mode = "writes" if spec["writes"] else "read-only"
-        lines.append(f"- `{name}` ({mode}): {_first_sentence(spec['description'])}")
+        gate = ", listed only with a verified Obscura engine" if spec.get("needs_engine") else ""
+        lines.append(f"- `{name}` ({mode}{gate}): {_first_sentence(spec['description'])}")
     return {"mcp-tools": "\n".join(lines) + "\n"}
 
 

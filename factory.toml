@@ -81,6 +81,6 @@ full_timeout_s = 1800
 strict = false
 
 [memory]
-sources = ["AGENTS.md", "SKILL.md", "CONTRIBUTING.md", "contracts/rattle-check.md"]
+sources = ["AGENTS.md", "SKILL.md", "CONTRIBUTING.md", "contracts/rattle-check.md", "contracts/rattle-browse.md"]
 require_registration = true
 judgment_cap_bps = 3000

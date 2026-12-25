@@ -16,6 +16,7 @@ import hashlib
 import json
 import sys
 import time
+from pathlib import Path
 
 LOADERS = ("libvulkan.so.1", "libvulkan.dylib", "vulkan-1.dll")
 u8, u32, i32, u64, f32 = ctypes.c_uint8, ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_float
@@ -94,11 +95,12 @@ SubmitInfo = _struct("SubmitInfo", [("sType", i32), ("pNext", ptr), ("waitSemaph
 FenceInfo = _struct("FenceInfo", [("sType", i32), ("pNext", ptr), ("flags", u32)])
 
 
-def ref(obj: object) -> object:
-    return ctypes.byref(obj)  # type-neutral helper
+ref = ctypes.byref
+# What a Vulkan entry point is handed here.
+CArg = "ctypes._CData | ctypes._CArgObject | int | None"
 
 
-def call(lib: ctypes.CDLL, name: str, restype: type | None, argtypes: list[type], *args: object) -> int:
+def call(lib: ctypes.CDLL, name: str, restype: type | None, argtypes: list[type], *args: CArg) -> int:
     fn = getattr(lib, name)
     fn.restype, fn.argtypes = restype, argtypes
     result = fn(*args)
@@ -112,12 +114,13 @@ def version(value: int) -> str:
 
 
 def load() -> tuple[ctypes.CDLL, str]:
+    failures: list[str] = []
     for name in LOADERS:
         try:
             return ctypes.CDLL(name), name
-        except OSError:
-            continue
-    raise FileNotFoundError("no Vulkan loader")
+        except OSError as exc:
+            failures.append(f"{name}: {exc}")
+    raise FileNotFoundError(f"no Vulkan loader ({'; '.join(failures)})")
 
 
 def instance(lib: ctypes.CDLL) -> ptr:
@@ -176,7 +179,7 @@ def memory_type(props: ctypes.Structure, bits: int, wanted: int) -> int:
     raise VulkanError("no suitable memory type")
 
 
-def clear(lib: ctypes.CDLL, width: int, height: int, runs: int, out_path: str) -> dict[str, object]:
+def clear(lib: ctypes.CDLL, width: int, height: int, runs: int, out_file: Path) -> dict[str, object]:
     inst = instance(lib)
     found = physical_devices(lib, inst)
     if not found:
@@ -272,7 +275,7 @@ def clear(lib: ctypes.CDLL, width: int, height: int, runs: int, out_path: str) -
         hashes.append(hashlib.sha256(frame).hexdigest())
         first = first or frame
 
-    with open(out_path, "wb") as handle:
+    with out_file.open("wb") as handle:
         handle.write(first)
     device_info_out = describe(lib, gpu)
     call(lib, "vkDeviceWaitIdle", i32, [ptr], device)
@@ -295,7 +298,7 @@ def main(argv: list[str]) -> int:
         if argv[:1] == ["probe"]:
             out.update(probe(lib))
         elif argv[:1] == ["clear"] and len(argv) == 5:
-            out.update(clear(lib, int(argv[1]), int(argv[2]), int(argv[3]), argv[4]))
+            out.update(clear(lib, int(argv[1]), int(argv[2]), int(argv[3]), Path(argv[4])))
         else:
             print(json.dumps({"error": "usage: probe | clear W H RUNS OUT", "code": "usage"}))
             return 2

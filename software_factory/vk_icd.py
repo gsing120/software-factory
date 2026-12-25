@@ -52,6 +52,7 @@ _MAX_SIDE = 4096
 _MAX_RUNS = 100
 
 Seconds = NewType("Seconds", float)
+JsonValue = "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
@@ -191,13 +192,13 @@ def discover_icds(env: Mapping[str, str] | None = None) -> list[IcdManifest | Ic
     return result
 
 
-def _matches(path: Path, library_path: str, role: str) -> bool:
+def _matches(manifest: IcdManifest, role: str) -> bool:
     needle = ROLE_NEEDLES[role]
-    return needle in path.name.lower() or needle in library_path.lower()
+    return needle in manifest.path.name.lower() or needle in manifest.library_path.lower()
 
 
 def _expects_vrooom(manifest: IcdManifest) -> bool:
-    return manifest.source == "SF_VROOOM_ICD" or _matches(manifest.path, manifest.library_path, "vrooom")
+    return manifest.source == "SF_VROOOM_ICD" or _matches(manifest, "vrooom")
 
 
 def select_icd(found: Sequence[IcdManifest], role: str, env: Mapping[str, str]) -> IcdManifest | None:
@@ -205,7 +206,7 @@ def select_icd(found: Sequence[IcdManifest], role: str, env: Mapping[str, str]) 
         raise ValueError(f"unknown role {role!r}; expected one of {', '.join(ROLE_NEEDLES)}")
     if role == "vrooom" and env.get("SF_VROOOM_ICD"):
         return next((m for m in found if m.source == "SF_VROOOM_ICD"), None)
-    return next((m for m in found if _matches(m.path, m.library_path, role)), None)
+    return next((m for m in found if _matches(m, role)), None)
 
 
 # -- threads and the child's environment ---------------------------------------
@@ -215,7 +216,7 @@ def thread_variable(manifest: IcdManifest, env: Mapping[str, str]) -> str:
     if _expects_vrooom(manifest):
         name = env.get("SF_VROOOM_THREADS_ENV", "").strip()
         return name if _ENV_NAME.match(name) and not name.startswith("VK_") else ""
-    return "LP_NUM_THREADS" if _matches(manifest.path, manifest.library_path, "lavapipe") else ""
+    return "LP_NUM_THREADS" if _matches(manifest, "lavapipe") else ""
 
 
 def child_env(manifest: IcdManifest, base: Mapping[str, str], threads: int | None) -> dict[str, str]:
@@ -309,7 +310,7 @@ def _not_run(reason: str) -> dict[str, object]:
     return {"state": "not_run", "not_run_reason": reason}
 
 
-def _floats(value: object) -> list[float]:
+def _floats(value: JsonValue) -> list[float]:
     return [float(v) for v in value if isinstance(v, (int, float))] if isinstance(value, list) else []
 
 

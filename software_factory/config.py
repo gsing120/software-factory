@@ -374,6 +374,22 @@ class MemoryConfig:
     judgment_cap_bps: int = 3000
 
 
+@dataclass
+class BrowseObscuraConfig:
+    """``[browse.obscura]``: command templates for the optional engine.
+
+    Defaults come from the upstream README (commit 508d54e) and have not been run
+    against a binary; each is used only if the binary's own help confirms it.
+    """
+
+    version_argv: tuple[str, ...] = ("--version",)
+    html_argv: tuple[str, ...] = ("fetch", "{url}", "--quiet", "--dump", "html")
+    screenshot_argv: tuple[str, ...] = ("fetch", "{url}", "--quiet", "--screenshot", "{out}")
+    pdf_argv: tuple[str, ...] = ()  # the README documents no PDF flag on the command line
+    final_url_argv: tuple[str, ...] = ("fetch", "{url}", "--quiet", "--eval", "location.href")
+    assets_argv: tuple[str, ...] = ("fetch", "{url}", "--quiet", "--dump", "assets")
+
+
 TYPECHECK_MODES = ("auto", "required", "off")
 _TIERS = ("orchestrator", "coder", "coder_retry", "hard", "reviewer", "reviewer_hard", "triage")
 
@@ -445,6 +461,7 @@ class FactoryConfig:
     models: dict[str, ModelProfile] = field(default_factory=default_model_profiles)
     check: CheckConfig = field(default_factory=CheckConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    browse_obscura: BrowseObscuraConfig = field(default_factory=BrowseObscuraConfig)
 
     def validate(self) -> None:
         if self.mode not in {"light", "dark"}:
@@ -539,13 +556,13 @@ class FactoryConfig:
     @classmethod
     def _from_toml_dict(cls, raw: dict[str, Any], *, strict: bool = True) -> FactoryConfig:
         homes = {
-            "factory": _schema(cls, skip=("budget", "gates", "models", "check", "memory")),
+            "factory": _schema(cls, skip=("budget", "gates", "models", "check", "memory", "browse_obscura")),
             "budget": _schema(BudgetConfig),
             "gates": _schema(GateConfig),
             "check": _schema(CheckConfig),
             "memory": _schema(MemoryConfig),
         }
-        tables = (*homes, "models")
+        tables = (*homes, "models", "browse")
         for name, value in raw.items():
             if name in tables or not strict:
                 continue
@@ -557,6 +574,15 @@ class FactoryConfig:
             raise ConfigError("", name, f"is outside any table. It belongs in [{home}].")
 
         read = {table: _read_table(table, raw.get(table, {}), homes, strict) for table in homes}
+        browse = raw.get("browse", {})
+        if not isinstance(browse, dict):
+            raise ConfigError("browse", "", "must be a table")
+        unknown = [name for name in browse if name != "obscura"]
+        if strict and unknown:
+            raise ConfigError("browse", unknown[0], "is not a setting. The only table is [browse.obscura].")
+        obscura_schema = _schema(BrowseObscuraConfig)
+        obscura = _read_table("browse.obscura", browse.get("obscura", {}), {"browse.obscura": obscura_schema},
+                              strict, obscura_schema)
         factory = read["factory"]
         for name in ("mode", "runner", "spine", "routing_preset"):
             if name in factory:
@@ -581,6 +607,7 @@ class FactoryConfig:
             models=models,
             check=CheckConfig(**read["check"]),
             memory=MemoryConfig(**read["memory"]),
+            browse_obscura=BrowseObscuraConfig(**obscura),
         )
 
     def to_toml(self) -> str:

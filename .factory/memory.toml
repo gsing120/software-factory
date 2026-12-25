@@ -416,3 +416,223 @@ status = "check"
 evidence = ["test:tests/test_check.py::RunCheckTests::test_recursion_refused"]
 reason = ""
 review_by = ""
+
+[[rule]]
+id = "r-55fc9744"
+source = "contracts/rattle-browse.md"
+text = "the verdict core is written in rattle (rattle-browse/src/lib.rt) and mirrored by the python harness."
+text_sha = "55fc9744f93d1748"
+status = "judgment"
+evidence = []
+reason = "Describes how the Rattle .rt core and Python harness relate; no compiler here can prove they match."
+review_by = "2027-05-24"
+
+[[rule]]
+id = "r-49f8b507"
+source = "contracts/rattle-browse.md"
+text = "built-in lane covers static html/dom extraction, links, and forms using python stdlib only; javascript execution requires an external headless browser."
+text_sha = "49f8b5073b393788"
+status = "judgment"
+evidence = []
+reason = "Scope statement about the built-in lane, not behaviour a test can refuse."
+review_by = "2027-05-24"
+
+[[rule]]
+id = "r-6ece02ed"
+source = "contracts/rattle-browse.md"
+text = "the optional engine (obscura) is a program the user installed. its own network handling is not verified by the factory; private addresses are checked before the run and on what the engine reports after it, so a sub-resource request is detected, not prevented."
+text_sha = "6ece02ed202dac85"
+status = "judgment"
+evidence = []
+reason = "Describes a limit of the factory's control over a user-installed program."
+review_by = "2027-05-24"
+
+[[rule]]
+id = "r-399902e4"
+source = "contracts/rattle-browse.md"
+text = "@assumed(review-by: 2027-01-20) rattle .rt scaffold is not yet compiled by the research-preview toolchain."
+text_sha = "399902e442fe5f37"
+status = "judgment"
+evidence = []
+reason = "Dated assumption about an external toolchain."
+review_by = "2027-05-24"
+
+[[rule]]
+id = "r-c44c7af2"
+source = "contracts/rattle-browse.md"
+text = "effects: network (https://target-host or http://target-host when allow_network is true)"
+text_sha = "c44c7af2ef034d48"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseSecurityBrakesTests::test_allow_network_false_blocks_http"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "r-fd5fbb81"
+source = "contracts/rattle-browse.md"
+text = "target is one of http://, https:// (when allow_network is true), file://, a local .html/.htm/.txt path, a data:text/html uri, or inline html."
+text_sha = "fd5fbb81174a77aa"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseSecurityBrakesTests::test_local_extension_default_deny"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "r-bdb0008a"
+source = "contracts/rattle-browse.md"
+text = "response size budget max_bytes and timeout timeout_s are positive finite limits."
+text_sha = "bdb0008ac43a0cbf"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseSecurityBrakesTests::test_max_bytes_enforced_inline_and_local"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "r-655acb91"
+source = "contracts/rattle-browse.md"
+text = "private/loopback/link-local/cloud-metadata hosts require explicit allow_private_hosts opt-in."
+text_sha = "655acb91b979816e"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseSecurityBrakesTests::test_ssrf_brake_blocks_private_and_metadata_hosts"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "r-a36b3e6c"
+source = "contracts/rattle-browse.md"
+text = "target scheme validation enforces default deny: javascript:, vbscript:, ftp:, gopher:, chrome:, and non-allowlisted schemes return verdict rejected."
+text_sha = "a36b3e6cf74a8dc2"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseSecurityBrakesTests::test_unsafe_schemes_default_deny"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "r-9105111f"
+source = "contracts/rattle-browse.md"
+text = "ssrf checks reject loopback, link-local, cloud metadata (169.254.169.254), private, reserved, multicast, and unspecified ips on initial fetch and redirect hops unless allow_private_hosts is true."
+text_sha = "9105111fb0906230"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseSecurityBrakesTests::test_ssrf_brake_blocks_private_and_metadata_hosts", "test:tests/test_browse.py::BrowseSecurityBrakesTests::test_ssrf_brake_blocks_dns_resolving_to_private_ip"]
+reason = ""
+review_by = ""
+
+[[rule.probe]]
+evidence = "test:tests/test_browse.py::BrowseSecurityBrakesTests::test_ssrf_brake_blocks_private_and_metadata_hosts"
+file = "software_factory/browse.py"
+find = "def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:\n"
+replace = "def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:\n    return False\n"
+
+[[rule]]
+id = "r-eb9ceeb6"
+source = "contracts/rattle-browse.md"
+text = "hidden dom subtrees (display:none, visibility:hidden, opacity:0, font-size:0, hidden, aria-hidden=\"true\") are stripped from extracted text and markdown, and detected prompt-injection strings are recorded in injection_alerts."
+text_sha = "eb9ceeb66821a2df"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseExtractionTests::test_prompt_injection_hidden_elements_stripped_and_alerted"]
+reason = ""
+review_by = ""
+
+[[rule.probe]]
+evidence = "test:tests/test_browse.py::BrowseExtractionTests::test_prompt_injection_hidden_elements_stripped_and_alerted"
+file = "software_factory/browse.py"
+find = "def _is_hidden_attrs(attrs_dict: dict[str, str | None]) -> bool:\n"
+replace = "def _is_hidden_attrs(attrs_dict: dict[str, str | None]) -> bool:\n    return False\n"
+
+[[rule]]
+id = "r-8c0dbd82"
+source = "contracts/rattle-browse.md"
+text = "dangerous link schemes (javascript:, vbscript:, data:text/html) are excluded from links and quarantined in blocked_links."
+text_sha = "8c0dbd82d5638d6b"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseExtractionTests::test_links_resolution_classification_and_xss_quarantine"]
+reason = ""
+review_by = ""
+
+[[rule.probe]]
+evidence = "test:tests/test_browse.py::BrowseExtractionTests::test_links_resolution_classification_and_xss_quarantine"
+file = "software_factory/browse.py"
+find = "def _classify_link_danger(raw_href: str) -> str | None:\n    \"\"\"Return rejection reason if link href uses a dangerous scheme, else None.\"\"\"\n"
+replace = "def _classify_link_danger(raw_href: str) -> str | None:\n    \"\"\"Return rejection reason if link href uses a dangerous scheme, else None.\"\"\"\n    return None\n"
+
+[[rule]]
+id = "r-5b47f57e"
+source = "contracts/rattle-browse.md"
+text = "every browse operation emits a canonical sha-256 proof receipt with optional hmac-sha256 signature verified in constant-time via hmac.compare_digest."
+text_sha = "5b47f57e25d0b4d4"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseReceiptAndNetworkTests::test_receipt_schema_signing_and_tamper_detection"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "r-83aca1ca"
+source = "contracts/rattle-browse.md"
+text = "a page with scripts that yields no text and no links is never reported as a win."
+text_sha = "83aca1ca200ccb04"
+status = "check"
+evidence = ["test:tests/test_browse_engine.py::StaticLaneTests::test_static_lane_reports_js_required"]
+reason = ""
+review_by = ""
+
+[[rule.probe]]
+evidence = "test:tests/test_browse_engine.py::StaticLaneTests::test_static_lane_reports_js_required"
+file = "software_factory/browse.py"
+find = "verdict = \"incomplete\" if unread else \"win\""
+replace = "verdict = \"win\""
+
+[[rule]]
+id = "r-6925a173"
+source = "contracts/rattle-browse.md"
+text = "the optional engine gets no stealth, fingerprint, captcha or bot-wall flag, obeys robots.txt, and its html passes through the same hidden-text and dangerous-link brakes."
+text_sha = "6925a173d670c742"
+status = "check"
+evidence = ["test:tests/test_browse_engine.py::BrakeTests::test_forbidden_flag_from_config_refused", "test:tests/test_browse_engine.py::PolitenessTests::test_robots_disallow_stops_engine", "ban:SF-BROWSE-LAWFUL"]
+reason = ""
+review_by = ""
+
+[[rule.probe]]
+evidence = "test:tests/test_browse_engine.py::BrakeTests::test_forbidden_flag_from_config_refused"
+file = "software_factory/browse_engine.py"
+find = "if FORBIDDEN_ARG_RE.search(literal):"
+replace = "if False:"
+
+[[rule]]
+id = "r-dceda228"
+source = "contracts/rattle-browse.md"
+text = "unsafe scheme, ssrf hit, disabled network, missing file, or byte budget overflow: return verdict rejected with structured reasons and a verifiable proof receipt."
+text_sha = "dceda2281174df36"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseSecurityBrakesTests::test_unsafe_schemes_default_deny", "test:tests/test_browse.py::BrowseSecurityBrakesTests::test_max_bytes_enforced_inline_and_local"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "r-291865d9"
+source = "contracts/rattle-browse.md"
+text = "tampered receipt payload or mismatched hmac signature: verify_page_receipt returns false with explicit mismatch diagnostics."
+text_sha = "291865d904809cd4"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseReceiptAndNetworkTests::test_receipt_schema_signing_and_tamper_detection"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "r-268faecc"
+source = "contracts/rattle-browse.md"
+text = "malformed html or unclosed tags: parser recovers without crashing and strips script/style/noscript/template/iframe content."
+text_sha = "268faeccabbc29f7"
+status = "check"
+evidence = ["test:tests/test_browse.py::BrowseExtractionTests::test_full_dom_extraction_and_noise_stripping"]
+reason = ""
+review_by = ""
+
+[[rule]]
+id = "r-250080ac"
+source = "contracts/rattle-browse.md"
+text = "a scripted page the static lane cannot read, or an optional engine that is absent or unverified: verdict incomplete with a reason."
+text_sha = "250080acf7778f51"
+status = "check"
+evidence = ["test:tests/test_browse_engine.py::DetectionTests::test_unverified_capability_refuses", "test:tests/test_browse_engine.py::StaticLaneTests::test_static_lane_reports_js_required"]
+reason = ""
+review_by = ""

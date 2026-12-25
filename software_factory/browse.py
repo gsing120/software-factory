@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import functools
 import hashlib
 import hmac
 import http.cookiejar
@@ -43,13 +44,21 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
+
+from .ids import HmacKey, key_text
 
 RECEIPT_SCHEMA_VERSION = "1.0"
 DEFAULT_MAX_BYTES = 2_000_000
 DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_MAX_REDIRECTS = 5
+# 1.1 adds the engine block, the rendered-HTML hash and artifact hashes.
+ENGINE_RECEIPT_SCHEMA_VERSION = "1.1"
+_SCRIPT_TAG_RE = re.compile(r"<script[\s>/]", re.IGNORECASE)
+_JS_REQUIRED = ("js_required: this page builds its content with JavaScript, which the static lane does not "
+                "run. Install an engine and add --engine obscura.")
 
 _VALID_MODES = frozenset({"fetch", "extract", "links", "forms"})
 _ALLOWED_LOCAL_SUFFIXES = frozenset({".html", ".htm", ".txt"})
@@ -1290,6 +1299,7 @@ def _build_page_receipt(
     blocked_links: list[dict[str, str]],
     verdict: str,
     signing_key: str | None = None,
+    extra: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     key = os.environ.get("SF_RECEIPT_KEY", "") if signing_key is None else signing_key
     payload: dict[str, Any] = {
@@ -1307,6 +1317,9 @@ def _build_page_receipt(
         "verdict": verdict,
         "fetched_at": _iso_utc_now(),
     }
+    if extra is not None:
+        payload.update(extra)
+        payload["schema_version"] = ENGINE_RECEIPT_SCHEMA_VERSION
     canonical = _canonical_json_bytes(payload)
     receipt = dict(payload)
     receipt["payload_sha256"] = _sha256_bytes(canonical)
@@ -1319,7 +1332,8 @@ def _build_page_receipt(
     return receipt
 
 
-def verify_page_receipt(receipt: dict[str, Any], signing_key: str = "") -> tuple[bool, list[str]]:
+def verify_page_receipt(receipt: dict[str, Any], signing_key: str = "",
+                        artifacts_dir: Path | str | None = None) -> tuple[bool, list[str]]:
     """Verify a Rattle Browse page receipt completely offline in constant time."""
     if not isinstance(receipt, dict):
         return False, ["receipt must be a JSON object"]
@@ -1347,7 +1361,12 @@ def verify_page_receipt(receipt: dict[str, Any], signing_key: str = "") -> tuple
 
     if receipt.get("tool") != "rattle-browse":
         errors.append(f"unexpected tool field: {receipt.get('tool')!r}")
-    if receipt.get("verdict") not in {"win", "rejected"}:
+    if receipt.get("schema_version") not in {RECEIPT_SCHEMA_VERSION, ENGINE_RECEIPT_SCHEMA_VERSION}:
+        errors.append(f"unsupported schema_version: {receipt.get('schema_version')!r}")
+    if receipt.get("schema_version") == ENGINE_RECEIPT_SCHEMA_VERSION:
+        errors += [f"missing required receipt field: {key}"
+                   for key in ("engine", "rendered_sha256", "artifacts") if key not in receipt]
+    if receipt.get("verdict") not in {"win", "rejected", "incomplete"}:
         errors.append(f"invalid verdict: {receipt.get('verdict')!r}")
 
     expected_sha = receipt.get("payload_sha256")
@@ -1375,6 +1394,13 @@ def verify_page_receipt(receipt: dict[str, Any], signing_key: str = "") -> tuple
             ).hexdigest()
             if not hmac.compare_digest(present_sig, expected_sig):
                 errors.append("signature_hmac_sha256 mismatch")
+
+    if artifacts_dir is not None:
+        files = [p for p in Path(artifacts_dir).iterdir() if p.is_file()] if Path(artifacts_dir).is_dir() else []
+        present = {_sha256_bytes(p.read_bytes()) for p in files}
+        for artifact in receipt.get("artifacts") or []:
+            if str(artifact.get("sha256")) not in present:
+                errors.append(f"artifact {artifact.get('kind')} does not match any file in {artifacts_dir}")
 
     return len(errors) == 0, errors
 
@@ -1465,11 +1491,42 @@ def _run_browse(
 
     raw_bytes: bytes = loaded["raw_bytes"]
     content_type: str = loaded["content_type"]
-    decoded = _decode_bytes(raw_bytes, content_type)
-    if content_type.lower().startswith("text/plain"):
+    return _extract_result(
+        _decode_bytes(raw_bytes, content_type), raw_bytes=raw_bytes, url=loaded["url"],
+        status=loaded["status"], content_type=content_type, mode=mode,
+        stamp=functools.partial(_build_page_receipt, signing_key=signing_key), engine=None)
+
+
+def extract_from_html(html: str, *, url: str, mode: str = "fetch", signer: HmacKey | None = None,
+                      engine: Mapping[str, object] | None = None) -> dict[str, object]:
+    """Extraction, injection stripping, link quarantine and receipt for HTML already in hand.
+
+    ``engine`` carries the receipt fields of the engine that rendered the HTML.
+    """
+    if mode not in _VALID_MODES:
+        raise ValueError(f"unsupported browse mode: {mode!r} (expected one of {sorted(_VALID_MODES)})")
+    # No signer means the SF_RECEIPT_KEY default, the same as the static lane.
+    stamp = functools.partial(_build_page_receipt, signing_key=None if signer is None else key_text(signer))
+    return _extract_result(html, raw_bytes=html.encode("utf-8"), url=url, status=200,
+                           content_type="text/html", mode=mode, stamp=stamp, engine=engine)
+
+
+def _extract_result(
+    decoded: str,
+    *,
+    raw_bytes: bytes,
+    url: str,
+    status: int,
+    content_type: str,
+    mode: str,
+    stamp: Callable[..., dict[str, object]],
+    engine: Mapping[str, object] | None,
+) -> dict[str, object]:
+    plain = content_type.lower().startswith("text/plain")
+    if plain:
         parsed = _extract_plain_text(decoded)
     else:
-        parser = _DomExtractor(loaded["url"])
+        parser = _DomExtractor(url)
         parser.feed(decoded)
         parser.close()
         parsed = parser.finalize()
@@ -1515,25 +1572,31 @@ def _run_browse(
             "form_count": len(parsed["forms"]),
         }
 
-    receipt = _build_page_receipt(
-        url=loaded["url"],
+    # A scripted page that gave the static lane nothing was not read, so it is not a win.
+    unread = (engine is None and not plain and bool(_SCRIPT_TAG_RE.search(decoded))
+              and not str(parsed["text"]).strip() and not parsed["links"])
+    verdict = "incomplete" if unread else "win"
+    reasons = [_JS_REQUIRED] if unread else []
+
+    receipt = stamp(
+        url=url,
         mode=mode,
-        status=loaded["status"],
+        status=status,
         content_type=content_type,
         raw_bytes=raw_bytes,
         extracted_payload=mode_payload,
         injection_alerts=parsed["injection_alerts"],
         blocked_links=parsed["blocked_links"],
-        verdict="win",
-        signing_key=signing_key,
+        verdict=verdict,
+        extra=engine,
     )
-    result: dict[str, Any] = {
-        "verdict": "win",
+    result: dict[str, object] = {
+        "verdict": verdict,
         "mode": mode,
-        "url": loaded["url"],
-        "status": loaded["status"],
+        "url": url,
+        "status": status,
         "content_type": content_type,
-        "reasons": [],
+        "reasons": reasons,
         "injection_alerts": parsed["injection_alerts"],
         "blocked_links": parsed["blocked_links"],
         "receipt": receipt,
@@ -1653,8 +1716,22 @@ def browse_target(
     signing_key: str | None = None,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     allowed_root: Path | str | None = None,
+    engine: str = "static",
+    screenshot: Path | str | None = None,
+    pdf: Path | str | None = None,
 ) -> dict[str, Any]:
     """Dispatch a browse operation in one of ``fetch``, ``extract``, ``links``, or ``forms``."""
+    if engine == "obscura" and mode in _VALID_MODES:
+        from .browse_engine import EngineLimits, browse_with_engine
+
+        return browse_with_engine(
+            target, mode, allow_network=allow_network, allow_private_hosts=allow_private_hosts,
+            limits=EngineLimits(max_bytes=max_bytes), signer=HmacKey(signing_key) if signing_key else None,
+            screenshot=Path(screenshot) if screenshot else None, pdf=Path(pdf) if pdf else None)
+    if engine not in {"static", "obscura"}:
+        raise ValueError(f"unknown browse engine {engine!r} (expected static or obscura)")
+    if screenshot or pdf:
+        raise ValueError("screenshot and pdf need --engine obscura")
     return _run_browse(
         target,
         mode=mode,
@@ -2223,15 +2300,19 @@ def rattle_browse_contract_text() -> str:
 - Hidden DOM subtrees (display:none, visibility:hidden, opacity:0, font-size:0, hidden, aria-hidden="true") are stripped from extracted text and markdown, and detected prompt-injection strings are recorded in injection_alerts.
 - Dangerous link schemes (javascript:, vbscript:, data:text/html) are excluded from links and quarantined in blocked_links.
 - Every browse operation emits a canonical SHA-256 proof receipt with optional HMAC-SHA256 signature verified in constant-time via hmac.compare_digest.
+- A page with scripts that yields no text and no links is never reported as a win.
+- The optional engine gets no stealth, fingerprint, CAPTCHA or bot-wall flag, obeys robots.txt, and its HTML passes through the same hidden-text and dangerous-link brakes.
 - The verdict core is written in Rattle (rattle-browse/src/lib.rt) and mirrored by the Python harness.
 
 ## Failure modes
 - Unsafe scheme, SSRF hit, disabled network, missing file, or byte budget overflow: return verdict rejected with structured reasons and a verifiable proof receipt.
 - Tampered receipt payload or mismatched HMAC signature: verify_page_receipt returns false with explicit mismatch diagnostics.
 - Malformed HTML or unclosed tags: parser recovers without crashing and strips script/style/noscript/template/iframe content.
+- A scripted page the static lane cannot read, or an optional engine that is absent or unverified: verdict incomplete with a reason.
 
 ## Assumptions
 - Built-in lane covers static HTML/DOM extraction, links, and forms using Python stdlib only; JavaScript execution requires an external headless browser.
+- The optional engine (Obscura) is a program the user installed. Its own network handling is not verified by the factory; private addresses are checked before the run and on what the engine reports after it, so a sub-resource request is detected, not prevented.
 - @assumed(review-by: 2027-01-20) Rattle .rt scaffold is not yet compiled by the research-preview toolchain.
 """
 

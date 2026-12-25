@@ -140,3 +140,14 @@ patterns = ["(?i)vrooom(?:(?!\\bnot\\b|\\bnever\\b).){0,80}?\\b(?:certified|conf
 message = "Docs must not claim VROOOM is certified or conformant: it is not Khronos CTS-certified and reports conformanceVersion 0.0.0.0. Say what is true, for example 'not certified'."
 test_positive = "VROOOM is a Khronos certified Vulkan driver.\n"
 test_negative = "VROOOM is not Khronos CTS-certified, and nothing here says it is.\n"
+
+[[rules]]
+id = "SF-BROWSE-LAWFUL"
+severity = "error"
+engine = "regex"
+scope = "diff_added"
+file_globs = ["software_factory/*.py", "software_factory/**/*.py", "factory.toml"]
+patterns = ["(?i)--(?:stealth|undetect|fingerprint|spoof|evade|evasion|bypass[-_]?captcha|anti[-_]?bot|rotate[-_]?proxy)"]
+message = "The factory adds no anti-detection, fingerprint spoofing, CAPTCHA or bot-wall bypass flag. Browse public or authorised pages as the engine presents itself, or not at all."
+test_positive = "html_argv = [\"fetch\", \"{url}\", \"--stealth\"]\n"
+test_negative = "html_argv = [\"fetch\", \"{url}\", \"--quiet\", \"--dump\", \"html\"]\n"
