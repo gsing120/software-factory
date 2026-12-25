@@ -17,6 +17,7 @@ from software_factory.fastlane import (
 from software_factory.gates import check_rattle_contracts
 
 
+# The timed pairs below sum 30 million numbers, to stand clear of interpreter start-up on a busy machine.
 class FastlaneTests(unittest.TestCase):
     def test_scan_finds_nested_loop(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -34,8 +35,8 @@ class FastlaneTests(unittest.TestCase):
     def test_benchmark_win_requires_identical_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "slow.py").write_text("print(sum(range(2000000)))\n", encoding="utf-8")
-            (root / "fast.py").write_text("print(1999999000000)\n", encoding="utf-8")
+            (root / "slow.py").write_text("print(sum(range(30000000)))\n", encoding="utf-8")
+            (root / "fast.py").write_text("print(449999985000000)\n", encoding="utf-8")
             verdict = benchmark_commands("python3 slow.py", "python3 fast.py", cwd=root, runs=5)
             self.assertEqual(verdict.verdict, "win")
             self.assertTrue(verdict.output_same)
@@ -90,11 +91,11 @@ class FastlaneTests(unittest.TestCase):
 
             # Ignoring volatile timestamp makes baseline deterministic
             (root / "slow_ts.py").write_text(
-                "import time; s = sum(range(1500000)); print('ts=' + str(time.time_ns()), s)\n",
+                "import time; s = sum(range(30000000)); print('ts=' + str(time.time_ns()), s)\n",
                 encoding="utf-8",
             )
             (root / "fast_ts.py").write_text(
-                "import time; print('ts=' + str(time.time_ns()), 1124999250000)\n",
+                "import time; print('ts=' + str(time.time_ns()), 449999985000000)\n",
                 encoding="utf-8",
             )
             v2 = benchmark_commands(
@@ -149,8 +150,8 @@ class FastlaneTests(unittest.TestCase):
     def test_check_cmd_passes_and_rejects_on_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "slow.py").write_text("print(sum(range(1500000)))\n", encoding="utf-8")
-            (root / "fast.py").write_text("print(1124999250000)\n", encoding="utf-8")
+            (root / "slow.py").write_text("print(sum(range(30000000)))\n", encoding="utf-8")
+            (root / "fast.py").write_text("print(449999985000000)\n", encoding="utf-8")
 
             ok_v = benchmark_commands(
                 f"{sys.executable} slow.py",
