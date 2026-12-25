@@ -2809,7 +2809,7 @@ def _split_names(raw: str) -> tuple[str, ...]:
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
-def _write_json(path_text: str, data: object) -> None:
+def _write_json(path_text: str, data: dict[str, object]) -> None:
     path = Path(path_text)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

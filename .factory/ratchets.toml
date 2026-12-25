@@ -7,7 +7,7 @@ value = 1
 
 [metrics.core_weak_params]
 direction = "down"
-value = 123
+value = 122
 
 [metrics.core_any_nodes]
 direction = "down"
@@ -39,7 +39,7 @@ value = 2
 
 [metrics.memory_determinism_bps]
 direction = "up"
-value = 5285
+value = 5300
 
 [metrics.full_tests_ran]
 direction = "up"
