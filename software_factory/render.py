@@ -20,6 +20,7 @@ import json
 import math
 import multiprocessing
 import os
+import select
 import shutil
 import struct
 import subprocess
@@ -955,6 +956,82 @@ def _rasterize_opaque_to_vbuffer(
     is_ortho = cam.projection == "orthographic"
 
     n_v = len(verts)
+    # Exact 8-corner AABB frustum cull before per-vertex projection (bit-identical output).
+    v0x, v0y, v0z = verts[0]
+    min_vx = max_vx = v0x
+    min_vy = max_vy = v0y
+    min_vz = max_vz = v0z
+    for vx, vy, vz in verts:
+        if vx < min_vx:
+            min_vx = vx
+        elif vx > max_vx:
+            max_vx = vx
+        if vy < min_vy:
+            min_vy = vy
+        elif vy > max_vy:
+            max_vy = vy
+        if vz < min_vz:
+            min_vz = vz
+        elif vz > max_vz:
+            max_vz = vz
+
+    c_min_x = 1e30
+    c_max_x = -1e30
+    c_min_y = 1e30
+    c_max_y = -1e30
+    any_in_front = False
+    if is_ortho:
+        scale_c = h / max(cam.ortho_height, 1e-6)
+        for bx in (min_vx, max_vx):
+            dx = bx - cpx
+            for by in (min_vy, max_vy):
+                dy = by - cpy
+                for bz in (min_vz, max_vz):
+                    dz = bz - cpz
+                    if dx * fx + dy * fy + dz * fz > 0.01:
+                        any_in_front = True
+                    sx_c = cx + (dx * rx + dy * ry + dz * rz) * scale_c
+                    sy_c = cy - (dx * ux + dy * uy + dz * uz) * scale_c
+                    if sx_c < c_min_x:
+                        c_min_x = sx_c
+                    if sx_c > c_max_x:
+                        c_max_x = sx_c
+                    if sy_c < c_min_y:
+                        c_min_y = sy_c
+                    if sy_c > c_max_y:
+                        c_max_y = sy_c
+        if not any_in_front or c_max_x < 0.0 or c_min_x > w - 1 or c_max_y < 0.0 or c_min_y > h - 1:
+            return 0
+    else:
+        f_px_c = (cam.focal_mm / max(cam.sensor_width_mm, 1e-6)) * w
+        all_in_front = True
+        for bx in (min_vx, max_vx):
+            dx = bx - cpx
+            for by in (min_vy, max_vy):
+                dy = by - cpy
+                for bz in (min_vz, max_vz):
+                    dz = bz - cpz
+                    depth_c = dx * fx + dy * fy + dz * fz
+                    if depth_c > 0.01:
+                        any_in_front = True
+                        inv_d = f_px_c / depth_c
+                        sx_c = cx + (dx * rx + dy * ry + dz * rz) * inv_d
+                        sy_c = cy - (dx * ux + dy * uy + dz * uz) * inv_d
+                        if sx_c < c_min_x:
+                            c_min_x = sx_c
+                        if sx_c > c_max_x:
+                            c_max_x = sx_c
+                        if sy_c < c_min_y:
+                            c_min_y = sy_c
+                        if sy_c > c_max_y:
+                            c_max_y = sy_c
+                    else:
+                        all_in_front = False
+        if not any_in_front:
+            return 0
+        if all_in_front and (c_max_x < 0.0 or c_min_x > w - 1 or c_max_y < 0.0 or c_min_y > h - 1):
+            return 0
+
     sx_arr = [0.0] * n_v
     sy_arr = [0.0] * n_v
     sz_arr = [0.0] * n_v
@@ -1020,14 +1097,14 @@ def _rasterize_opaque_to_vbuffer(
             if -1e-6 < area < 1e-6:
                 continue
 
-        # Fast screen-bounds rejection
+        # Fast screen-bounds rejection + exact pixel-center coverage check
         min_xf = x0 if x0 < x1 else x1
         if x2 < min_xf:
             min_xf = x2
         max_xf = x0 if x0 > x1 else x1
         if x2 > max_xf:
             max_xf = x2
-        if max_xf < 0.0 or min_xf > w_m1:
+        if max_xf < 0.499 or min_xf > w_m1 + 0.501:
             continue
 
         min_yf = y0 if y0 < y1 else y1
@@ -1036,23 +1113,62 @@ def _rasterize_opaque_to_vbuffer(
         max_yf = y0 if y0 > y1 else y1
         if y2 > max_yf:
             max_yf = y2
-        if max_yf < 0.0 or min_yf > h_m1:
+        if max_yf < 0.499 or min_yf > h_m1 + 0.501:
             continue
 
-        bx0 = int(min_xf)
+        tx0 = min_xf - 0.501
+        bx0 = int(tx0)
+        if bx0 < tx0:
+            bx0 += 1
         if bx0 < 0:
             bx0 = 0
-        bx1 = int(max_xf)
+        tx1 = max_xf - 0.499
+        bx1 = int(tx1)
+        if tx1 < bx1:
+            bx1 -= 1
         if bx1 > w_m1:
             bx1 = w_m1
-        by0 = int(min_yf)
+        if bx0 > bx1:
+            continue
+
+        ty0 = min_yf - 0.501
+        by0 = int(ty0)
+        if by0 < ty0:
+            by0 += 1
         if by0 < 0:
             by0 = 0
-        by1 = int(max_yf)
+        ty1 = max_yf - 0.499
+        by1 = int(ty1)
+        if ty1 < by1:
+            by1 -= 1
         if by1 > h_m1:
             by1 = h_m1
+        if by0 > by1:
+            continue
 
         inv_area = 1.0 / area
+        px_s = bx0 + 0.5
+        py_s = by0 + 0.5
+        drawn += 1
+
+        # Single-pixel-center fast path (handles most sub-pixel strand/groom/micro triangles).
+        if not use_alpha_mask and bx0 == bx1 and by0 == by1:
+            w0 = ((x2 - x1) * (py_s - y1) - (y2 - y1) * (px_s - x1)) * inv_area
+            if w0 >= -1e-5:
+                w1 = ((x0 - x2) * (py_s - y2) - (y0 - y2) * (px_s - x2)) * inv_area
+                if w1 >= -1e-5:
+                    w2 = ((x1 - x0) * (py_s - y0) - (y1 - y0) * (px_s - x0)) * inv_area
+                    if w2 >= -1e-5:
+                        z = w0 * z0 + w1 * z1 + w2 * z2
+                        idx = by0 * w + bx0
+                        if z < zbuf[idx]:
+                            zbuf[idx] = z
+                            vis_part[idx] = part_idx
+                            vis_tri[idx] = ti
+                            vis_w0[idx] = w0
+                            vis_w1[idx] = w1
+            continue
+
         dw0_x = -(y2 - y1) * inv_area
         dw0_y = (x2 - x1) * inv_area
         dw1_x = -(y0 - y2) * inv_area
@@ -1063,14 +1179,11 @@ def _rasterize_opaque_to_vbuffer(
         dz_x = dw0_x * z0 + dw1_x * z1 + dw2_x * z2
         dz_y = dw0_y * z0 + dw1_y * z1 + dw2_y * z2
 
-        px_s = bx0 + 0.5
-        py_s = by0 + 0.5
         w0_row = ((x2 - x1) * (py_s - y1) - (y2 - y1) * (px_s - x1)) * inv_area
         w1_row = ((x0 - x2) * (py_s - y2) - (y0 - y2) * (px_s - x2)) * inv_area
         w2_row = ((x1 - x0) * (py_s - y0) - (y1 - y0) * (px_s - x0)) * inv_area
         z_row = w0_row * z0 + w1_row * z1 + w2_row * z2
 
-        drawn += 1
         row_base = by0 * w
 
         if not use_alpha_mask:
@@ -1213,6 +1326,82 @@ def _shade_cornea_part(
     is_ortho = cam.projection == "orthographic"
 
     n_v = len(verts)
+    # Exact 8-corner AABB frustum cull before per-vertex projection (bit-identical output).
+    v0x, v0y, v0z = verts[0]
+    min_vx = max_vx = v0x
+    min_vy = max_vy = v0y
+    min_vz = max_vz = v0z
+    for vx, vy, vz in verts:
+        if vx < min_vx:
+            min_vx = vx
+        elif vx > max_vx:
+            max_vx = vx
+        if vy < min_vy:
+            min_vy = vy
+        elif vy > max_vy:
+            max_vy = vy
+        if vz < min_vz:
+            min_vz = vz
+        elif vz > max_vz:
+            max_vz = vz
+
+    c_min_x = 1e30
+    c_max_x = -1e30
+    c_min_y = 1e30
+    c_max_y = -1e30
+    any_in_front = False
+    if is_ortho:
+        scale_c = h / max(cam.ortho_height, 1e-6)
+        for bx in (min_vx, max_vx):
+            dx = bx - cpx
+            for by in (min_vy, max_vy):
+                dy = by - cpy
+                for bz in (min_vz, max_vz):
+                    dz = bz - cpz
+                    if dx * fx + dy * fy + dz * fz > 0.01:
+                        any_in_front = True
+                    sx_c = cx + (dx * rx + dy * ry + dz * rz) * scale_c
+                    sy_c = cy - (dx * ux + dy * uy + dz * uz) * scale_c
+                    if sx_c < c_min_x:
+                        c_min_x = sx_c
+                    if sx_c > c_max_x:
+                        c_max_x = sx_c
+                    if sy_c < c_min_y:
+                        c_min_y = sy_c
+                    if sy_c > c_max_y:
+                        c_max_y = sy_c
+        if not any_in_front or c_max_x < 0.0 or c_min_x > w - 1 or c_max_y < 0.0 or c_min_y > h - 1:
+            return 0
+    else:
+        f_px_c = (cam.focal_mm / max(cam.sensor_width_mm, 1e-6)) * w
+        all_in_front = True
+        for bx in (min_vx, max_vx):
+            dx = bx - cpx
+            for by in (min_vy, max_vy):
+                dy = by - cpy
+                for bz in (min_vz, max_vz):
+                    dz = bz - cpz
+                    depth_c = dx * fx + dy * fy + dz * fz
+                    if depth_c > 0.01:
+                        any_in_front = True
+                        inv_d = f_px_c / depth_c
+                        sx_c = cx + (dx * rx + dy * ry + dz * rz) * inv_d
+                        sy_c = cy - (dx * ux + dy * uy + dz * uz) * inv_d
+                        if sx_c < c_min_x:
+                            c_min_x = sx_c
+                        if sx_c > c_max_x:
+                            c_max_x = sx_c
+                        if sy_c < c_min_y:
+                            c_min_y = sy_c
+                        if sy_c > c_max_y:
+                            c_max_y = sy_c
+                    else:
+                        all_in_front = False
+        if not any_in_front:
+            return 0
+        if all_in_front and (c_max_x < 0.0 or c_min_x > w - 1 or c_max_y < 0.0 or c_min_y > h - 1):
+            return 0
+
     sx_arr = [0.0] * n_v
     sy_arr = [0.0] * n_v
     sz_arr = [0.0] * n_v
@@ -1571,6 +1760,20 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
     m_aniso = m_sh_r = m_sh_g = m_sh_b = 0.0
     has_sss = has_pores = has_cc = has_aniso = has_sheen = False
     m_bump = 0.0
+    m_om_met = 1.0
+    m_om_met_inv_pi = inv_pi
+    m_om_met_amb = 1.0
+    m_f0_om_met = 0.04
+    m_om_rough_env = 0.12
+    m_a2_m1 = -0.9
+    m_a2_wide = 0.1
+    m_a2_wide_m1 = -0.9
+    m_mix_s = 0.0
+    m_om_s = 1.0
+    m_bleed_k = 0.0
+    m_bump_x = m_bump_y = m_bump_z = 0.0
+    dx2_052_arr = [v * 0.52 for v in dx2_arr]
+    dx2_014_arr = [v * 0.14 for v in dx2_arr]
 
     fg_count = 0
     local_idx = 0
@@ -1578,7 +1781,8 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
     for y in range(y0, y1):
         idx = y * w
         ny_ndc = (y + 0.5) * inv_h * 2.0 - 1.0
-        dy2 = ny_ndc * ny_ndc
+        dy2_052 = ny_ndc * ny_ndc * 0.52
+        day_y_base = (y + 0.5) * inv_h * 0.72
         row_has_floor_shadow = False
         if has_ground_shadow:
             if is_ortho:
@@ -1592,9 +1796,9 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
             pi_cur = vis_part[idx]
             if pi_cur < 0:
                 if is_daylight:
-                    t_bg = (y + 0.5) * inv_h * 0.72 + (dx2_arr[x] * 0.14)
+                    t_bg = day_y_base + dx2_014_arr[x]
                 else:
-                    r2 = dx2_arr[x] * 0.52 + dy2 * 0.52
+                    r2 = dx2_052_arr[x] + dy2_052
                     t_bg = r2 if r2 < 1.0 else 1.0
 
                 br_b = int(bg_cr + bg_dr * t_bg)
@@ -1677,13 +1881,18 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                 if a_r < 0.0025:
                     a_r = 0.0025
                 m_a2 = a_r * a_r
+                m_a2_m1 = m_a2 - 1.0
                 rp1 = m_rough + 1.0
                 m_k = (rp1 * rp1) * 0.125
                 m_omk = 1.0 - m_k
-                om_met = 1.0 - m_metal
-                m_f0_r = m_f0 * om_met + m_r * m_metal
-                m_f0_g = m_f0 * om_met + m_g * m_metal
-                m_f0_b = m_f0 * om_met + m_b * m_metal
+                m_om_met = 1.0 - m_metal
+                m_om_met_inv_pi = m_om_met * inv_pi
+                m_om_met_amb = 1.0 - m_metal * 0.55
+                m_f0_om_met = m_f0 * m_om_met
+                m_om_rough_env = (1.0 - m_rough) * 0.24
+                m_f0_r = m_f0_om_met + m_r * m_metal
+                m_f0_g = m_f0_om_met + m_g * m_metal
+                m_f0_b = m_f0_om_met + m_b * m_metal
                 m_cc = smat.clearcoat
                 has_cc = m_cc > 0.01
                 if has_cc:
@@ -1697,6 +1906,10 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                 has_sss = m_sss_w > 0.01
                 m_bump = smat.bump_strength if smat.bump_strength > 0.0 else (1.0 if (m_sss_w >= 0.40 and m_rough >= 0.30) else 0.0)
                 has_pores = m_bump > 0.0
+                if has_pores:
+                    m_bump_x = 0.055 * m_bump
+                    m_bump_y = 0.038 * m_bump
+                    m_bump_z = 0.042 * m_bump
                 if has_sss:
                     m_sss_r = smat.sss_r
                     m_sss_g = smat.sss_g
@@ -1707,6 +1920,13 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                     m_inv_wr_r = 1.0 / ((1.0 + m_wr_r) * (1.0 + m_wr_r))
                     m_inv_wr_g = 1.0 / ((1.0 + m_wr_g) * (1.0 + m_wr_g))
                     m_inv_wr_b = 1.0 / ((1.0 + m_wr_b) * (1.0 + m_wr_b))
+                    m_mix_s = m_sss_w * 0.65
+                    m_om_s = 1.0 - m_mix_s
+                    m_bleed_k = m_sss_w * 0.28
+                    m_a2_wide = m_a2 * 4.0 + 0.08
+                    if m_a2_wide > 1.0:
+                        m_a2_wide = 1.0
+                    m_a2_wide_m1 = m_a2_wide - 1.0
                 # Thickness translucency (Neon High/Carbon Low): thin
                 # tissue (ear/lid/caruncle) transmits backlight, thick
                 # skin barely does. exp(-thickness_mm / 4.8).
@@ -1762,9 +1982,9 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                 u_p3 = (wy * 381.2 - wz * 292.1) % 1.0 - 0.5
                 u_p4 = (wx * 447.7 + wz * 263.9) % 1.0 - 0.5
                 p2 = (1.0 - 4.0 * abs(u_p3)) * (1.0 - 4.0 * abs(u_p4))
-                nx += p1 * 0.055 * m_bump
-                ny += p2 * 0.038 * m_bump
-                nz += (p1 - p2) * 0.042 * m_bump
+                nx += p1 * m_bump_x
+                ny += p2 * m_bump_y
+                nz += (p1 - p2) * m_bump_z
 
             nl = sqrt(nx * nx + ny * ny + nz * nz)
             if nl > 1e-12:
@@ -1793,10 +2013,9 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                 al_r = srgb_to_lin[tbytes[tp]]
                 al_g = srgb_to_lin[tbytes[tp + 1]]
                 al_b = srgb_to_lin[tbytes[tp + 2]]
-                om_met = 1.0 - m_metal
-                f0_r = m_f0 * om_met + al_r * m_metal
-                f0_g = m_f0 * om_met + al_g * m_metal
-                f0_b = m_f0 * om_met + al_b * m_metal
+                f0_r = m_f0_om_met + al_r * m_metal
+                f0_g = m_f0_om_met + al_g * m_metal
+                f0_b = m_f0_om_met + al_b * m_metal
             else:
                 al_r = m_r
                 al_g = m_g
@@ -1830,7 +2049,7 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                 ndotv = 0.005
 
             gv = ndotv / (ndotv * m_omk + m_k)
-            om_met_inv_pi = (1.0 - m_metal) * inv_pi
+            om_met_inv_pi = m_om_met_inv_pi
 
             hemi = 0.5 + 0.5 * nz
             om_hemi = 1.0 - hemi
@@ -1840,10 +2059,10 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
 
             omv = 1.0 - ndotv
             fres_v = omv * omv * omv * omv
-            env_spec = fres_v * (1.0 - m_rough) * 0.24
-            out_r = al_r * amb_r * (1.0 - m_metal * 0.55) + (f0_r + (1.0 - f0_r) * fres_v) * sky_r * env_spec
-            out_g = al_g * amb_g * (1.0 - m_metal * 0.55) + (f0_g + (1.0 - f0_g) * fres_v) * sky_g * env_spec
-            out_b = al_b * amb_b * (1.0 - m_metal * 0.55) + (f0_b + (1.0 - f0_b) * fres_v) * sky_b * env_spec
+            env_spec = fres_v * m_om_rough_env
+            out_r = al_r * amb_r * m_om_met_amb + (f0_r + (1.0 - f0_r) * fres_v) * sky_r * env_spec
+            out_g = al_g * amb_g * m_om_met_amb + (f0_g + (1.0 - f0_g) * fres_v) * sky_g * env_spec
+            out_b = al_b * amb_b * m_om_met_amb + (f0_b + (1.0 - f0_b) * fres_v) * sky_b * env_spec
 
             if has_aniso:
                 tx_h = nx * nz
@@ -1930,14 +2149,12 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                     wr_b = (raw_ndl + m_wr_b) * m_inv_wr_b
                     if wr_b < 0.0:
                         wr_b = 0.0
-                    mix_s = m_sss_w * 0.65
-                    om_s = 1.0 - mix_s
-                    dr = (ndl * om_s + wr_r * mix_s) * al_r * om_met_inv_pi
-                    dg = (ndl * om_s + wr_g * mix_s) * al_g * om_met_inv_pi
-                    db = (ndl * om_s + wr_b * mix_s) * al_b * om_met_inv_pi
+                    dr = (ndl * m_om_s + wr_r * m_mix_s) * al_r * om_met_inv_pi
+                    dg = (ndl * m_om_s + wr_g * m_mix_s) * al_g * om_met_inv_pi
+                    db = (ndl * m_om_s + wr_b * m_mix_s) * al_b * om_met_inv_pi
                     bleed = wr_r - ndl
                     if bleed > 0.0:
-                        bt = bleed * m_sss_w * 0.28
+                        bt = bleed * m_bleed_k
                         dr += m_sss_r * bt
                         dg += m_sss_g * bt
                         db += m_sss_b * bt
@@ -1964,18 +2181,15 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                                 vdoth = 0.0
                             omh = 1.0 - vdoth
                             f_p = omh * omh * omh * omh * omh
-                            denom = ndoth * ndoth * (m_a2 - 1.0) + 1.0
+                            denom = ndoth * ndoth * m_a2_m1 + 1.0
                             d_ggx = m_a2 / (pi * denom * denom + 1e-7)
                             # Dual-lobe GGX (Gemini round-1 consensus):
                             # narrow oil-film lobe + wide dermal lobe on
                             # SSS materials; single lobe reads plastic.
                             if has_sss:
-                                a2_w = m_a2 * 4.0 + 0.08
-                                if a2_w > 1.0:
-                                    a2_w = 1.0
-                                den_w = ndoth * ndoth * (a2_w - 1.0) + 1.0
+                                den_w = ndoth * ndoth * m_a2_wide_m1 + 1.0
                                 d_ggx = 0.72 * d_ggx + 0.28 * (
-                                    a2_w / (pi * den_w * den_w + 1e-7))
+                                    m_a2_wide / (pi * den_w * den_w + 1e-7))
                             gl = ndl / (ndl * m_omk + m_k)
                             spec_k = (d_ggx * gv * gl) / (4.0 * ndotv + 1e-4)
                             fr = f0_r + (1.0 - f0_r) * f_p
@@ -2051,11 +2265,9 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                     wr_b = (raw_ndl + m_wr_b) * m_inv_wr_b
                     if wr_b < 0.0:
                         wr_b = 0.0
-                    mix_s = m_sss_w * 0.65
-                    om_s = 1.0 - mix_s
-                    dr = (ndl * om_s + wr_r * mix_s) * al_r * om_met_inv_pi
-                    dg = (ndl * om_s + wr_g * mix_s) * al_g * om_met_inv_pi
-                    db = (ndl * om_s + wr_b * mix_s) * al_b * om_met_inv_pi
+                    dr = (ndl * m_om_s + wr_r * m_mix_s) * al_r * om_met_inv_pi
+                    dg = (ndl * m_om_s + wr_g * m_mix_s) * al_g * om_met_inv_pi
+                    db = (ndl * m_om_s + wr_b * m_mix_s) * al_b * om_met_inv_pi
                 else:
                     dr = al_r * om_met_inv_pi * ndl
                     dg = al_g * om_met_inv_pi * ndl
@@ -2079,7 +2291,7 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                                 vdoth = 0.0
                             omh = 1.0 - vdoth
                             f_p = omh * omh * omh * omh * omh
-                            denom = ndoth * ndoth * (m_a2 - 1.0) + 1.0
+                            denom = ndoth * ndoth * m_a2_m1 + 1.0
                             d_ggx = m_a2 / (pi * denom * denom + 1e-7)
                             gl = ndl / (ndl * m_omk + m_k)
                             spec_k = (d_ggx * gv * gl) / (4.0 * ndotv + 1e-4)
@@ -2120,7 +2332,7 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
                         inv_hl = 1.0 / hl
                         ndoth = (nx * hx + ny * hy + nz * hz) * inv_hl
                         if ndoth > 0.0:
-                            denom = ndoth * ndoth * (m_a2 - 1.0) + 1.0
+                            denom = ndoth * ndoth * m_a2_m1 + 1.0
                             d_ggx = m_a2 / (pi * denom * denom + 1e-7)
                             gl = ndl / (ndl * m_omk + m_k)
                             spec_k = (d_ggx * gv * gl) / (4.0 * ndotv + 1e-4) * (0.25 + 0.75 * rim_g)
@@ -2186,6 +2398,39 @@ def _tier0_shade_row_band(band: tuple[int, int]) -> tuple[int, int, bytes, bytes
     return (y0, y1, bytes(rgba), bytes(fg_mask), fg_count)
 
 
+def precompute_shadow_map(
+    parts: list[MeshPart],
+    materials: dict[str, Any],
+    lights: LightRig | None = None,
+    *,
+    size: int = 192,
+    shadow_cache: dict[Any, Any] | None = None,
+) -> dict[Any, Any]:
+    """Precompute and cache the key-light directional shadow map for reuse across views."""
+    cache = shadow_cache if shadow_cache is not None else {}
+    rig = lights or LightRig()
+    light_data = light_rig_lights(rig)
+    shadow_entries: list[tuple[list[Vec], list[tuple[int, int, int]]]] = []
+    for part in parts:
+        mesh = part.mesh
+        if not mesh.vertices or not mesh.triangles:
+            continue
+        mat_obj = materials.get(part.material)
+        smat = _extract_material(mat_obj, part.material)
+        if not smat.is_cornea and len(mesh.triangles) < 15000:
+            shadow_entries.append((mesh.vertices, mesh.triangles))
+    if shadow_entries:
+        key_dir = light_data["key"]["direction"]
+        sm_key = (
+            tuple((id(v), id(t), len(v), len(t)) for v, t in shadow_entries),
+            key_dir,
+            int(size),
+        )
+        if sm_key not in cache:
+            cache[sm_key] = _build_shadow_map(shadow_entries, key_dir, size=int(size))
+    return cache
+
+
 def render_parts_to_rgba(
     parts: list[MeshPart],
     materials: dict[str, Any],
@@ -2195,6 +2440,8 @@ def render_parts_to_rgba(
     shadows: bool = True,
     textures: dict[str, bytes] | None = None,
     supersample: int = 1,
+    shadow_cache: dict[Any, Any] | None = None,
+    decoded_textures: dict[str, tuple[int, int, bytes]] | None = None,
 ) -> tuple[bytes, bytearray, dict[str, Any]]:
     """Pure-stdlib PBR software rasterizer with smooth normals, GGX, skin SSS,
     anisotropic hair, cornea dual catchlights, coarse key shadow map, and ACES Filmic.
@@ -2211,7 +2458,8 @@ def render_parts_to_rgba(
                               height=int(cam.height) * ss)
         rgba_big, mask_big, stats = render_parts_to_rgba(
             parts, materials, big_cam, lights, shadows=shadows,
-            textures=textures, supersample=1)
+            textures=textures, supersample=1,
+            shadow_cache=shadow_cache, decoded_textures=decoded_textures)
         w, h = int(cam.width), int(cam.height)
         bw = w * ss
         rgba = bytearray(w * h * 4)
@@ -2244,9 +2492,11 @@ def render_parts_to_rgba(
     h = int(cam.height)
     total = w * h
 
-    # Decode any referenced PNG textures once
+    # Decode any referenced PNG textures once (or reuse caller-provided cache)
     decoded_tex: dict[str, tuple[int, int, bytes]] = {}
-    if textures:
+    if decoded_textures is not None:
+        decoded_tex = decoded_textures
+    elif textures:
         for tname, tbytes in textures.items():
             if isinstance(tbytes, (bytes, bytearray)) and len(tbytes) > 8:
                 try:
@@ -2278,11 +2528,20 @@ def render_parts_to_rgba(
     shadow_map: array.array | None = None
     shadow_params: tuple[float, ...] | None = None
     if shadows and opaque_parts:
-        sm_res = _build_shadow_map(
-            [(v, t) for v, _, t, _, _, _ in opaque_parts if len(t) < 15000],
-            light_data["key"]["direction"],
-            size=512 if max(w, h) >= 700 else 192,
+        shadow_entries = [(v, t) for v, _, t, _, _, _ in opaque_parts if len(t) < 15000]
+        sm_size = 512 if max(w, h) >= 700 else 192
+        key_dir = light_data["key"]["direction"]
+        sm_key = (
+            (tuple((id(v), id(t), len(v), len(t)) for v, t in shadow_entries), key_dir, sm_size)
+            if shadow_cache is not None
+            else None
         )
+        if shadow_cache is not None and sm_key in shadow_cache:
+            sm_res = shadow_cache[sm_key]
+        else:
+            sm_res = _build_shadow_map(shadow_entries, key_dir, size=sm_size)
+            if shadow_cache is not None and sm_key is not None:
+                shadow_cache[sm_key] = sm_res
         if sm_res is not None:
             shadow_map, shadow_params = sm_res
 
@@ -2399,22 +2658,96 @@ def render_parts_to_rgba(
     fg_count = 0
     n_workers = min(4, os.cpu_count() or 1)
     use_fork = (
-        total >= 100000
+        total >= 40000
         and n_workers > 1
         and os.name == "posix"
-        and "fork" in multiprocessing.get_all_start_methods()
+        and hasattr(os, "fork")
         and threading.active_count() == 1
+        and os.environ.get("SF_NO_FORK") != "1"
     )
     try:
         if use_fork:
             step = (h + n_workers - 1) // n_workers
             bands = [(y, min(h, y + step)) for y in range(0, h, step)]
-            ctx = multiprocessing.get_context("fork")
-            with ctx.Pool(processes=len(bands)) as pool:
-                results = pool.map(_tier0_shade_row_band, bands)
-            for y0_b, y1_b, b_rgba, b_fg, b_cnt in results:
+            children: list[tuple[int, int]] = []
+            open_rfds: list[int] = []
+            fallback_bands: list[tuple[int, int]] = []
+
+            for band in bands[1:]:
+                r_fd, w_fd = os.pipe()
+                try:
+                    pid = os.fork()
+                except OSError:
+                    os.close(r_fd)
+                    os.close(w_fd)
+                    fallback_bands.append(band)
+                    continue
+                if pid == 0:
+                    for fd in open_rfds:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    try:
+                        os.close(r_fd)
+                    except OSError:
+                        pass
+                    try:
+                        y0_b, y1_b, b_rgba, b_fg, b_cnt = _tier0_shade_row_band(band)
+                        hdr = struct.pack("<III", y0_b, y1_b, b_cnt)
+                        for part_buf in (hdr, b_rgba, b_fg):
+                            mv = memoryview(part_buf)
+                            sent = 0
+                            t_len = len(mv)
+                            while sent < t_len:
+                                n_wr = os.write(w_fd, mv[sent:])
+                                if n_wr <= 0:
+                                    break
+                                sent += n_wr
+                    finally:
+                        try:
+                            os.close(w_fd)
+                        except OSError:
+                            pass
+                        os._exit(0)
+                else:
+                    os.close(w_fd)
+                    children.append((pid, r_fd))
+                    open_rfds.append(r_fd)
+
+            # Parent shades band 0 (and any fallback bands) concurrently with forked workers.
+            for pband in [bands[0], *fallback_bands]:
+                y0_b, y1_b, b_rgba, b_fg, b_cnt = _tier0_shade_row_band(pband)
                 rgba[y0_b * w * 4 : y1_b * w * 4] = b_rgba
                 fg_mask[y0_b * w : y1_b * w] = b_fg
+                fg_count += b_cnt
+
+            bufs: dict[int, bytearray] = {r_fd: bytearray() for _, r_fd in children}
+            active = list(bufs.keys())
+            while active:
+                readable, _, _ = select.select(active, [], [])
+                for fd in readable:
+                    chunk = os.read(fd, 65536)
+                    if chunk:
+                        bufs[fd].extend(chunk)
+                    else:
+                        active.remove(fd)
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+
+            for pid, r_fd in children:
+                try:
+                    os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
+                raw = memoryview(bufs[r_fd])
+                y0_b, y1_b, b_cnt = struct.unpack_from("<III", raw, 0)
+                band_px = (y1_b - y0_b) * w
+                rgba_end = 12 + band_px * 4
+                rgba[y0_b * w * 4 : y1_b * w * 4] = raw[12:rgba_end]
+                fg_mask[y0_b * w : y1_b * w] = raw[rgba_end : rgba_end + band_px]
                 fg_count += b_cnt
         else:
             _, _, b_rgba, b_fg, fg_count = _tier0_shade_row_band((0, h))
@@ -2526,6 +2859,8 @@ def render_parts_to_png(
     shadows: bool = True,
     textures: dict[str, bytes] | None = None,
     supersample: int = 1,
+    shadow_cache: dict[Any, Any] | None = None,
+    decoded_textures: dict[str, tuple[int, int, bytes]] | None = None,
 ) -> RenderOutput:
     """Render parts to an 8-bit RGBA PNG file and return a signed-hash ``RenderOutput``."""
     out = Path(out_path)
@@ -2538,6 +2873,8 @@ def render_parts_to_png(
         shadows=shadows,
         textures=textures,
         supersample=supersample,
+        shadow_cache=shadow_cache,
+        decoded_textures=decoded_textures,
     )
     png_bytes = encode_png_rgba(cam.width, cam.height, rgba)
     out.write_bytes(png_bytes)

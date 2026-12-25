@@ -17,14 +17,17 @@ an independent implementation of the idea for the factory, not a copy:
 
 from __future__ import annotations
 
+from array import array
 import datetime
 import hashlib
+import heapq
 import hmac
 import json
 import math
 import subprocess
 import re
 import statistics
+import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -107,14 +110,16 @@ def _stemmed_tokens(tokens: list[str]) -> list[str]:
 
 def _features(tokens: list[str]) -> Counter:
     feats: Counter = Counter()
+    intern = sys.intern
     for token in tokens:
-        feats[token] += 2.0
+        t_i = intern(token)
+        feats[t_i] += 2.0
         st = _stem(token)
         if st != token:
-            feats[st] += 1.2
+            feats[intern(st)] += 1.2
         padded = f"#{token}#"
         for i in range(len(padded) - 2):
-            feats["~" + padded[i:i + 3]] += 0.5
+            feats[intern("~" + padded[i:i + 3])] += 0.5
     return feats
 
 
@@ -132,7 +137,9 @@ class RecallIndex:
         self._doc_lens: list[int] = []
         self._avgdl: float = 1.0
         self._vectors: list[dict[str, float]] = []
-        self._postings: dict[str, list[int]] = defaultdict(list)
+        self._postings: dict[str, Any] = defaultdict(lambda: array("I"))
+        self._bm25_postings: dict[str, list[tuple[int, float]]] = defaultdict(list)
+        self._exact_postings: dict[str, Any] = defaultdict(lambda: array("I"))
         self._token_sets: list[frozenset[str]] = []
         self._source_multipliers: list[float] = []
 
@@ -214,16 +221,49 @@ class RecallIndex:
             for term, count in bm25_df.items()
         }
         self._vectors = []
-        self._postings = defaultdict(list)
+        self._postings = defaultdict(lambda: array("I"))
+        self._bm25_postings = defaultdict(list)
+        self._exact_postings = defaultdict(lambda: array("I"))
         self._token_sets = []
         self._source_multipliers = []
+        k1 = self.k1
+        b = self.b
+        avgdl = self._avgdl
+        bm25_idf = self._bm25_idf
+        idf_map = self._idf
+        intern = sys.intern
 
-        for idx, feats in enumerate(raw_vectors):
-            vector = {f: (1 + math.log(c)) * self._idf.get(f, 0.0) for f, c in feats.items()}
-            norm = math.sqrt(sum(v * v for v in vector.values())) or 1.0
-            self._vectors.append({f: v / norm for f, v in vector.items()})
+        for idx in range(len(raw_vectors)):
+            feats = raw_vectors[idx]
+            raw_vectors[idx] = None  # type: ignore[assignment]
+            vector: dict[str, float] = {}
+            norm_sq = 0.0
+            for f, c in feats.items():
+                w = (1.0 + math.log(c)) * idf_map.get(f, 0.0)
+                vector[f] = w
+                norm_sq += w * w
+                self._postings[f].append(idx)
+            inv_norm = 1.0 / (math.sqrt(norm_sq) or 1.0)
+            for f in vector:
+                vector[f] *= inv_norm
+            self._vectors.append(vector)
+
             chunk_toks = self.chunks[idx]["tokens"]
-            self._token_sets.append(frozenset(chunk_toks) | frozenset(_stemmed_tokens(chunk_toks)))
+            tset = frozenset(intern(t) for t in chunk_toks) | frozenset(intern(t) for t in _stemmed_tokens(chunk_toks))
+            self._token_sets.append(tset)
+            for tok in tset:
+                self._exact_postings[tok].append(idx)
+
+            tf_map = self._bm25_tf[idx]
+            denom_base = k1 * (1.0 - b + b * (self._doc_lens[idx] / avgdl))
+            for term, tf in tf_map.items():
+                if tf > 0:
+                    idf_val = bm25_idf.get(term, 0.0)
+                    if idf_val > 0.0:
+                        self._bm25_postings[intern(term)].append(
+                            (idx, idf_val * ((tf * (k1 + 1.0)) / (tf + denom_base)))
+                        )
+
             source = self.chunks[idx]["source"]
             if source.startswith("contracts/") or source.startswith("docs/"):
                 self._source_multipliers.append(1.25)
@@ -231,8 +271,6 @@ class RecallIndex:
                 self._source_multipliers.append(0.55)
             else:
                 self._source_multipliers.append(1.0)
-            for feat in feats:
-                self._postings[feat].append(idx)
         return self
 
     def _matches_filters(self, chunk: dict[str, Any], filters: dict[str, Any] | None) -> bool:
@@ -306,16 +344,8 @@ class RecallIndex:
         qnorm = math.sqrt(sum(v * v for v in qvector.values())) or 1.0
         q_items = [(f, v / qnorm) for f, v in qvector.items()]
         postings = self._postings
-        candidates: set[int] = set()
-        for token in set(expanded) | set(query_stems):
-            hits_for_token = postings.get(token)
-            if hits_for_token:
-                candidates.update(hits_for_token)
-        if not candidates:
-            for feat in qfeats:
-                hits_for_feat = postings.get(feat)
-                if hits_for_feat:
-                    candidates.update(hits_for_feat)
+        bm25_postings = self._bm25_postings
+        exact_postings = self._exact_postings
         vectors = self._vectors
         token_sets = self._token_sets
         multipliers = self._source_multipliers
@@ -323,12 +353,77 @@ class RecallIndex:
         query_stem_pairs = [(t, _stem(t)) for t in query_tokens]
         chunks = self.chunks
 
+        # Stage 1: inverted-list BM25 + exact-token accumulation (O(postings), avoids scanning full corpus)
+        bm25_raw: dict[int, float] = {}
+        for term in query_stems:
+            plist = bm25_postings.get(term)
+            if plist:
+                for idx, contrib in plist:
+                    bm25_raw[idx] = bm25_raw.get(idx, 0.0) + contrib
+
+        exact_hits_map: dict[int, int] = {}
+        for t, st in query_stem_pairs:
+            if t == st:
+                plist_t = exact_postings.get(t)
+                if plist_t:
+                    for idx in plist_t:
+                        exact_hits_map[idx] = exact_hits_map.get(idx, 0) + 1
+            else:
+                seen_for_tok: set[int] = set()
+                pt = exact_postings.get(t)
+                if pt:
+                    seen_for_tok.update(pt)
+                ps = exact_postings.get(st)
+                if ps:
+                    seen_for_tok.update(ps)
+                for idx in seen_for_tok:
+                    exact_hits_map[idx] = exact_hits_map.get(idx, 0) + 1
+
+        candidates_iter: Iterable[int]
+        if bm25_raw or exact_hits_map:
+            cand_keys = set(bm25_raw.keys())
+            if exact_hits_map:
+                cand_keys.update(exact_hits_map.keys())
+            candidates_iter = cand_keys
+        else:
+            trigram_cands: set[int] = set()
+            for feat in qfeats:
+                hits_for_feat = postings.get(feat)
+                if hits_for_feat:
+                    trigram_cands.update(hits_for_feat)
+            candidates_iter = trigram_cands
+
+        shortlist_k = max(64, top_k * 12)
+
         if attention_ledger is None:
+            if filters:
+                filtered_cands = [
+                    idx for idx in candidates_iter if self._matches_filters(chunks[idx], filters)
+                ]
+            else:
+                filtered_cands = list(candidates_iter)
+
+            # Prune large candidate sets using Stage-1 lexical upper bound before dense trigram cosine
+            if len(filtered_cands) > shortlist_k and (bm25_raw or exact_hits_map):
+                prelim = [
+                    (
+                        (
+                            (bm25_raw.get(idx, 0.0) / (bm25_raw.get(idx, 0.0) + 1.0))
+                            + exact_weight * exact_hits_map.get(idx, 0)
+                        )
+                        * multipliers[idx],
+                        idx,
+                    )
+                    for idx in filtered_cands
+                ]
+                rerank_cands = [idx for _sc, idx in heapq.nlargest(shortlist_k, prelim)]
+            else:
+                rerank_cands = filtered_cands
+
+            # Stage 2: exact hybrid BM25 + full TF-IDF trigram cosine rerank on shortlist
             scored = []
-            for idx in candidates:
-                chunk = chunks[idx]
-                if filters and not self._matches_filters(chunk, filters):
-                    continue
+            one_minus_alpha = 1.0 - eff_alpha
+            for idx in rerank_cands:
                 vector = vectors[idx]
                 v_get = vector.get
                 cosine = 0.0
@@ -336,13 +431,10 @@ class RecallIndex:
                     val = v_get(feat)
                     if val is not None:
                         cosine += weight * val
-                bm25 = self._bm25_score(idx, query_stems)
-                tset = token_sets[idx]
-                exact_hits = 0
-                for t, st in query_stem_pairs:
-                    if t in tset or st in tset:
-                        exact_hits += 1
-                hybrid = (1.0 - eff_alpha) * bm25 + eff_alpha * cosine
+                raw_b = bm25_raw.get(idx, 0.0)
+                bm25 = (raw_b / (raw_b + 1.0)) if raw_b > 0.0 else 0.0
+                exact_hits = exact_hits_map.get(idx, 0)
+                hybrid = one_minus_alpha * bm25 + eff_alpha * cosine
                 score = (hybrid + exact_weight * exact_hits) * multipliers[idx]
                 if score > 0 and score >= min_score:
                     scored.append((score, idx))
@@ -366,8 +458,8 @@ class RecallIndex:
 
         source_cache: dict[str, tuple[float, bool]] = {}
         dropped_stale = 0
-        decayed_scored: list[tuple[float, int, float]] = []
-        for idx in candidates:
+        surviving_decayed: list[tuple[int, float]] = []
+        for idx in candidates_iter:
             chunk = chunks[idx]
             if filters and not self._matches_filters(chunk, filters):
                 continue
@@ -392,6 +484,29 @@ class RecallIndex:
             if stale:
                 dropped_stale += 1
                 continue
+            surviving_decayed.append((idx, attn_score))
+
+        if len(surviving_decayed) > shortlist_k and (bm25_raw or exact_hits_map):
+            prelim_d = [
+                (
+                    (
+                        (bm25_raw.get(idx, 0.0) / (bm25_raw.get(idx, 0.0) + 1.0))
+                        + exact_weight * exact_hits_map.get(idx, 0)
+                    )
+                    * multipliers[idx]
+                    * (0.5 + attn_score),
+                    idx,
+                    attn_score,
+                )
+                for idx, attn_score in surviving_decayed
+            ]
+            rerank_decayed = [(idx, attn_score) for _sc, idx, attn_score in heapq.nlargest(shortlist_k, prelim_d)]
+        else:
+            rerank_decayed = surviving_decayed
+
+        decayed_scored: list[tuple[float, int, float]] = []
+        one_minus_alpha = 1.0 - eff_alpha
+        for idx, attn_score in rerank_decayed:
             vector = vectors[idx]
             v_get = vector.get
             cosine = 0.0
@@ -399,13 +514,10 @@ class RecallIndex:
                 val = v_get(feat)
                 if val is not None:
                     cosine += weight * val
-            bm25 = self._bm25_score(idx, query_stems)
-            tset = token_sets[idx]
-            exact_hits = 0
-            for t, st in query_stem_pairs:
-                if t in tset or st in tset:
-                    exact_hits += 1
-            hybrid = (1.0 - eff_alpha) * bm25 + eff_alpha * cosine
+            raw_b = bm25_raw.get(idx, 0.0)
+            bm25 = (raw_b / (raw_b + 1.0)) if raw_b > 0.0 else 0.0
+            exact_hits = exact_hits_map.get(idx, 0)
+            hybrid = one_minus_alpha * bm25 + eff_alpha * cosine
             relevance = (hybrid + exact_weight * exact_hits) * multipliers[idx]
             if relevance > 0:
                 score = relevance * (0.5 + attn_score)

@@ -18,15 +18,18 @@ with positive signed volume, triangle budget, deterministic export.
 
 from __future__ import annotations
 
+from array import array
+from itertools import chain
 import json
 import math
 import re
 import shutil
 import struct
+import sys
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 Vec = tuple[float, float, float]
 Tri = tuple[int, int, int]
@@ -1610,6 +1613,124 @@ def _extract_skeleton_bones(skeleton: Any) -> list[dict[str, Any]]:
     return bones
 
 
+def _pack_floats_le(values: Iterable[float]) -> bytes:
+    buf = array("f", values)
+    if sys.byteorder != "little":
+        buf.byteswap()
+    return buf.tobytes()
+
+
+def _pack_uint32_le(values: Iterable[int]) -> bytes:
+    buf = array("I", values)
+    if sys.byteorder != "little":
+        buf.byteswap()
+    return buf.tobytes()
+
+
+def _pack_uint16_le(values: Iterable[int]) -> bytes:
+    buf = array("H", values)
+    if sys.byteorder != "little":
+        buf.byteswap()
+    return buf.tobytes()
+
+
+def _pack_glb_part_buffers(part: MeshPart) -> dict[str, Any]:
+    """Pack a single MeshPart's glTF binary attribute/index/morph buffers once (Y-up)."""
+    m = orient_outward(part.mesh)
+    verts = m.vertices
+    n_verts = len(verts)
+    yup_verts = [(v[0], v[2], -v[1]) for v in verts]
+    if len(part.normals) == n_verts:
+        yup_normals = [_normalize_vec3((n[0], n[2], -n[1])) for n in part.normals]
+    else:
+        yup_mesh = Mesh(vertices=yup_verts, triangles=m.triangles, kind=m.kind, dims=m.dims)
+        yup_normals = compute_vertex_normals(yup_mesh)
+
+    if yup_verts:
+        xs = [v[0] for v in yup_verts]
+        ys = [v[1] for v in yup_verts]
+        zs = [v[2] for v in yup_verts]
+        min_v = [round(min(xs), 6), round(min(ys), 6), round(min(zs), 6)]
+        max_v = [round(max(xs), 6), round(max(ys), 6), round(max(zs), 6)]
+    else:
+        min_v = [0.0, 0.0, 0.0]
+        max_v = [0.0, 0.0, 0.0]
+
+    pos_raw = _pack_floats_le(chain.from_iterable(yup_verts))
+    norm_raw = _pack_floats_le(chain.from_iterable(yup_normals))
+    idx_raw = _pack_uint32_le(chain.from_iterable(m.triangles))
+
+    uv_raw: bytes | None = None
+    if len(part.uvs) == n_verts and part.uvs:
+        uv_raw = _pack_floats_le(chain.from_iterable(part.uvs))
+
+    tan_raw: bytes | None = None
+    if len(part.tangents) == n_verts and part.tangents:
+        tan_flat: list[float] = []
+        t_ext = tan_flat.extend
+        for tx, ty, tz, tw in part.tangents:
+            ytx, yty, ytz = _normalize_vec3((float(tx), float(tz), -float(ty)))
+            t_ext((ytx, yty, ytz, float(tw)))
+        tan_raw = _pack_floats_le(tan_flat)
+
+    part_skinned = (
+        len(part.joints) == n_verts
+        and len(part.weights) == n_verts
+        and bool(part.joints)
+    )
+    j_raw: bytes | None = None
+    w_raw: bytes | None = None
+    if part_skinned:
+        j_raw = _pack_uint16_le(int(x) for x in chain.from_iterable(part.joints))
+        w_flat: list[float] = []
+        w_ext = w_flat.extend
+        for w0, w1, w2, w3 in part.weights:
+            fw0, fw1, fw2, fw3 = float(w0), float(w1), float(w2), float(w3)
+            s = fw0 + fw1 + fw2 + fw3
+            if s > 1e-12:
+                inv_s = 1.0 / s
+                w_ext((fw0 * inv_s, fw1 * inv_s, fw2 * inv_s, fw3 * inv_s))
+            else:
+                w_ext((1.0, 0.0, 0.0, 0.0))
+        w_raw = _pack_floats_le(w_flat)
+
+    morph_entries: list[tuple[str, bytes, list[float], list[float], int]] = []
+    if part.morph_targets:
+        for t_name in sorted(part.morph_targets.keys()):
+            deltas = part.morph_targets[t_name]
+            if len(deltas) != n_verts:
+                continue
+            if deltas:
+                d_yup = [(float(d[0]), float(d[2]), -float(d[1])) for d in deltas]
+                dxs = [d[0] for d in d_yup]
+                dys = [d[1] for d in d_yup]
+                dzs = [d[2] for d in d_yup]
+                t_min = [round(min(dxs), 6), round(min(dys), 6), round(min(dzs), 6)]
+                t_max = [round(max(dxs), 6), round(max(dys), 6), round(max(dzs), 6)]
+                t_raw = _pack_floats_le(chain.from_iterable(d_yup))
+            else:
+                t_min = [0.0, 0.0, 0.0]
+                t_max = [0.0, 0.0, 0.0]
+                t_raw = b""
+            morph_entries.append((t_name, t_raw, t_min, t_max, len(deltas)))
+
+    return {
+        "n_verts": n_verts,
+        "n_tris": len(m.triangles),
+        "pos_raw": pos_raw,
+        "norm_raw": norm_raw,
+        "idx_raw": idx_raw,
+        "min_v": min_v,
+        "max_v": max_v,
+        "uv_raw": uv_raw,
+        "tan_raw": tan_raw,
+        "part_skinned": part_skinned,
+        "j_raw": j_raw,
+        "w_raw": w_raw,
+        "morph_entries": morph_entries,
+    }
+
+
 def export_glb(
     parts: list[MeshPart],
     materials: dict[str, Any],
@@ -1618,6 +1739,7 @@ def export_glb(
     skeleton: Any = None,
     textures: dict[str, bytes] | None = None,
     extras: dict[str, Any] | None = None,
+    part_pack_cache: dict[tuple[Any, ...], dict[str, Any]] | None = None,
 ) -> Path:
     """Export multi-part 3D scene as a valid binary glTF 2.0 (``.glb``) file.
 
@@ -1811,137 +1933,101 @@ def export_glb(
     has_skin = len(bones) > 0
 
     for part in parts:
-        m = orient_outward(part.mesh)
-        yup_verts = [_zup_to_gltf_yup(v) for v in m.vertices]
-        if len(part.normals) == len(m.vertices):
-            yup_normals = [_normalize_vec3(_zup_to_gltf_yup(n)) for n in part.normals]
+        pk = (
+            (
+                id(part),
+                id(part.mesh),
+                len(part.mesh.vertices),
+                len(part.mesh.triangles),
+                len(part.normals),
+                len(part.uvs),
+                len(part.tangents),
+                len(part.joints),
+                len(part.morph_targets),
+            )
+            if part_pack_cache is not None
+            else None
+        )
+        if part_pack_cache is not None and pk in part_pack_cache:
+            packed = part_pack_cache[pk]
         else:
-            yup_mesh = Mesh(vertices=yup_verts, triangles=m.triangles, kind=m.kind, dims=m.dims)
-            yup_normals = compute_vertex_normals(yup_mesh)
+            packed = _pack_glb_part_buffers(part)
+            if part_pack_cache is not None and pk is not None:
+                part_pack_cache[pk] = packed
 
-        pos_bytes = bytearray()
-        min_v = [float("inf"), float("inf"), float("inf")]
-        max_v = [float("-inf"), float("-inf"), float("-inf")]
-        for x, y, z in yup_verts:
-            if x < min_v[0]:
-                min_v[0] = x
-            if y < min_v[1]:
-                min_v[1] = y
-            if z < min_v[2]:
-                min_v[2] = z
-            if x > max_v[0]:
-                max_v[0] = x
-            if y > max_v[1]:
-                max_v[1] = y
-            if z > max_v[2]:
-                max_v[2] = z
-            pos_bytes.extend(struct.pack("<3f", x, y, z))
-        if not yup_verts:
-            min_v = [0.0, 0.0, 0.0]
-            max_v = [0.0, 0.0, 0.0]
-
-        norm_bytes = bytearray()
-        for nx, ny, nz in yup_normals:
-            norm_bytes.extend(struct.pack("<3f", nx, ny, nz))
-
-        idx_bytes = bytearray()
-        for a, b, c in m.triangles:
-            idx_bytes.extend(struct.pack("<3I", a, b, c))
-
-        pos_bv = _append_buffer_view(bytes(pos_bytes), 34962)
-        norm_bv = _append_buffer_view(bytes(norm_bytes), 34962)
-        idx_bv = _append_buffer_view(bytes(idx_bytes), 34963)
+        n_verts = packed["n_verts"]
+        n_tris = packed["n_tris"]
+        pos_bv = _append_buffer_view(packed["pos_raw"], 34962)
+        norm_bv = _append_buffer_view(packed["norm_raw"], 34962)
+        idx_bv = _append_buffer_view(packed["idx_raw"], 34963)
 
         pos_acc = len(accessors)
         accessors.append({
             "bufferView": pos_bv,
             "componentType": 5126,
-            "count": len(yup_verts),
+            "count": n_verts,
             "type": "VEC3",
-            "min": [round(min_v[0], 6), round(min_v[1], 6), round(min_v[2], 6)],
-            "max": [round(max_v[0], 6), round(max_v[1], 6), round(max_v[2], 6)],
+            "min": list(packed["min_v"]),
+            "max": list(packed["max_v"]),
         })
         norm_acc = len(accessors)
         accessors.append({
             "bufferView": norm_bv,
             "componentType": 5126,
-            "count": len(yup_normals),
+            "count": n_verts,
             "type": "VEC3",
         })
         idx_acc = len(accessors)
         accessors.append({
             "bufferView": idx_bv,
             "componentType": 5125,
-            "count": len(m.triangles) * 3,
+            "count": n_tris * 3,
             "type": "SCALAR",
         })
 
         attributes: dict[str, int] = {"POSITION": pos_acc, "NORMAL": norm_acc}
 
         # Optional TEXCOORD_0
-        if len(part.uvs) == len(m.vertices) and part.uvs:
-            uv_bytes = bytearray()
-            for u, v in part.uvs:
-                uv_bytes.extend(struct.pack("<2f", float(u), float(v)))
-            uv_bv = _append_buffer_view(bytes(uv_bytes), 34962)
+        if packed["uv_raw"] is not None:
+            uv_bv = _append_buffer_view(packed["uv_raw"], 34962)
             uv_acc = len(accessors)
             accessors.append({
                 "bufferView": uv_bv,
                 "componentType": 5126,
-                "count": len(part.uvs),
+                "count": n_verts,
                 "type": "VEC2",
             })
             attributes["TEXCOORD_0"] = uv_acc
 
         # Optional TANGENT (VEC4)
-        if len(part.tangents) == len(m.vertices) and part.tangents:
-            tan_bytes = bytearray()
-            for tx, ty, tz, tw in part.tangents:
-                ytx, yty, ytz = _normalize_vec3(_zup_to_gltf_yup((float(tx), float(ty), float(tz))))
-                tan_bytes.extend(struct.pack("<4f", ytx, yty, ytz, float(tw)))
-            tan_bv = _append_buffer_view(bytes(tan_bytes), 34962)
+        if packed["tan_raw"] is not None:
+            tan_bv = _append_buffer_view(packed["tan_raw"], 34962)
             tan_acc = len(accessors)
             accessors.append({
                 "bufferView": tan_bv,
                 "componentType": 5126,
-                "count": len(part.tangents),
+                "count": n_verts,
                 "type": "VEC4",
             })
             attributes["TANGENT"] = tan_acc
 
         # Optional JOINTS_0 + WEIGHTS_0
-        part_skinned = (
-            len(part.joints) == len(m.vertices)
-            and len(part.weights) == len(m.vertices)
-            and bool(part.joints)
-        )
+        part_skinned = bool(packed["part_skinned"])
         if part_skinned:
-            j_bytes = bytearray()
-            w_bytes = bytearray()
-            for j0, j1, j2, j3 in part.joints:
-                j_bytes.extend(struct.pack("<4H", int(j0), int(j1), int(j2), int(j3)))
-            for w0, w1, w2, w3 in part.weights:
-                fw0, fw1, fw2, fw3 = float(w0), float(w1), float(w2), float(w3)
-                s = fw0 + fw1 + fw2 + fw3
-                if s > 1e-12:
-                    fw0, fw1, fw2, fw3 = fw0 / s, fw1 / s, fw2 / s, fw3 / s
-                else:
-                    fw0, fw1, fw2, fw3 = 1.0, 0.0, 0.0, 0.0
-                w_bytes.extend(struct.pack("<4f", fw0, fw1, fw2, fw3))
-            j_bv = _append_buffer_view(bytes(j_bytes), 34962)
-            w_bv = _append_buffer_view(bytes(w_bytes), 34962)
+            j_bv = _append_buffer_view(packed["j_raw"], 34962)
+            w_bv = _append_buffer_view(packed["w_raw"], 34962)
             j_acc = len(accessors)
             accessors.append({
                 "bufferView": j_bv,
                 "componentType": 5123,
-                "count": len(part.joints),
+                "count": n_verts,
                 "type": "VEC4",
             })
             w_acc = len(accessors)
             accessors.append({
                 "bufferView": w_bv,
                 "componentType": 5126,
-                "count": len(part.weights),
+                "count": n_verts,
                 "type": "VEC4",
             })
             attributes["JOINTS_0"] = j_acc
@@ -1958,44 +2044,19 @@ def export_glb(
         # Optional morph targets
         target_names: list[str] = []
         prim_targets: list[dict[str, int]] = []
-        if part.morph_targets:
-            for t_name in sorted(part.morph_targets.keys()):
-                deltas = part.morph_targets[t_name]
-                if len(deltas) != len(m.vertices):
-                    continue
-                t_bytes = bytearray()
-                t_min = [float("inf"), float("inf"), float("inf")]
-                t_max = [float("-inf"), float("-inf"), float("-inf")]
-                for d in deltas:
-                    dx, dy, dz = _zup_to_gltf_yup((float(d[0]), float(d[1]), float(d[2])))
-                    if dx < t_min[0]:
-                        t_min[0] = dx
-                    if dy < t_min[1]:
-                        t_min[1] = dy
-                    if dz < t_min[2]:
-                        t_min[2] = dz
-                    if dx > t_max[0]:
-                        t_max[0] = dx
-                    if dy > t_max[1]:
-                        t_max[1] = dy
-                    if dz > t_max[2]:
-                        t_max[2] = dz
-                    t_bytes.extend(struct.pack("<3f", dx, dy, dz))
-                if not deltas:
-                    t_min = [0.0, 0.0, 0.0]
-                    t_max = [0.0, 0.0, 0.0]
-                t_bv = _append_buffer_view(bytes(t_bytes), 34962)
-                t_acc = len(accessors)
-                accessors.append({
-                    "bufferView": t_bv,
-                    "componentType": 5126,
-                    "count": len(deltas),
-                    "type": "VEC3",
-                    "min": [round(t_min[0], 6), round(t_min[1], 6), round(t_min[2], 6)],
-                    "max": [round(t_max[0], 6), round(t_max[1], 6), round(t_max[2], 6)],
-                })
-                prim_targets.append({"POSITION": t_acc})
-                target_names.append(t_name)
+        for t_name, t_raw, t_min, t_max, d_count in packed["morph_entries"]:
+            t_bv = _append_buffer_view(t_raw, 34962)
+            t_acc = len(accessors)
+            accessors.append({
+                "bufferView": t_bv,
+                "componentType": 5126,
+                "count": d_count,
+                "type": "VEC3",
+                "min": list(t_min),
+                "max": list(t_max),
+            })
+            prim_targets.append({"POSITION": t_acc})
+            target_names.append(t_name)
 
         mesh_doc: dict[str, Any] = {"name": part.name, "primitives": [prim]}
         if prim_targets:

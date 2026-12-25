@@ -861,60 +861,126 @@ def compute_smooth_normals(mesh: Mesh, *, crease_angle_deg: float = 60.0) -> lis
     if n_v == 0:
         return []
 
+    sqrt = math.sqrt
+    acos = math.acos
+    isfinite = math.isfinite
+    pi = math.pi
+    use_crease_filter = crease_angle_deg < 179.9
+
     # First pass: collect incident unit face normals and corner angle weights.
-    incident: list[list[tuple[Vec, float]]] = [[] for _ in range(n_v)]
+    incident: list[list[tuple[Vec, float]]] | None = [[] for _ in range(n_v)] if use_crease_filter else None
     accum_x = [0.0] * n_v
     accum_y = [0.0] * n_v
     accum_z = [0.0] * n_v
 
     for a, b, c in mesh.triangles:
-        va = verts[a]
-        vb = verts[b]
-        vc = verts[c]
-        ab = _vsub(vb, va)
-        ac = _vsub(vc, va)
-        fn = _vcross(ab, ac)
-        fn_len = _vlen(fn)
-        if fn_len < 1e-15 or not math.isfinite(fn_len):
+        vax, vay, vaz = verts[a]
+        vbx, vby, vbz = verts[b]
+        vcx, vcy, vcz = verts[c]
+        abx = vbx - vax
+        aby = vby - vay
+        abz = vbz - vaz
+        acx = vcx - vax
+        acy = vcy - vay
+        acz = vcz - vaz
+        fnx = aby * acz - abz * acy
+        fny = abz * acx - abx * acz
+        fnz = abx * acy - aby * acx
+        fn_len = sqrt(fnx * fnx + fny * fny + fnz * fnz)
+        if fn_len < 1e-15 or not isfinite(fn_len):
             continue
         inv_fn = 1.0 / fn_len
-        n_unit = (fn[0] * inv_fn, fn[1] * inv_fn, fn[2] * inv_fn)
+        nux = fnx * inv_fn
+        nuy = fny * inv_fn
+        nuz = fnz * inv_fn
 
-        bc = _vsub(vc, vb)
-        la = _vlen(ab)
-        lb = _vlen(bc)
-        lc = _vlen(ac)
+        bcx = vcx - vbx
+        bcy = vcy - vby
+        bcz = vcz - vbz
+        la = sqrt(abx * abx + aby * aby + abz * abz)
+        lb = sqrt(bcx * bcx + bcy * bcy + bcz * bcz)
+        lc = sqrt(acx * acx + acy * acy + acz * acz)
         if la < 1e-15 or lb < 1e-15 or lc < 1e-15:
             continue
 
-        ang_a = math.acos(_clamp(_vdot(ab, ac) / (la * lc), -1.0, 1.0))
-        ang_b = math.acos(_clamp(-_vdot(ab, bc) / (la * lb), -1.0, 1.0))
-        ang_c = max(0.0, math.pi - ang_a - ang_b)
+        ca = (abx * acx + aby * acy + abz * acz) / (la * lc)
+        if ca < -1.0:
+            ca = -1.0
+        elif ca > 1.0:
+            ca = 1.0
+        ang_a = acos(ca)
 
-        for vid, ang in ((a, ang_a), (b, ang_b), (c, ang_c)):
-            if ang > 0.0:
-                accum_x[vid] += n_unit[0] * ang
-                accum_y[vid] += n_unit[1] * ang
-                accum_z[vid] += n_unit[2] * ang
-                incident[vid].append((n_unit, ang))
+        cb = -(abx * bcx + aby * bcy + abz * bcz) / (la * lb)
+        if cb < -1.0:
+            cb = -1.0
+        elif cb > 1.0:
+            cb = 1.0
+        ang_b = acos(cb)
+        ang_c = pi - ang_a - ang_b
+        if ang_c < 0.0:
+            ang_c = 0.0
+
+        if incident is not None:
+            n_unit = (nux, nuy, nuz)
+            if ang_a > 0.0:
+                accum_x[a] += nux * ang_a
+                accum_y[a] += nuy * ang_a
+                accum_z[a] += nuz * ang_a
+                incident[a].append((n_unit, ang_a))
+            if ang_b > 0.0:
+                accum_x[b] += nux * ang_b
+                accum_y[b] += nuy * ang_b
+                accum_z[b] += nuz * ang_b
+                incident[b].append((n_unit, ang_b))
+            if ang_c > 0.0:
+                accum_x[c] += nux * ang_c
+                accum_y[c] += nuy * ang_c
+                accum_z[c] += nuz * ang_c
+                incident[c].append((n_unit, ang_c))
+        else:
+            if ang_a > 0.0:
+                accum_x[a] += nux * ang_a
+                accum_y[a] += nuy * ang_a
+                accum_z[a] += nuz * ang_a
+            if ang_b > 0.0:
+                accum_x[b] += nux * ang_b
+                accum_y[b] += nuy * ang_b
+                accum_z[b] += nuz * ang_b
+            if ang_c > 0.0:
+                accum_x[c] += nux * ang_c
+                accum_y[c] += nuy * ang_c
+                accum_z[c] += nuz * ang_c
 
     cos_thresh = math.cos(math.radians(_clamp(crease_angle_deg, 0.0, 180.0)))
-    use_crease_filter = crease_angle_deg < 179.9
 
     normals: list[Vec] = []
     for vi in range(n_v):
-        base = _vnorm((accum_x[vi], accum_y[vi], accum_z[vi]))
-        if use_crease_filter and len(incident[vi]) > 1:
-            fx = fy = fz = 0.0
-            for fn, ang in incident[vi]:
-                if _vdot(fn, base) >= cos_thresh:
-                    fx += fn[0] * ang
-                    fy += fn[1] * ang
-                    fz += fn[2] * ang
-            if fx * fx + fy * fy + fz * fz > 1e-20:
-                normals.append(_vnorm((fx, fy, fz), fallback=base))
-                continue
-        normals.append(base)
+        ax = accum_x[vi]
+        ay = accum_y[vi]
+        az = accum_z[vi]
+        alen = sqrt(ax * ax + ay * ay + az * az)
+        if alen < 1e-12 or not isfinite(alen):
+            bx_n, by_n, bz_n = 0.0, 0.0, 1.0
+        else:
+            inv_a = 1.0 / alen
+            bx_n, by_n, bz_n = ax * inv_a, ay * inv_a, az * inv_a
+        if incident is not None:
+            inc = incident[vi]
+            if len(inc) > 1:
+                fx = fy = fz = 0.0
+                for (fnx, fny, fnz), ang in inc:
+                    if fnx * bx_n + fny * by_n + fnz * bz_n >= cos_thresh:
+                        fx += fnx * ang
+                        fy += fny * ang
+                        fz += fnz * ang
+                f2 = fx * fx + fy * fy + fz * fz
+                if f2 > 1e-20:
+                    flen = sqrt(f2)
+                    if isfinite(flen):
+                        inv_f = 1.0 / flen
+                        normals.append((fx * inv_f, fy * inv_f, fz * inv_f))
+                        continue
+        normals.append((bx_n, by_n, bz_n))
     return normals
 
 
@@ -933,6 +999,11 @@ def compute_mikktspace_tangents(
     if n_v == 0:
         return []
 
+    sqrt = math.sqrt
+    acos = math.acos
+    isfinite = math.isfinite
+    pi = math.pi
+
     tan_x = [0.0] * n_v
     tan_y = [0.0] * n_v
     tan_z = [0.0] * n_v
@@ -941,87 +1012,148 @@ def compute_mikktspace_tangents(
     bit_z = [0.0] * n_v
 
     for a, b, c in mesh.triangles:
-        p0 = verts[a]
-        p1 = verts[b]
-        p2 = verts[c]
-        uv0 = uvs[a]
-        uv1 = uvs[b]
-        uv2 = uvs[c]
+        p0x, p0y, p0z = verts[a]
+        p1x, p1y, p1z = verts[b]
+        p2x, p2y, p2z = verts[c]
+        u0, v0 = uvs[a]
+        u1, v1 = uvs[b]
+        u2, v2 = uvs[c]
 
-        e1 = _vsub(p1, p0)
-        e2 = _vsub(p2, p0)
-        du1 = uv1[0] - uv0[0]
-        dv1 = uv1[1] - uv0[1]
-        du2 = uv2[0] - uv0[0]
-        dv2 = uv2[1] - uv0[1]
+        e1x = p1x - p0x
+        e1y = p1y - p0y
+        e1z = p1z - p0z
+        e2x = p2x - p0x
+        e2y = p2y - p0y
+        e2z = p2z - p0z
+        du1 = u1 - u0
+        dv1 = v1 - v0
+        du2 = u2 - u0
+        dv2 = v2 - v0
         det = du1 * dv2 - du2 * dv1
-        if abs(det) < 1e-12 or not math.isfinite(det):
+        if -1e-12 < det < 1e-12 or not isfinite(det):
             continue
 
         inv_det = 1.0 / det
-        tx = (dv2 * e1[0] - dv1 * e2[0]) * inv_det
-        ty = (dv2 * e1[1] - dv1 * e2[1]) * inv_det
-        tz = (dv2 * e1[2] - dv1 * e2[2]) * inv_det
-        bx = (-du2 * e1[0] + du1 * e2[0]) * inv_det
-        by = (-du2 * e1[1] + du1 * e2[1]) * inv_det
-        bz = (-du2 * e1[2] + du1 * e2[2]) * inv_det
+        tx = (dv2 * e1x - dv1 * e2x) * inv_det
+        ty = (dv2 * e1y - dv1 * e2y) * inv_det
+        tz = (dv2 * e1z - dv1 * e2z) * inv_det
+        bx = (-du2 * e1x + du1 * e2x) * inv_det
+        by = (-du2 * e1y + du1 * e2y) * inv_det
+        bz = (-du2 * e1z + du1 * e2z) * inv_det
 
-        t_len = math.sqrt(tx * tx + ty * ty + tz * tz)
-        b_len = math.sqrt(bx * bx + by * by + bz * bz)
-        if t_len < 1e-12 or b_len < 1e-12 or not math.isfinite(t_len) or not math.isfinite(b_len):
+        t_len = sqrt(tx * tx + ty * ty + tz * tz)
+        b_len = sqrt(bx * bx + by * by + bz * bz)
+        if t_len < 1e-12 or b_len < 1e-12 or not isfinite(t_len) or not isfinite(b_len):
             continue
-        tx /= t_len
-        ty /= t_len
-        tz /= t_len
-        bx /= b_len
-        by /= b_len
-        bz /= b_len
+        inv_tl = 1.0 / t_len
+        inv_bl = 1.0 / b_len
+        tx *= inv_tl
+        ty *= inv_tl
+        tz *= inv_tl
+        bx *= inv_bl
+        by *= inv_bl
+        bz *= inv_bl
 
         # Corner angle weights for smooth MikkTSpace-style averaging.
-        e3 = _vsub(p2, p1)
-        l1 = _vlen(e1)
-        l2 = _vlen(e2)
-        l3 = _vlen(e3)
+        e3x = p2x - p1x
+        e3y = p2y - p1y
+        e3z = p2z - p1z
+        l1 = sqrt(e1x * e1x + e1y * e1y + e1z * e1z)
+        l2 = sqrt(e2x * e2x + e2y * e2y + e2z * e2z)
+        l3 = sqrt(e3x * e3x + e3y * e3y + e3z * e3z)
         if l1 < 1e-15 or l2 < 1e-15 or l3 < 1e-15:
             continue
-        ang_a = math.acos(_clamp(_vdot(e1, e2) / (l1 * l2), -1.0, 1.0))
-        ang_b = math.acos(_clamp(-_vdot(e1, e3) / (l1 * l3), -1.0, 1.0))
-        ang_c = max(0.0, math.pi - ang_a - ang_b)
+        ca = (e1x * e2x + e1y * e2y + e1z * e2z) / (l1 * l2)
+        if ca < -1.0:
+            ca = -1.0
+        elif ca > 1.0:
+            ca = 1.0
+        ang_a = acos(ca)
 
-        for vid, w in ((a, ang_a), (b, ang_b), (c, ang_c)):
-            tan_x[vid] += tx * w
-            tan_y[vid] += ty * w
-            tan_z[vid] += tz * w
-            bit_x[vid] += bx * w
-            bit_y[vid] += by * w
-            bit_z[vid] += bz * w
+        cb = -(e1x * e3x + e1y * e3y + e1z * e3z) / (l1 * l3)
+        if cb < -1.0:
+            cb = -1.0
+        elif cb > 1.0:
+            cb = 1.0
+        ang_b = acos(cb)
+        ang_c = pi - ang_a - ang_b
+        if ang_c < 0.0:
+            ang_c = 0.0
+
+        tan_x[a] += tx * ang_a
+        tan_y[a] += ty * ang_a
+        tan_z[a] += tz * ang_a
+        bit_x[a] += bx * ang_a
+        bit_y[a] += by * ang_a
+        bit_z[a] += bz * ang_a
+
+        tan_x[b] += tx * ang_b
+        tan_y[b] += ty * ang_b
+        tan_z[b] += tz * ang_b
+        bit_x[b] += bx * ang_b
+        bit_y[b] += by * ang_b
+        bit_z[b] += bz * ang_b
+
+        tan_x[c] += tx * ang_c
+        tan_y[c] += ty * ang_c
+        tan_z[c] += tz * ang_c
+        bit_x[c] += bx * ang_c
+        bit_y[c] += by * ang_c
+        bit_z[c] += bz * ang_c
 
     tangents: list[tuple[float, float, float, float]] = []
     for vi in range(n_v):
-        n = _vnorm(normals[vi])
-        t_raw = (tan_x[vi], tan_y[vi], tan_z[vi])
-        b_raw = (bit_x[vi], bit_y[vi], bit_z[vi])
+        nx, ny, nz = normals[vi]
+        nl = sqrt(nx * nx + ny * ny + nz * nz)
+        if nl < 1e-12 or not isfinite(nl):
+            nx, ny, nz = 0.0, 0.0, 1.0
+        else:
+            inv_n = 1.0 / nl
+            nx *= inv_n
+            ny *= inv_n
+            nz *= inv_n
+
+        trx = tan_x[vi]
+        try_ = tan_y[vi]
+        trz = tan_z[vi]
+        brx = bit_x[vi]
+        bry = bit_y[vi]
+        brz = bit_z[vi]
+
         # Gram-Schmidt orthogonalization against normal.
-        ndott = _vdot(n, t_raw)
-        t_orth = (
-            t_raw[0] - n[0] * ndott,
-            t_raw[1] - n[1] * ndott,
-            t_raw[2] - n[2] * ndott,
-        )
-        t_len = _vlen(t_orth)
-        if t_len < 1e-9 or not math.isfinite(t_len):
-            ref = (1.0, 0.0, 0.0) if abs(n[0]) < 0.9 else (0.0, 1.0, 0.0)
-            t_unit = _vnorm(_vcross(ref, n))
-            tangents.append((t_unit[0], t_unit[1], t_unit[2], 1.0))
+        ndott = nx * trx + ny * try_ + nz * trz
+        tox = trx - nx * ndott
+        toy = try_ - ny * ndott
+        toz = trz - nz * ndott
+        t_len = sqrt(tox * tox + toy * toy + toz * toz)
+        if t_len < 1e-9 or not isfinite(t_len):
+            if abs(nx) < 0.9:
+                # cross((1, 0, 0), n) = (0, -nz, ny)
+                cx_t, cy_t, cz_t = 0.0, -nz, ny
+            else:
+                # cross((0, 1, 0), n) = (nz, 0, -nx)
+                cx_t, cy_t, cz_t = nz, 0.0, -nx
+            cl = sqrt(cx_t * cx_t + cy_t * cy_t + cz_t * cz_t)
+            if cl < 1e-12 or not isfinite(cl):
+                tangents.append((0.0, 0.0, 1.0, 1.0))
+            else:
+                inv_c = 1.0 / cl
+                tangents.append((cx_t * inv_c, cy_t * inv_c, cz_t * inv_c, 1.0))
         else:
             inv = 1.0 / t_len
-            t_unit = (t_orth[0] * inv, t_orth[1] * inv, t_orth[2] * inv)
-            b_len = _vlen(b_raw)
-            if b_len < 1e-12:
+            tux = tox * inv
+            tuy = toy * inv
+            tuz = toz * inv
+            b_len2 = brx * brx + bry * bry + brz * brz
+            if b_len2 < 1e-24:
                 w_sign = 1.0
             else:
-                w_sign = -1.0 if _vdot(_vcross(n, t_unit), b_raw) < 0.0 else 1.0
-            tangents.append((t_unit[0], t_unit[1], t_unit[2], w_sign))
+                # dot(cross(n, t_unit), b_raw)
+                c_x = ny * tuz - nz * tuy
+                c_y = nz * tux - nx * tuz
+                c_z = nx * tuy - ny * tux
+                w_sign = -1.0 if (c_x * brx + c_y * bry + c_z * brz) < 0.0 else 1.0
+            tangents.append((tux, tuy, tuz, w_sign))
     return tangents
 
 

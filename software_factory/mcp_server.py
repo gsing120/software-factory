@@ -792,6 +792,235 @@ def _tool_render_benchmark(args: dict[str, Any]) -> dict[str, Any]:
     return _jsonable(report)
 
 
+def _tool_verify_receipt(args: dict[str, Any]) -> dict[str, Any]:
+    from .attestation import verify_any_receipt, verify_any_receipt_file
+
+    key = str(args.get("signing_key") or "")
+    repo_arg = str(args.get("repo") or "").strip()
+    workdir_arg = str(args.get("workdir") or "").strip()
+    verify_proofs = bool(args.get("verify_proofs", False))
+    verify_orders = bool(args.get("verify_orders", False))
+    raw = args["receipt"]
+    if isinstance(raw, str):
+        return verify_any_receipt_file(
+            Path(raw).resolve(),
+            signing_key=key,
+            repo_root=Path(repo_arg).resolve() if repo_arg else None,
+            verify_proofs=verify_proofs,
+            verify_orders=verify_orders,
+            workdir=Path(workdir_arg).resolve() if workdir_arg else None,
+        )
+    if isinstance(raw, dict):
+        return verify_any_receipt(
+            raw,
+            signing_key=key,
+            repo_root=Path(repo_arg).resolve() if repo_arg else None,
+            verify_proofs=verify_proofs,
+            verify_orders=verify_orders,
+            workdir=Path(workdir_arg).resolve() if workdir_arg else None,
+        )
+    return {"valid": False, "kind": "unknown", "errors": ["receipt must be a file path or JSON object"]}
+
+
+def _tool_verify_event_chain(args: dict[str, Any]) -> dict[str, Any]:
+    from .ledger import FactoryLedger
+
+    repo = Path(str(args.get("repo") or ".")).resolve()
+    ledger = FactoryLedger(repo / ".factory")
+    ok, errors, head = ledger.verify_event_chain()
+    events = ledger.load_events()
+    return {
+        "valid": ok,
+        "repo": str(repo),
+        "events": len(events),
+        "chain_head": head,
+        "errors": errors,
+    }
+
+
+def _tool_simulate_dag(args: dict[str, Any]) -> dict[str, Any]:
+    from .config import FactoryConfig
+    from .intake import parse_markdown_spec
+    from .models import WorkOrder
+    from .planner_sim import simulate_dag
+
+    repo = Path(str(args.get("repo") or ".")).resolve()
+    cfg = FactoryConfig.load(repo_root=repo)
+    if args.get("mode"):
+        cfg.mode = str(args["mode"])
+    if args.get("max_parallel") is not None:
+        cfg.budget.max_parallel = int(args["max_parallel"])
+    if args.get("max_tokens") is not None:
+        cfg.budget.max_total_tokens = int(args["max_tokens"])
+    if args.get("max_cost_usd") is not None:
+        cfg.budget.max_cost_usd = float(args["max_cost_usd"])
+    cfg.validate()
+
+    if args.get("orders"):
+        orders = [WorkOrder.from_dict(dict(item)) for item in args["orders"]]
+    elif args.get("spec_text"):
+        orders = parse_markdown_spec(str(args["spec_text"]))
+    else:
+        raise ValueError("simulate_dag requires either 'orders' or 'spec_text'")
+    return simulate_dag(orders, cfg)
+
+
+def _tool_conformal_calibrate(args: dict[str, Any]) -> dict[str, Any]:
+    from .evolution import calibrate_gate_profile, evaluate_calibrated_gate
+
+    gate_name = str(args.get("gate") or "checker")
+    scores = [float(x) for x in args["scores"]]
+    alpha = float(args.get("alpha", 0.1))
+    higher_is_better = bool(args.get("higher_is_better", False))
+    profile = calibrate_gate_profile(
+        gate_name,
+        scores,
+        alpha=alpha,
+        higher_is_better=higher_is_better,
+    )
+    out: dict[str, Any] = {"profile": profile}
+    if args.get("score") is not None:
+        receipt, gate_res = evaluate_calibrated_gate(
+            float(args["score"]),
+            profile,
+            reject_trivial=bool(args.get("reject_trivial", False)),
+        )
+        out["evaluation"] = {
+            "passed": gate_res.passed,
+            "gate": gate_res.to_dict(),
+            "receipt": receipt,
+        }
+    return out
+
+
+def _tool_gepa_evolve(args: dict[str, Any]) -> dict[str, Any]:
+    from .evolution import demo_evolution
+    from .gepa import (
+        Candidate,
+        pareto_frontier,
+        reflective_mutation_packet,
+        select_parent,
+        selection_weights,
+    )
+
+    if args.get("demo") or not args.get("candidates"):
+        return demo_evolution()
+    pool = [
+        Candidate(
+            id=str(item["id"]),
+            content=str(item.get("content", "")),
+            scores={str(k): float(v) for k, v in dict(item["scores"]).items()},
+            metadata=dict(item.get("metadata") or {}),
+        )
+        for item in args["candidates"]
+    ]
+    frontier = pareto_frontier(pool)
+    weights = selection_weights(pool)
+    parent = select_parent(
+        pool,
+        seed=int(args.get("seed", 0)),
+        round_index=int(args.get("round_index", 0)),
+    )
+    out: dict[str, Any] = {
+        "frontier_ids": [c.id for c in frontier],
+        "dominated_ids": [c.id for c in pool if c.id not in {f.id for f in frontier}],
+        "selection_weights": weights,
+        "selected_parent_id": parent.id,
+    }
+    if args.get("failures"):
+        out["mutation_packet"] = reflective_mutation_packet(parent, list(args["failures"]))
+    return out
+
+
+def _tool_oneshot_plan(args: dict[str, Any]) -> dict[str, Any]:
+    from .oneshot import plan_problem
+
+    params: dict[str, Any] = {}
+    if args.get("repo"):
+        params["repo"] = str(args["repo"])
+    plan = plan_problem(str(args["problem"]), **params)
+    return {
+        "problem": plan.problem,
+        "template": plan.template,
+        "solves_problem": plan.solves_problem,
+        "steps_count": len(plan.steps),
+        "plan_sha256": plan.sha256,
+        "plan": plan.body(),
+    }
+
+
+def _tool_assembly_verify_train(args: dict[str, Any]) -> dict[str, Any]:
+    from .assembly import (
+        GearSpec,
+        PlanetarySpec,
+        build_planetary,
+        drive_sun,
+        exact_poses,
+        pair_facts,
+        train_receipt,
+        verify_train_receipt,
+    )
+
+    ring_arg = args.get("ring_teeth")
+    spec = PlanetarySpec(
+        module=float(args.get("module_mm", 2.0)),
+        sun=int(args.get("sun_teeth", 18)),
+        planet=int(args.get("planet_teeth", 27)),
+        ring=int(ring_arg) if ring_arg is not None else None,
+        planets=int(args.get("planets", 3)),
+    )
+    full_sweep = bool(args.get("full_sweep", False))
+    if full_sweep:
+        steps = max(1, min(16, int(args.get("steps", 1))))
+        receipt = train_receipt(spec, steps=steps)
+        ok, errs = verify_train_receipt(receipt)
+        return {
+            "mode": "full_sweep",
+            "verdict": receipt["verdict"],
+            "receipt_verified": ok,
+            "errors": errs,
+            "receipt": receipt,
+        }
+
+    asm = build_planetary(spec)
+    drive_sun(asm, 0.0)
+    rest_carrier = asm.poses["carrier"].z_angle()
+    test_deg = 20.0
+    solve_info = drive_sun(asm, test_deg)
+    residual = float(solve_info["max_residual_mm"]) if isinstance(solve_info, dict) else float(solve_info)
+    actual_delta = asm.poses["carrier"].z_angle() - rest_carrier
+    expected_delta = exact_poses(spec, test_deg / 360.0)["carrier"]
+    ratio_error = abs(actual_delta - expected_delta)
+    mobility = asm.mobility()
+    share = spec.backlash_mm / 2.0
+    g_sun = GearSpec(spec.module, spec.sun, thinning=share)
+    g_planet = GearSpec(spec.module, spec.planet, thinning=share)
+    g_ring = GearSpec(spec.module, spec.ring_teeth, internal=True, thinning=share)
+    analytic = {
+        "sun/planet": pair_facts(g_sun, g_planet),
+        "ring/planet": pair_facts(g_ring, g_planet),
+    }
+    assembly_cond = (spec.sun + spec.ring_teeth) / spec.planets
+    passed = (
+        mobility == 1
+        and residual <= 1e-4
+        and ratio_error <= 1e-5
+        and abs(assembly_cond - round(assembly_cond)) <= 1e-9
+        and all(f["involute_everywhere"] and f["contact_ratio"] >= 1.2 for f in analytic.values())
+    )
+    return {
+        "mode": "kinematics",
+        "verdict": "pass" if passed else "reject",
+        "ratio": spec.ratio,
+        "mobility": mobility,
+        "residual_mm": round(residual, 9),
+        "ratio_error_rad": round(ratio_error, 9),
+        "assembly_condition": assembly_cond,
+        "analytic": analytic,
+        "parts_count": len(asm.parts),
+    }
+
+
 TOOLS: dict[str, dict[str, Any]] = {
     "recall_query": {
         "description": "Semantic search over a repo's contracts, docs, lessons and code, in-process under a 10ms budget. Ask in your own words before editing.",
@@ -1134,6 +1363,78 @@ TOOLS: dict[str, dict[str, Any]] = {
             "include_blender": {"type": "boolean", "default": False},
             "out_dir": {"type": "string", "default": ""}}},
         "handler": _tool_render_benchmark,
+    },
+    "verify_receipt": {
+        "description": "Universal offline receipt and attestation verifier: auto-detects and cryptographically verifies Receipt v1/v2, Factory Run Manifests, DSSE in-toto PAE envelopes, Rattle Loops, Oneshot, Spatial, Gear Train, Fastlane, Shield, Sandbox, Decay, Recall, Browse, Scene, Teardown, Anything, and Split-Conformal checker receipts (fail-closed).",
+        "inputSchema": {"type": "object", "properties": {
+            "receipt": {"type": ["string", "object"]},
+            "signing_key": {"type": "string", "default": ""},
+            "repo": {"type": "string", "default": ""},
+            "workdir": {"type": "string", "default": ""},
+            "verify_proofs": {"type": "boolean", "default": False},
+            "verify_orders": {"type": "boolean", "default": False}},
+            "required": ["receipt"]},
+        "handler": _tool_verify_receipt,
+    },
+    "verify_event_chain": {
+        "description": "Verify the cryptographic SHA-256 hash chain of a repository's .factory/events.jsonl ledger offline.",
+        "inputSchema": {"type": "object", "properties": {
+            "repo": {"type": "string", "default": "."}}},
+        "handler": _tool_verify_event_chain,
+    },
+    "simulate_dag": {
+        "description": "Pre-flight DAG execution simulator (zero tokens): computes waves, critical path, scope-overlap bottlenecks, model routing, expected/worst-case token & USD cost envelopes, and budget feasibility.",
+        "inputSchema": {"type": "object", "properties": {
+            "orders": {"type": "array", "items": {"type": "object"}},
+            "spec_text": {"type": "string", "default": ""},
+            "repo": {"type": "string", "default": "."},
+            "mode": {"type": "string", "enum": ["light", "dark"]},
+            "max_parallel": {"type": "integer"},
+            "max_tokens": {"type": "integer"},
+            "max_cost_usd": {"type": "number"}}},
+        "handler": _tool_simulate_dag,
+    },
+    "conformal_calibrate": {
+        "description": "Split-conformal distribution-free gate calibration (read-only): computes finite-sample coverage threshold from held-out scores and optionally evaluates a candidate score with an offline-verifiable SHA-256 checker receipt.",
+        "inputSchema": {"type": "object", "properties": {
+            "gate": {"type": "string", "default": "checker"},
+            "scores": {"type": "array", "items": {"type": "number"}},
+            "alpha": {"type": "number", "default": 0.1},
+            "higher_is_better": {"type": "boolean", "default": False},
+            "score": {"type": "number"},
+            "reject_trivial": {"type": "boolean", "default": False}},
+            "required": ["scores"]},
+        "handler": _tool_conformal_calibrate,
+    },
+    "gepa_evolve": {
+        "description": "GEPA Pareto frontier selection and reflective mutation packet synthesis (or full zero-token Pareto maker-checker evolution demo).",
+        "inputSchema": {"type": "object", "properties": {
+            "demo": {"type": "boolean", "default": False},
+            "candidates": {"type": "array", "items": {"type": "object"}},
+            "failures": {"type": "array"},
+            "seed": {"type": "integer", "default": 0},
+            "round_index": {"type": "integer", "default": 0}}},
+        "handler": _tool_gepa_evolve,
+    },
+    "oneshot_plan": {
+        "description": "Rattle Oneshot planner (read-only): compiles a problem sentence into a validated parallel/cached DAG plan without executing or writing files.",
+        "inputSchema": {"type": "object", "properties": {
+            "problem": {"type": "string"},
+            "repo": {"type": "string", "default": ""}},
+            "required": ["problem"]},
+        "handler": _tool_oneshot_plan,
+    },
+    "assembly_verify_train": {
+        "description": "Constraint-based planetary gear-train verification (read-only): verifies involute geometry, contact ratio, mobility, and closed-form kinematic drive (fast default) or full 3D tooth-sweep spatial receipt when full_sweep=true.",
+        "inputSchema": {"type": "object", "properties": {
+            "module_mm": {"type": "number", "default": 2.0},
+            "sun_teeth": {"type": "integer", "default": 18},
+            "planet_teeth": {"type": "integer", "default": 27},
+            "ring_teeth": {"type": "integer", "default": 72},
+            "planets": {"type": "integer", "default": 3},
+            "full_sweep": {"type": "boolean", "default": False},
+            "steps": {"type": "integer", "default": 1}}},
+        "handler": _tool_assembly_verify_train,
     },
 }
 

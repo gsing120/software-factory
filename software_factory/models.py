@@ -438,6 +438,8 @@ class FactoryState:
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
     error: str = ""
+    manifest_path: str = ""
+    dsse_path: str = ""
 
     def order_map(self) -> dict[str, WorkOrder]:
         return {o.id: o for o in self.orders}
@@ -460,6 +462,8 @@ class FactoryState:
             "updated_at": self.updated_at,
             "total_usage": self.total_usage.to_dict(),
             "error": self.error,
+            "manifest_path": self.manifest_path,
+            "dsse_path": self.dsse_path,
             "orders": [o.to_dict() for o in self.orders],
         }
 
@@ -475,5 +479,7 @@ class FactoryState:
             updated_at=str(data.get("updated_at", utc_now_iso())),
             total_usage=TokenUsage.from_dict(data.get("total_usage")),
             error=str(data.get("error", "")),
+            manifest_path=str(data.get("manifest_path", "")),
+            dsse_path=str(data.get("dsse_path", "")),
             orders=[WorkOrder.from_dict(o) for o in data.get("orders", [])],
         )

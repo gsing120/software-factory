@@ -299,6 +299,12 @@ class GateConfig:
     diff_weakening_guard: bool = True
     unslop_guard: bool = False
     unslop_min_score: int = 80
+    gate_cache: bool = False
+    sandbox_gates: bool = False
+    sandbox_network: str = "none"
+    sandbox_filesystem: str = "workspace"
+    sandbox_cpu_seconds: int = 30
+    sandbox_memory_mb: int = 512
 
 
 @dataclass
@@ -313,6 +319,10 @@ class FactoryConfig:
     cmd_template: str = ""
     base_branch: str = "main"
     keep_failed_worktrees: bool = True
+    transactional_dark: bool = False
+    rebase_on_conflict: bool = True
+    decay_context: bool = True
+    decay_threshold: float = 0.20
     agent_timeout_s: int = 300
     sealed_files: tuple[str, ...] = ()
     budget: BudgetConfig = field(default_factory=BudgetConfig)
@@ -387,6 +397,16 @@ class FactoryConfig:
             cfg.budget.max_cost_usd = float(environ["SF_MAX_COST_USD"])
         if environ.get("SF_MAX_PARALLEL"):
             cfg.budget.max_parallel = int(environ["SF_MAX_PARALLEL"])
+        if environ.get("SF_TRANSACTIONAL_DARK"):
+            cfg.transactional_dark = environ["SF_TRANSACTIONAL_DARK"].strip().lower() in {"1", "true", "yes"}
+        if environ.get("SF_REBASE_ON_CONFLICT"):
+            cfg.rebase_on_conflict = environ["SF_REBASE_ON_CONFLICT"].strip().lower() in {"1", "true", "yes"}
+        if environ.get("SF_GATE_CACHE"):
+            cfg.gates.gate_cache = environ["SF_GATE_CACHE"].strip().lower() in {"1", "true", "yes"}
+        if environ.get("SF_SANDBOX_GATES"):
+            cfg.gates.sandbox_gates = environ["SF_SANDBOX_GATES"].strip().lower() in {"1", "true", "yes"}
+        if environ.get("SF_DECAY_CONTEXT"):
+            cfg.decay_context = environ["SF_DECAY_CONTEXT"].strip().lower() in {"1", "true", "yes"}
 
         cfg.validate()
         return cfg
@@ -428,6 +448,12 @@ class FactoryConfig:
             diff_weakening_guard=bool(gates_tbl.get("diff_weakening_guard", True)),
             unslop_guard=bool(gates_tbl.get("unslop_guard", False)),
             unslop_min_score=int(gates_tbl.get("unslop_min_score", 80)),
+            gate_cache=bool(gates_tbl.get("gate_cache", False)),
+            sandbox_gates=bool(gates_tbl.get("sandbox_gates", False)),
+            sandbox_network=str(gates_tbl.get("sandbox_network", "none")),
+            sandbox_filesystem=str(gates_tbl.get("sandbox_filesystem", "workspace")),
+            sandbox_cpu_seconds=int(gates_tbl.get("sandbox_cpu_seconds", 30)),
+            sandbox_memory_mb=int(gates_tbl.get("sandbox_memory_mb", 512)),
         )
         return cls(
             mode=str(factory_tbl.get("mode", "light")).lower(),
@@ -438,6 +464,10 @@ class FactoryConfig:
             cmd_template=str(factory_tbl.get("cmd_template", "")),
             base_branch=str(factory_tbl.get("base_branch", "main")),
             keep_failed_worktrees=bool(factory_tbl.get("keep_failed_worktrees", True)),
+            transactional_dark=bool(factory_tbl.get("transactional_dark", False)),
+            rebase_on_conflict=bool(factory_tbl.get("rebase_on_conflict", True)),
+            decay_context=bool(factory_tbl.get("decay_context", True)),
+            decay_threshold=float(factory_tbl.get("decay_threshold", 0.20)),
             agent_timeout_s=int(factory_tbl.get("agent_timeout_s", 300)),
             sealed_files=tuple(str(p) for p in factory_tbl.get("sealed_files", ())),
             budget=budget,
@@ -455,6 +485,8 @@ class FactoryConfig:
             f'routing_preset = "{self.routing_preset}"',
             f'base_branch = "{self.base_branch}"',
             f"keep_failed_worktrees = {'true' if self.keep_failed_worktrees else 'false'}",
+            f"transactional_dark = {'true' if self.transactional_dark else 'false'}",
+            f"rebase_on_conflict = {'true' if self.rebase_on_conflict else 'false'}",
             "",
             "[budget]",
             f"max_total_tokens = {self.budget.max_total_tokens}",
@@ -482,6 +514,12 @@ class FactoryConfig:
             lines.append(f"unslop_min_score = {self.gates.unslop_min_score}")
         elif self.gates.unslop_min_score != 80:
             lines.append(f"unslop_min_score = {self.gates.unslop_min_score}")
+        if self.gates.gate_cache:
+            lines.append("gate_cache = true")
+        if self.gates.sandbox_gates:
+            lines.append("sandbox_gates = true")
+            lines.append(f'sandbox_network = "{_toml_escape(self.gates.sandbox_network)}"')
+            lines.append(f'sandbox_filesystem = "{_toml_escape(self.gates.sandbox_filesystem)}"')
         lines.append("")
         for tier, profile in self.models.items():
             lines.extend(

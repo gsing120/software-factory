@@ -117,6 +117,28 @@ class FactoryEngine:
         self.worktrees = worktrees or WorktreeManager(self.repo_root, self.ledger.factory_dir / "worktrees")
         self.log_fn = log_fn or (lambda msg: None)
         self._state_lock = threading.Lock()
+        self._attention_path = self.ledger.factory_dir / "attention.json"
+        self._gate_cache_dir = self.ledger.factory_dir / "gate-cache"
+
+    def _prepare_attention_for_attempt(self, order: WorkOrder, sealed_list: list[str]) -> tuple[object | None, int | None]:
+        if not self.config.decay_context:
+            return None, None
+        from .decay import AttentionLedger
+
+        with self._state_lock:
+            attn = AttentionLedger.load(self._attention_path, create_if_missing=True)
+            turn = attn.current_turn + 1
+            attn.current_turn = turn
+            attn.touch("AGENTS.md", turn=turn, pinned=True)
+            for rel in sealed_list:
+                if rel.strip():
+                    attn.touch(rel.strip(), turn=turn, pinned=True)
+            attn.touch(f"order:{order.id}", turn=turn)
+            for sf in order.scope_files:
+                if sf.strip():
+                    attn.touch(sf.strip(), turn=turn)
+            attn.save(self._attention_path)
+            return attn, turn
 
     def _log(self, message: str) -> None:
         self.log_fn(message)
@@ -192,6 +214,22 @@ class FactoryEngine:
                     order.status = "pending"
         state.status = "running"
         state.error = ""
+        staging_branch = ""
+        pre_run_head = ""
+        merge_target = state.base_branch
+        if state.mode == "dark" and self.config.transactional_dark:
+            staging_branch, pre_run_head = self.worktrees.create_staging_branch(
+                state.run_id, state.base_branch
+            )
+            merge_target = staging_branch
+            self.ledger.append_event(
+                "transactional_staging_created",
+                run_id=state.run_id,
+                staging_branch=staging_branch,
+                base_branch=state.base_branch,
+                base_head=pre_run_head,
+            )
+
         self.ledger.save_state(state)
         self.ledger.append_event("run_started", run_id=state.run_id, mode=state.mode, resume=resume)
 
@@ -222,7 +260,9 @@ class FactoryEngine:
                     ready = select_runnable(state.orders, active_ids, slots)
                     for order in ready:
                         order.status = "running"
-                        fut = pool.submit(self._execute_order, state, order, start_monotonic)
+                        fut = pool.submit(
+                            self._execute_order, state, order, start_monotonic, merge_target
+                        )
                         in_flight[fut] = order.id
                         self.ledger.append_event("order_started", order_id=order.id, title=order.title)
                     if ready:
@@ -253,6 +293,41 @@ class FactoryEngine:
                     state.status = "failed"
                 else:
                     state.status = "completed"
+            if staging_branch:
+                if state.status == "completed":
+                    ok_prom, prom_sha, prom_err = self.worktrees.promote_staging(
+                        staging_branch, state.base_branch
+                    )
+                    if ok_prom:
+                        self.ledger.append_event(
+                            "transactional_promoted",
+                            run_id=state.run_id,
+                            staging_branch=staging_branch,
+                            base_branch=state.base_branch,
+                            merge_sha=prom_sha,
+                        )
+                    else:
+                        state.status = "failed"
+                        state.error = f"transactional promotion failed: {prom_err}"
+                        self.worktrees.delete_branch(staging_branch)
+                        self.ledger.append_event(
+                            "transactional_rollback",
+                            run_id=state.run_id,
+                            staging_branch=staging_branch,
+                            base_branch=state.base_branch,
+                            preserved_head=pre_run_head,
+                            reason=prom_err,
+                        )
+                else:
+                    self.worktrees.delete_branch(staging_branch)
+                    self.ledger.append_event(
+                        "transactional_rollback",
+                        run_id=state.run_id,
+                        staging_branch=staging_branch,
+                        base_branch=state.base_branch,
+                        preserved_head=pre_run_head,
+                        reason=state.error or f"run ended with status={state.status}",
+                    )
             state.recompute_usage()
             try:
                 from .learning import promote_lessons
@@ -263,7 +338,6 @@ class FactoryEngine:
                 )
             except (OSError, ValueError, RuntimeError) as exc:
                 self.ledger.append_event("promotion_failed", error=str(exc))
-            self.ledger.save_state(state)
             self.ledger.append_event(
                 "run_finished",
                 run_id=state.run_id,
@@ -271,6 +345,18 @@ class FactoryEngine:
                 total_tokens=state.total_usage.total_tokens,
                 cost_usd=state.total_usage.cost_usd,
             )
+            try:
+                from .attestation import write_run_manifest
+                manifest_path, dsse_path = write_run_manifest(
+                    self.ledger,
+                    state,
+                    config=self.config,
+                )
+                state.manifest_path = str(manifest_path)
+                state.dsse_path = str(dsse_path) if dsse_path is not None else ""
+            except (OSError, ValueError) as exc:
+                self.ledger.append_event("manifest_failed", error=str(exc))
+            self.ledger.save_state(state)
         return state
 
     def _read_standards(self) -> str:
@@ -279,8 +365,15 @@ class FactoryEngine:
             return agents.read_text(encoding="utf-8", errors="ignore")
         return ""
 
-    def _execute_order(self, state: FactoryState, order: WorkOrder, start_monotonic: float) -> None:
-        wt_path, branch = self.worktrees.create(order.id, state.base_branch)
+    def _execute_order(
+        self,
+        state: FactoryState,
+        order: WorkOrder,
+        start_monotonic: float,
+        target_branch: str | None = None,
+    ) -> None:
+        effective_target = target_branch or state.base_branch
+        wt_path, branch = self.worktrees.create(order.id, effective_target)
         order.branch = branch
         sealed_list = list(dict.fromkeys([*self.config.sealed_files, *order.sealed_files]))
         sealed_hashes = snapshot_files(wt_path, sealed_list) if sealed_list else {}
@@ -316,12 +409,16 @@ class FactoryEngine:
                 )
 
                 lessons = self.ledger.load_lessons()
+                attn_ledger, attn_turn = self._prepare_attention_for_attempt(order, sealed_list)
                 prompt, prompt_est = pack_coder_prompt(
                     repo_root=wt_path,
                     order=order,
                     lessons=lessons,
                     max_tokens=route.profile.max_prompt_tokens,
                     retry_context=retry_context,
+                    attention_ledger=attn_ledger,
+                    current_turn=attn_turn,
+                    decay_threshold=self.config.decay_threshold,
                 )
 
                 t0 = time.monotonic()
@@ -386,6 +483,7 @@ class FactoryEngine:
                 # Brakes 1 & 2: deterministic gates + ban guard + ecosystem diff review + Rattle guard + sealed holdout integrity
                 worktree_diff = self.worktrees.diff(wt_path, state.base_branch)
                 ban_reports: list[BanReport] = []
+                cache_stats: dict[str, int] = {}
                 gates_ok, gate_results = run_all_gates(
                     worktree_path=wt_path,
                     gate_config=self.config.gates,
@@ -394,7 +492,16 @@ class FactoryEngine:
                     env=coder_env,
                     diff_text=worktree_diff,
                     ban_report_out=ban_reports,
+                    gate_cache_dir=self._gate_cache_dir,
+                    cache_stats_out=cache_stats,
                 )
+                if cache_stats:
+                    self.ledger.append_event(
+                        "gate_cache_stats",
+                        order_id=order.id,
+                        attempt=attempt,
+                        **cache_stats,
+                    )
                 record.gates = gate_results
                 ban_report = ban_reports[-1] if ban_reports else None
 
@@ -548,8 +655,43 @@ class FactoryEngine:
 
                     if state.mode == "dark" and order.commit_sha:
                         merged, merge_sha, merge_err = self.worktrees.merge_into(
-                            order.branch, state.base_branch
+                            order.branch, effective_target
                         )
+                        if not merged and self.config.rebase_on_conflict:
+                            rb_ok, rb_sha, rb_err = self.worktrees.rebase_onto(
+                                wt_path, effective_target
+                            )
+                            if rb_ok:
+                                rb_diff = self.worktrees.diff(wt_path, effective_target)
+                                rb_gates_ok, rb_gate_results = run_all_gates(
+                                    worktree_path=wt_path,
+                                    gate_config=self.config.gates,
+                                    order=order,
+                                    sealed_hashes=sealed_hashes,
+                                    env=coder_env,
+                                    diff_text=rb_diff,
+                                )
+                                if rb_gates_ok:
+                                    gate_results = rb_gate_results
+                                    record.gates = rb_gate_results
+                                    order.commit_sha = rb_sha
+                                    self.ledger.append_event(
+                                        "order_rebased_and_regaged",
+                                        order_id=order.id,
+                                        target_branch=effective_target,
+                                        rebased_sha=rb_sha,
+                                    )
+                                    merged, merge_sha, merge_err = self.worktrees.merge_into(
+                                        order.branch, effective_target
+                                    )
+                                else:
+                                    failed_rb = next(
+                                        (g for g in rb_gate_results if not g.passed),
+                                        rb_gate_results[-1],
+                                    )
+                                    merge_err = f"post-rebase gate '{failed_rb.name}' failed: {failed_rb.output_tail[:200]}"
+                            else:
+                                merge_err = f"{merge_err}; {rb_err}"
                         if not merged:
                             record.outcome = "error"
                             record.reason = merge_err

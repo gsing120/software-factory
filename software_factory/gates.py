@@ -505,6 +505,69 @@ def check_shield_gate(
     )
 
 
+def run_gate_sandboxed(
+    name: str,
+    command: str,
+    cwd: Path,
+    *,
+    gate_config: GateConfig,
+    sealed_files: tuple[str, ...] = (),
+    timeout_s: int = 180,
+    env: dict[str, str] | None = None,
+) -> GateResult:
+    """Execute one deterministic gate command inside Rattle Sandbox with effects & resource caps."""
+    from .sandbox import EffectsContract, ResourceLimits, run_in_sandbox
+
+    start = time.monotonic()
+    effects = EffectsContract(
+        filesystem=gate_config.sandbox_filesystem,
+        network=gate_config.sandbox_network,
+        sealed_files=tuple(sealed_files),
+        env_policy="sanitized",
+    )
+    limits = ResourceLimits(
+        cpu_seconds=max(1, int(gate_config.sandbox_cpu_seconds)),
+        memory_mb=max(64, int(gate_config.sandbox_memory_mb)),
+        wall_timeout_s=float(min(timeout_s, max(1, gate_config.gate_timeout_s))),
+    )
+    sb = run_in_sandbox(
+        command,
+        repo=Path(cwd).resolve(),
+        limits=limits,
+        effects=effects,
+        use_worktree=False,
+        in_place=True,
+        env=env,
+    )
+    duration = time.monotonic() - start
+    violations = list(sb.get("effects_violations") or [])
+    exit_code = int(sb.get("exit_code", 1))
+    verdict = str(sb.get("verdict") or "rejected")
+    passed = verdict == "win" and exit_code == 0 and not violations
+
+    parts: list[str] = []
+    if sb.get("stdout"):
+        parts.append(str(sb["stdout"]))
+    if sb.get("stderr"):
+        parts.append(str(sb["stderr"]))
+    if violations:
+        parts.append(
+            "SANDBOX EFFECTS VIOLATIONS: "
+            + "; ".join(f"{v.get('category', 'effect')}:{v.get('detail', v)}" for v in violations[:8])
+        )
+    combined = "\n".join(parts).strip()
+    digest = _sha256_bytes(combined.encode("utf-8", errors="replace"))
+    return GateResult(
+        name=name,
+        command=command,
+        exit_code=0 if passed else (exit_code if exit_code != 0 else 1),
+        passed=passed,
+        duration_s=duration,
+        output_tail=combined[-MAX_OUTPUT_TAIL_CHARS:],
+        output_sha256=digest,
+    )
+
+
 def run_all_gates(
     worktree_path: Path,
     gate_config: GateConfig,
@@ -513,6 +576,8 @@ def run_all_gates(
     env: dict[str, str] | None = None,
     diff_text: str = "",
     ban_report_out: list[BanReport] | None = None,
+    gate_cache_dir: Path | None = None,
+    cache_stats_out: dict[str, int] | None = None,
 ) -> tuple[bool, list[GateResult]]:
     """Run Brake 1 (deterministic gates, ban guard, ecosystem diff review, Rattle guard) and Brake 2 (sealed holdouts)."""
     results: list[GateResult] = []
@@ -648,8 +713,41 @@ def run_all_gates(
         commands.append(("holdout", order.holdout_cmd.strip()))
 
     all_passed = True
+    sealed_tuple = tuple(sorted((sealed_hashes or {}).keys()))
+    resolved_cache_dir = (
+        Path(gate_cache_dir)
+        if gate_cache_dir is not None
+        else (Path(worktree_path) / ".factory" / "gate-cache")
+    )
+
+    def _exec_gate(g_name: str, g_cmd: str, g_cwd: Path, g_timeout: int, g_env: dict[str, str] | None) -> GateResult:
+        if gate_config.sandbox_gates:
+            return run_gate_sandboxed(
+                g_name,
+                g_cmd,
+                g_cwd,
+                gate_config=gate_config,
+                sealed_files=sealed_tuple,
+                timeout_s=g_timeout,
+                env=g_env,
+            )
+        return run_gate(g_name, g_cmd, g_cwd, timeout_s=g_timeout, env=g_env)
+
     for name, cmd in commands:
-        res = run_gate(name, cmd, worktree_path, timeout_s=timeout, env=env)
+        if gate_config.gate_cache:
+            from .gate_cache import run_gate_cached
+            res, _was_hit = run_gate_cached(
+                name,
+                cmd,
+                worktree_path,
+                cache_dir=resolved_cache_dir,
+                timeout_s=timeout,
+                env=env,
+                runner_fn=_exec_gate,
+                cache_stats_out=cache_stats_out,
+            )
+        else:
+            res = _exec_gate(name, cmd, worktree_path, timeout, env)
         results.append(res)
         if not res.passed:
             all_passed = False

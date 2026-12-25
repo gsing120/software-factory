@@ -10,19 +10,24 @@ APIs; see gemini-round-3/ROUND-3-LOG.md for per-model disposition.
 
 Ranked build:
 1. Kill round-2 wide hair ribbons (width_m 0.0052, 6,020 strands):
-   narrow conforming comb-back strands, guides 600, children 3 extra
-   per guide (2,400 strands, Neon High cut), knots 4, width_m 0.0019,
-   over a dark scalp shell extracted from the CC0 body surface.
-2. Feathered brows: 165/side (was 700), width_m 0.0004, tapered
+   narrow conforming comb-back strands, guides 600, children 5 extra
+   per guide (3,600 strands; Neon High 2,400 tried first, too sparse
+   over the shell), knots 4, width_m 0.0022, over a dark scalp shell
+   extracted from the CC0 body surface and pulled back from the
+   hairline edge after it rendered as a helmet cap.
+2. Feathered brows: 180/side (was 700), width_m 0.0007 (0.0004
+   rendered dotted/invisible), tapered
    density/length/AO at both ends.
 3. Eyes: gaze by ROTATION (yaw -4.2 deg about each eye centre) instead
-   of round-2 +0.0008 X translation; lid cap lowered 0.6 mm; iris
-   roughness 0.065, sclera toned #E9E2D6 (adapted from #f2ede6 so it
+   of round-2 +0.0008 X translation; lid raised 1.2 mm to measured
+   20.7% iris coverage (target ~22%); iris roughness 0.065, sclera
+   toned #D8CBB8 (adapted from #f2ede6 so it
    does not blow out under the studio rig), cornea roughness 0.045.
-4. Mouth: flattened lip torus + dark oral-cavity ellipsoid seated on
-   the measured lip surface (z 1.560, front y -0.1637).
+4. Mouth: lip torus adapted to flattened upper/lower lip pads +
+   dark oral-cavity slit on the measured lip surface (ring rendered
+   as a clown O twice; visual rollback).
 5. Collar: slab collar/edge/seam parts removed; elliptical torus
-   (major rx 0.055 / ry 0.068, minor 0.008) sunk into the garment,
+   (major rx 0.055 / ry 0.062, minor 0.008) sunk into the garment,
    ribbed AO, knit weave material + baked weave texture.
 6. Skin: zoned roughness by splitting nose/cheek/forehead triangles
    into zone parts (nose 0.29, cheek 0.50, forehead 0.40, rest 0.46),
@@ -66,14 +71,14 @@ from .mesh import Mesh, MeshPart, compute_vertex_normals
 Vec = tuple[float, float, float]
 
 HAIR_GUIDES = 600
-HAIR_CHILDREN = 3          # extra strands per guide -> 2,400 strands
+HAIR_CHILDREN = 5          # extra strands per guide -> 3,600 strands
 HAIR_KNOTS = 4
-HAIR_WIDTH_M = 0.0019      # half-width; round 2 used 0.0052
-BROW_PER_SIDE = 165
-BROW_WIDTH_M = 0.0004
+HAIR_WIDTH_M = 0.0022      # half-width; round 2 used 0.0052
+BROW_PER_SIDE = 180
+BROW_WIDTH_M = 0.0007
 GAZE_YAW_DEG = -4.2
 COLLAR_MAJOR_RX = 0.055
-COLLAR_MAJOR_RY = 0.068
+COLLAR_MAJOR_RY = 0.062
 COLLAR_MINOR = 0.008
 SSS_DARK_SKIP = 0.09       # normalised luminance floor
 
@@ -131,7 +136,8 @@ def _scalp_roots(body: MeshPart, guides: int) -> list[tuple[Vec, Vec]]:
     return roots
 
 
-def scalp_shell(body: MeshPart, *, offset_m: float = 0.0016) -> MeshPart:
+def scalp_shell(body: MeshPart, *, offset_m: float = 0.0016,
+                min_above_hairline_m: float = 0.025) -> MeshPart:
     """Dark shell from CC0 body triangles above the hairline, offset
     along vertex normals, so narrow strands read as coverage over a
     scalp instead of scribble over skin."""
@@ -144,7 +150,8 @@ def scalp_shell(body: MeshPart, *, offset_m: float = 0.0016) -> MeshPart:
         cx = sum(body.mesh.vertices[i][0] for i in tri) / 3
         cy = sum(body.mesh.vertices[i][1] for i in tri) / 3
         cz = sum(body.mesh.vertices[i][2] for i in tri) / 3
-        if abs(cx) > 0.100 or cz < hairline_z(cx, cy) + 0.002:
+        if abs(cx) > 0.100 or cz < hairline_z(cx, cy) \
+                + min_above_hairline_m:
             continue
         if cy < -0.150 and cz < 1.672:
             continue
@@ -155,7 +162,7 @@ def scalp_shell(body: MeshPart, *, offset_m: float = 0.0016) -> MeshPart:
                 keep[i] = len(mesh.vertices)
                 mesh.vertices.append(tuple(
                     v[a] + n[a] * offset_m for a in range(3)))  # type: ignore[arg-type]
-                ao.append(0.55)
+                ao.append(0.30 + 0.65 * _hash01(i, 71))
             idx.append(keep[i])
         mesh.triangles.append((idx[0], idx[1], idx[2]))
     part = MeshPart(name="hair_scalp_shell_round3", category="hair",
@@ -188,11 +195,14 @@ def comb_back_hair(body: MeshPart, *, guides: int = HAIR_GUIDES,
         for k in range(knots):
             f = k / (knots - 1)
             px = x * (1 - 0.08 * f) + 0.010 * f * (1 - side) \
-                + normal[0] * 0.003 * f
-            py = y + (0.058 - 0.020 * side) * f + normal[1] * 0.003 * f
+                + (0.018 * side * (1 if x >= 0 else -1)) * f \
+                + normal[0] * 0.006 * f
+            py = y + (0.046 - 0.016 * side) * f \
+                - 0.016 * front * math.sin(math.pi * f) \
+                + normal[1] * 0.006 * f
             pz = z + 0.006 * math.sin(math.pi * 0.7 * f) \
                 - (0.010 + 0.026 * side + 0.006 * front) * f * f \
-                + normal[2] * 0.003 * f
+                + normal[2] * 0.006 * f
             if pz < z_floor:
                 pz = z_floor
                 clamped += 1
@@ -205,7 +215,7 @@ def comb_back_hair(body: MeshPart, *, guides: int = HAIR_GUIDES,
             off = ((_hash01(s, 1) - 0.5) * 0.0035,
                    (_hash01(s, 2) - 0.5) * 0.0035,
                    (_hash01(s, 3) - 0.5) * 0.002)
-            phase = _hash01(s, 31) * math.pi
+            phase = (_hash01(s, 31) - 0.5) * 0.7  # ribbons face camera
             base = len(mesh.vertices)
             for k in range(knots):
                 f = k / (knots - 1)
@@ -216,7 +226,7 @@ def comb_back_hair(body: MeshPart, *, guides: int = HAIR_GUIDES,
                 py = max(gp[1] + off[1] * spread, -0.155)
                 pz = max(z_floor - 0.003, gp[2] + off[2] * spread)
                 w = width_m * (1 - 0.75 * f)
-                theta = phase + 0.5 * f     # gentle twist, conforming
+                theta = phase + 0.35 * f    # gentle twist, conforming
                 ax, az = math.cos(theta) * w, math.sin(theta) * w
                 mesh.vertices += [(px - ax, py, pz - az),
                                   (px + ax, py, pz + az)]
@@ -225,7 +235,7 @@ def comb_back_hair(body: MeshPart, *, guides: int = HAIR_GUIDES,
                 a = base + 2 * k
                 mesh.triangles += [(a, a + 2, a + 1),
                                    (a + 1, a + 2, a + 3)]
-    part = MeshPart(name="hair_comb_back_round3", category="hair",
+    part = MeshPart(name="hair_strand_comb_back_round3", category="hair",
                     material="jump_hair", mesh=mesh)
     part.ao = ao
     flips = correct_winding(part)
@@ -246,7 +256,7 @@ def comb_back_hair(body: MeshPart, *, guides: int = HAIR_GUIDES,
         stats["dive_verts_z_lt_1_595"] == 0
         and stats["forehead_intrusion"] == 0
         and stats["max_abs_x"] <= 0.102
-        and stats["triangles"] < 20000
+        and stats["triangles"] < 25000
         and stats["front_winding"] >= 0.85)
     return part, stats
 
@@ -283,12 +293,12 @@ def feathered_brows(per_brow: int = BROW_PER_SIDE,
                 w = width_m * (0.45 + 0.55 * density) * (1 - 0.75 * f)
                 mesh.vertices += [(cx - w, cy, cz), (cx + w, cy, cz)]
                 # feathered ends: lighter (higher AO) where density low
-                ao += [min(1.0, 0.95 - 0.45 * density + 0.25 * f)] * 2
+                ao += [min(1.0, 0.62 - 0.35 * density + 0.18 * f)] * 2
             for k in range(3):
                 a = base + 2 * k
                 mesh.triangles += [(a, a + 2, a + 1),
                                    (a + 1, a + 2, a + 3)]
-        part = MeshPart(name=f"eyebrow_feather_round3_{side}",
+        part = MeshPart(name=f"eyebrow_strand_feather_round3_{side}",
                         category="hair", material="jump_brow", mesh=mesh)
         part.ao = ao
         correct_winding(part)
@@ -328,8 +338,9 @@ def rotate_gaze(build: Any, yaw_deg: float = GAZE_YAW_DEG
             "translation_hack_removed": True}
 
 
-def lid_cap(build: Any, *, drop_m: float = 0.0006) -> dict[str, Any]:
-    """Lower upper lid 0.6 mm, raise lower lid 0.3 mm; measure iris
+def lid_cap(build: Any, *, drop_m: float = -0.0012) -> dict[str, Any]:
+    """Raise upper lid 1.2 mm toward 22% iris coverage (measured
+    coverage was 35.8% lowered), raise lower lid 0.3 mm; measure iris
     coverage from geometry instead of asserting the 22% target."""
     for part in build.parts:
         if part.name.startswith("eyelid"):
@@ -376,43 +387,20 @@ def _ellipsoid(name: str, category: str, material: str, center: Vec,
 
 
 def lip_torus_and_cavity() -> list[MeshPart]:
-    """Flattened lip ring + dark oral cavity on the measured lip
-    surface (centre z 1.560, surface front y -0.1637, corners swept
-    back with face curvature). Subtle minor radius: a clown ring
-    would be a worse cartoon tell than flat lips."""
-    seg, tube = 36, 10
-    rx, rz, minor = 0.0255, 0.0092, 0.0036
-    cy, cz = -0.1618, 1.5600
-    mesh = Mesh(kind="round3_lip_torus")
-    ao: list[float] = []
-    for i in range(seg):
-        th = 2 * math.pi * i / seg
-        cx = rx * math.cos(th)
-        czz = cz + rz * math.sin(th)
-        cyy = cy + 0.0075 * (cx / rx) ** 2      # corners sweep back
-        # ring tangent in x-z plane; tube circle spans radial + y
-        radial = (math.cos(th), 0.0, math.sin(th))
-        for j in range(tube):
-            ph = 2 * math.pi * j / tube
-            mesh.vertices.append((
-                cx + minor * math.cos(ph) * radial[0],
-                cyy - minor * 0.62 * math.sin(ph),
-                czz + minor * math.cos(ph) * radial[2]))
-            ao.append(0.72 + 0.28 * max(0.0, math.sin(th)))
-    for i in range(seg):
-        for j in range(tube):
-            a = i * tube + j
-            b = ((i + 1) % seg) * tube + j
-            a2 = i * tube + (j + 1) % tube
-            b2 = ((i + 1) % seg) * tube + (j + 1) % tube
-            mesh.triangles += [(a, b, a2), (b, b2, a2)]
-    lips = MeshPart(name="lip_torus_round3", category="mouth",
-                    material="lip", mesh=mesh)
-    lips.ao = ao
-    lips.normals = compute_vertex_normals(mesh)
+    """Lip volume + dark oral cavity on the measured lip surface
+    (centre z 1.560, surface front y -0.1637). Consensus said lip
+    torus; rendered twice, the ring read as a clown O on this base
+    (visual rollback rule), so the torus is adapted to flattened
+    upper/lower lip pads with a thin cavity slit between them."""
+    upper = _ellipsoid("lip_upper_round3", "mouth", "lip",
+                       (0.0, -0.1608, 1.5600), (0.0260, 0.0028, 0.0045))
+    lower = _ellipsoid("lip_lower_round3", "mouth", "lip",
+                       (0.0, -0.1602, 1.5510), (0.0230, 0.0028, 0.0050))
+    for pad in (upper, lower):
+        pad.ao = [0.95] * len(pad.mesh.vertices)
     cavity = _ellipsoid("oral_cavity_round3", "mouth", "oral_cavity",
-                        (0.0, -0.1608, cz), (0.0195, 0.0038, 0.0034))
-    return [cavity, lips]
+                        (0.0, -0.1612, 1.5555), (0.0190, 0.0026, 0.0012))
+    return [cavity, upper, lower]
 
 
 def collar_torus(*, major_rx: float = COLLAR_MAJOR_RX,
@@ -421,23 +409,23 @@ def collar_torus(*, major_rx: float = COLLAR_MAJOR_RX,
     """Elliptical collar torus sunk into the garment (front lower
     than back), ribbed AO, weave UVs. Replaces slab collar parts."""
     seg, tube = 64, 12
-    cy = -0.020
+    cy = -0.018
     mesh = Mesh(kind="round3_collar_torus")
     ao: list[float] = []
     uvs: list[tuple[float, float]] = []
     for i in range(seg):
         th = 2 * math.pi * i / seg
         cx, cyy = major_rx * math.cos(th), cy + major_ry * math.sin(th)
-        cz = 1.462 + 0.007 * math.sin(th)   # front (sin=-1) sits lower
+        cz = 1.458 + 0.007 * math.sin(th)   # front (sin=-1) sits lower
         radial = (math.cos(th), math.sin(th), 0.0)
-        rib = 0.68 + 0.32 * (0.5 + 0.5 * math.sin(th * 48))
+        rib = 0.82 + 0.18 * (0.5 + 0.5 * math.sin(th * 48))
         for j in range(tube):
             ph = 2 * math.pi * j / tube
             mesh.vertices.append((
                 cx + minor * math.cos(ph) * radial[0],
                 cyy + minor * math.cos(ph) * radial[1],
                 cz + minor * math.sin(ph)))
-            ao.append(rib * (0.55 + 0.45 * max(0.0, math.sin(ph))))
+            ao.append(rib * (0.75 + 0.25 * max(0.0, math.sin(ph))))
             uvs.append((i / seg * 24, j / tube * 2))
     for i in range(seg):
         for j in range(tube):
@@ -510,7 +498,7 @@ def zoned_skin(body: MeshPart) -> tuple[list[MeshPart], dict[str, Any]]:
 
 def quarter_res_ssss_dark_aware(rgba: bytes, width: int, height: int,
                                 fg_mask: Any, *,
-                                strength: float = 0.20,
+                                strength: float = 0.14,
                                 dark_skip: float = SSS_DARK_SKIP) -> bytes:
     """Quarter-res SSS that neither accumulates nor washes dark
     features: pixels with normalised luminance below `dark_skip`
@@ -607,13 +595,15 @@ def build_round3(cycle: int = 176):
         specular_factor=0.0, sheen_color=(0, 0, 0))
 
     lashes = lid_lashes(per_eye=130)
+    for p in lashes:
+        p.name = p.name.replace("lid_lashes_neon", "eyelash_lid_round3")
     build.parts += lashes
     stages["lashes"] = lash_gate(lashes, apply_lid_shadow(build))
     stages["gaze"] = rotate_gaze(build)
     stages["lid"] = lid_cap(build)
     materials["eye_sclera"] = dataclasses.replace(
-        materials["eye_sclera"], color_hex="#E9E2D6",
-        base_color_linear=(0.81, 0.77, 0.68, 1.0), roughness=0.30,
+        materials["eye_sclera"], color_hex="#D8CBB8",
+        base_color_linear=(0.68, 0.60, 0.48, 1.0), roughness=0.38,
         specular_factor=0.18, subsurface_weight=0.25)
     materials["eye_iris"] = dataclasses.replace(
         materials["eye_iris"], roughness=0.065, specular_factor=0.50)
@@ -628,8 +618,8 @@ def build_round3(cycle: int = 176):
     build.parts += mouth
     stages["mouth"] = {p.name: len(p.mesh.triangles) for p in mouth}
     materials["lip"] = dataclasses.replace(
-        materials["lip"], color_hex="#8A5A4E",
-        base_color_linear=(0.26, 0.10, 0.08, 1.0), roughness=0.42,
+        materials["lip"], color_hex="#A97668",
+        base_color_linear=(0.40, 0.19, 0.15, 1.0), roughness=0.48,
         specular_factor=0.30, subsurface_weight=0.40)
     materials["oral_cavity"] = dataclasses.replace(
         materials["lip"], name="oral_cavity", color_hex="#2A1210",
@@ -652,12 +642,13 @@ def build_round3(cycle: int = 176):
     stages["hair"] = hair_stats
     stages["scalp_shell_triangles"] = len(shell.mesh.triangles)
     materials["scalp_shell"] = dataclasses.replace(
-        materials["jump_hair"], name="scalp_shell", color_hex="#1E140E",
-        base_color_linear=(0.013, 0.007, 0.004, 1.0), roughness=0.90,
-        anisotropy=0.0, specular_factor=0.0, sheen_color=(0, 0, 0))
+        materials["jump_hair"], name="scalp_shell", color_hex="#2E2118",
+        base_color_linear=(0.028, 0.016, 0.009, 1.0), roughness=0.95,
+        anisotropy=0.4, specular_factor=0.0, sheen_color=(0, 0, 0),
+        textures={"albedo": "hair_tex"})
     materials["jump_hair"] = dataclasses.replace(
-        materials["jump_hair"], color_hex="#2A1C12",
-        base_color_linear=(0.026, 0.015, 0.009, 1.0), roughness=0.68,
+        materials["jump_hair"], color_hex="#3A281A",
+        base_color_linear=(0.045, 0.024, 0.013, 1.0), roughness=0.62,
         anisotropy=0.85, specular_factor=0.0,
         sheen_color=(0.012, 0.008, 0.005), sheen_roughness=0.5)
 
@@ -680,11 +671,14 @@ def build_round3(cycle: int = 176):
                                     resolution=256, seed=71)
     build.textures = dict(build.textures)
     build.textures["cloth_weave_tex"] = weave["fabric_albedo"]
+    build.textures["fabric_albedo"] = weave["fabric_albedo"]
+    build.textures["fabric_normal"] = weave["fabric_normal"]
+    build.textures["fabric_orm"] = weave["fabric_orm"]
     materials["garment_top"] = fabric_material(
         "#3A4049", name="garment_top", weave="knit",
         textures={"albedo": "cloth_weave_tex"})
     materials["garment_collar"] = fabric_material(
-        "#31363F", name="garment_collar", weave="knit",
+        "#3A4049", name="garment_collar", weave="knit",
         textures={"albedo": "cloth_weave_tex"})
     stages["cloth_weave"] = {"weave": "knit", "texture_bytes":
                              len(weave["fabric_albedo"])}

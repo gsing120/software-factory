@@ -12,18 +12,23 @@ build/
 .factory/state.json
 .factory/events.jsonl
 .factory/receipts/
+.factory/manifests/
 .factory/proofs/
 .factory/memory.jsonl
 .factory/LESSONS.md
 .factory/steering-queue.json
 .factory/proposed-checks/
 .factory/fastlane-receipt.json
+.factory/gate-cache/
+.factory/attention.json
+.factory/calibrations/
 
-# OS / Editor
+# OS / Editor / Session logs
 .DS_Store
 .vscode/
 .idea/
 .rattle-cache/
+neon-orchestrator-*.log
 
 # Rust / generated artifacts
 **/target/

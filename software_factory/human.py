@@ -24,14 +24,19 @@ import copy
 import hashlib
 import json
 import math
+import os
+import pickle
 import re
+import select
 import statistics
 import struct
 import tempfile
+import threading
 import time
+import traceback
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .human_face import FaceVariation, face_detail_parts
 from .human_groom import groom_parts, strand_hair_parts, vellus_fringe_parts
@@ -84,6 +89,7 @@ from .render import (
     make_eye_closeup_camera,
     make_portrait_camera,
     make_turnaround_cameras,
+    precompute_shadow_map,
     project_point,
     project_sphere_bbox,
     render_parts_to_png,
@@ -1560,14 +1566,46 @@ def _enforce_zero_poke_projection(
     n_ang = 24
     two_pi = 2.0 * math.pi
 
-    for _pass in range(5):
-        report = _measure_geometric_cloth_clipping(body_skin, garment_parts)
-        if report["protruding_vertices"] == 0 and report["max_poke_through_mm"] <= 0.1:
-            return report
+    per_part_rep: dict[int, dict[str, Any]] = {}
+    ever_changed: set[int] = set()
 
-        for gpart in garment_parts:
-            g_rep = _measure_geometric_cloth_clipping(body_skin, [gpart])
-            if g_rep["protruding_vertices"] == 0:
+    def _aggregate_reports() -> dict[str, Any]:
+        total_covered = 0
+        total_protruding = 0
+        severe_count = 0
+        max_poke_mm = 0.0
+        worst_garment: str | None = None
+        for idx, _ in enumerate(garment_parts):
+            r = per_part_rep[idx]
+            total_covered += int(r["covered_skin_vertices"])
+            total_protruding += int(r["protruding_vertices"])
+            severe_count += int(r["severe_poke_count"])
+            p_mm = float(r["max_poke_through_mm"])
+            if p_mm > max_poke_mm:
+                max_poke_mm = p_mm
+                worst_garment = r["worst_garment"]
+        pct = (100.0 * total_protruding / total_covered) if total_covered > 0 else 0.0
+        return {
+            "covered_skin_vertices": total_covered,
+            "protruding_vertices": total_protruding,
+            "protruding_pct": round(pct, 4),
+            "max_poke_through_mm": round(max_poke_mm, 3),
+            "severe_poke_count": severe_count,
+            "worst_garment": worst_garment,
+        }
+
+    # Initial per-garment measurement (avoids duplicate full+per-part clipping scans).
+    for g_idx, gpart in enumerate(garment_parts):
+        per_part_rep[g_idx] = _measure_geometric_cloth_clipping(body_skin, [gpart])
+
+    final_report: dict[str, Any] = _aggregate_reports()
+    for _pass in range(5):
+        if final_report["protruding_vertices"] == 0 and final_report["max_poke_through_mm"] <= 0.1:
+            break
+
+        any_changed_this_pass = False
+        for g_idx, gpart in enumerate(garment_parts):
+            if per_part_rep[g_idx]["protruding_vertices"] == 0:
                 continue
 
             gverts = list(gpart.mesh.vertices)
@@ -1586,13 +1624,14 @@ def _enforce_zero_poke_projection(
                 zb = int(math.floor((v[2] - gz_min) / dz_bin))
                 slice_g_idx.setdefault(zb, []).append(idx)
 
-            slice_ctrs: dict[int, tuple[float, float, float, float]] = {}
+            slice_ctrs: dict[int, tuple[float, float, float, float, float]] = {}
             for zb, idxs in slice_g_idx.items():
                 cx = sum(gverts[i][0] for i in idxs) / len(idxs)
                 cy = sum(gverts[i][1] for i in idxs) / len(idxs)
                 c_xmin = min(gverts[i][0] for i in idxs) - 0.03
                 c_xmax = max(gverts[i][0] for i in idxs) + 0.03
-                slice_ctrs[zb] = (cx, cy, c_xmin, c_xmax)
+                g_max_r = max(math.hypot(gverts[i][0] - cx, gverts[i][1] - cy) for i in idxs) if idxs else 0.0
+                slice_ctrs[zb] = (cx, cy, c_xmin, c_xmax, g_max_r)
 
             sorted_zbs = sorted(slice_ctrs.keys())
             if not sorted_zbs:
@@ -1605,21 +1644,18 @@ def _enforce_zero_poke_projection(
                     continue
                 zb = int(math.floor((sz - gz_min) / dz_bin))
                 zb_use = zb if zb in slice_ctrs else min(sorted_zbs, key=lambda k: abs(k - zb))
-                cx, cy, c_xmin, c_xmax = slice_ctrs[zb_use]
+                cx, cy, c_xmin, c_xmax, g_max_r = slice_ctrs[zb_use]
                 if not (c_xmin <= sx <= c_xmax):
                     continue
                 rx = sx - cx
                 ry = sy - cy
                 r_skin = math.hypot(rx, ry)
+                if r_skin > g_max_r + 0.062:
+                    continue
                 ang = math.atan2(ry, rx)
                 if ang < 0.0:
                     ang += two_pi
                 ab = int(ang / two_pi * n_ang) % n_ang
-                # Measure current garment radius in this slice & sector to ignore unconnected limbs (> 6cm away).
-                g_r_list = [math.hypot(gverts[i][0] - cx, gverts[i][1] - cy) for i in slice_g_idx[zb_use]]
-                g_max_r = max(g_r_list) if g_r_list else 0.0
-                if r_skin > g_max_r + 0.062:
-                    continue
                 for da in (-2, -1, 0, 1, 2):
                     key = (zb_use, (ab + da) % n_ang)
                     if r_skin + safety_margin_m > req_r_map.get(key, 0.0):
@@ -1627,7 +1663,7 @@ def _enforce_zero_poke_projection(
 
             changed = False
             for zb, idxs in slice_g_idx.items():
-                cx, cy, _, _ = slice_ctrs[zb]
+                cx, cy, _, _, _ = slice_ctrs[zb]
                 for idx in idxs:
                     vx, vy, vz = gverts[idx]
                     rx = vx - cx
@@ -1646,14 +1682,24 @@ def _enforce_zero_poke_projection(
                         changed = True
 
             if changed:
-                gpart.mesh = orient_outward(
-                    Mesh(vertices=gverts, triangles=list(gpart.mesh.triangles), kind=gpart.mesh.kind)
-                )
-                gpart.normals = compute_smooth_normals(gpart.mesh, crease_angle_deg=65.0)
-                if len(gpart.uvs) == len(gverts):
-                    gpart.tangents = compute_mikktspace_tangents(gpart.mesh, gpart.normals, gpart.uvs)
+                gpart.mesh = Mesh(vertices=gverts, triangles=list(gpart.mesh.triangles), kind=gpart.mesh.kind)
+                ever_changed.add(g_idx)
+                any_changed_this_pass = True
+                per_part_rep[g_idx] = _measure_geometric_cloth_clipping(body_skin, [gpart])
 
-    return _measure_geometric_cloth_clipping(body_skin, garment_parts)
+        final_report = _aggregate_reports()
+        if not any_changed_this_pass:
+            break
+
+    # Defer winding/normal/tangent rebuilds until final projected vertices settle.
+    for g_idx in ever_changed:
+        gpart = garment_parts[g_idx]
+        gpart.mesh = orient_outward(gpart.mesh)
+        gpart.normals = compute_smooth_normals(gpart.mesh, crease_angle_deg=65.0)
+        if len(gpart.uvs) == len(gpart.mesh.vertices):
+            gpart.tangents = compute_mikktspace_tangents(gpart.mesh, gpart.normals, gpart.uvs)
+
+    return final_report
 
 
 def _finalize_part(
@@ -2779,6 +2825,20 @@ def build_human_model(
             for k, v in shared_body.textures.items()
             if k.startswith(("skin_", "eye_", "hair_"))
         }
+        garment_parts, clip_report = drape_garment_xpbd(
+            body_skin,
+            skeleton,
+            metadata,
+            outfit_spec,
+            xpbd_iterations=xpbd_iterations,
+        )
+        materials, textures = _build_materials_and_textures(
+            dna,
+            outfit_spec,
+            texture_res=texture_res,
+            bake_textures=bake_textures,
+            shared_body_textures=shared_body_tex,
+        )
     else:
         face_params = {
             "jaw_width": dna.jaw_width,
@@ -2835,94 +2895,104 @@ def build_human_model(
             normals=skin_normals,
             tangents=skin_tangents,
         )
-        body_skin = skin_mesh_part(body_skin, skeleton)
-        body_skin.morph_targets = build_facs_52_blendshapes(
-            skin_mesh.vertices,
-            metadata["landmarks_z"],
-            metadata["anchors"],
-        )
 
-        eye_and_face_parts, updated_eye_meta = _build_eyes_brows_lashes_teeth(
-            dna, skin_mesh.vertices, metadata, skeleton
-        )
-        metadata["anchors"].update(updated_eye_meta)
-
-        _strand_hair = bool(groom_strands) and int(groom_strands) >= 200 \
-            and dna.hair_style != "bald_stubble"
-        hair_parts = _build_hair_parts(
-            dna, skin_mesh.vertices, metadata, skeleton,
-            undercoat=_strand_hair,
-        )
-        # Strand groom + eyelids replace brow/lash tubes (the tubes were
-        # the painted brow bar / black lash arch); scalp cap stays as a
-        # dark undercoat so strand gaps never show skin through hair.
-        eye_and_face_parts = [
-            part for part in eye_and_face_parts
-            if part.name not in ("eyebrow_l", "eyebrow_r",
-                                 "eyelash_l", "eyelash_r")
-        ]
-        groom = groom_parts(
-            metadata["anchors"], metadata["landmarks_z"],
-            seed=dna.seed + 7, hair_count=0,
-            brow_count_per_brow=min(350, max(80, int(groom_strands) // 4)),
-            upper_cover=0.18, lower_cover=0.08, tilt=0.7,
-            skin_verts=skin_mesh.vertices, eyelid_material="eyelid",
-            upper_lashes_per_eye=min(70, max(24, int(groom_strands) // 20)),
-            lower_lashes_per_eye=min(30, max(10, int(groom_strands) // 45)), params=dna, include_hair=False,
-        )
-        if _strand_hair:
-            _len_by_style = {"short_crop": 0.042, "slick_back": 0.055, "tight_coils": 0.035,
-                             "textured_bob": 0.11, "long_wavy": 0.20, "braids": 0.16,
-                             "ponytail": 0.09}
-            groom += strand_hair_parts(
-                metadata["anchors"], metadata["landmarks_z"],
-                count=int(groom_strands), seed=dna.seed + 310,
-                length_m=_len_by_style.get(dna.hair_style, 0.06) * (0.7 + 0.6 * dna.hair_length),
-                volume=dna.hair_volume, skin_verts=skin_mesh.vertices, params=dna,
+        def _task_skin_and_facs() -> tuple[list[tuple[int, int, int, int]], list[tuple[float, float, float, float]], dict[str, list[Vec]]]:
+            skinned = skin_mesh_part(body_skin, skeleton)
+            facs = build_facs_52_blendshapes(
+                skin_mesh.vertices,
+                metadata["landmarks_z"],
+                metadata["anchors"],
             )
-            # Strand hair is the visible volume; the thin dark cap stays
-            # underneath as root shadow (it no longer swallows strands).
-            for gp in groom:
-                if gp.name == "hair_strands":
-                    gp.name = "hair_volume"
-            groom += vellus_fringe_parts(
-                metadata["anchors"], metadata["landmarks_z"],
-                seed=dna.seed + 404, material="hair")
-        
-        _rename = {
-            "eyebrow_strands_l": "eyebrow_strands_l", "eyebrow_strands_r": "eyebrow_strands_r",
-            "eyelashes_upper_l": "eyelash_strands_l", "eyelashes_upper_r": "eyelash_strands_r",
-            "eyelashes_lower_l": "eyelash_lower_l", "eyelashes_lower_r": "eyelash_lower_r",
-        }
-        head_bone = skeleton.joint_index.get("head", 0)
-        for gp in groom:
-            gp.name = _rename.get(gp.name, gp.name)
-            n_v = len(gp.mesh.vertices)
-            if len(gp.tangents) != n_v:
-                gp.tangents = [(1.0, 0.0, 0.0, 1.0)] * n_v
-            gp.joints = [(head_bone, 0, 0, 0)] * n_v
-            gp.weights = [(1.0, 0.0, 0.0, 0.0)] * n_v
+            return skinned.joints, skinned.weights, facs
+
+        def _task_eyes_hair_groom() -> tuple[dict[str, Any], list[MeshPart], list[MeshPart], list[MeshPart]]:
+            local_meta = copy.deepcopy(metadata)
+            ef_parts, upd_eye_meta = _build_eyes_brows_lashes_teeth(
+                dna, skin_mesh.vertices, local_meta, skeleton
+            )
+            local_meta["anchors"].update(upd_eye_meta)
+            _strand_hair = bool(groom_strands) and int(groom_strands) >= 200 and dna.hair_style != "bald_stubble"
+            h_parts = _build_hair_parts(
+                dna, skin_mesh.vertices, local_meta, skeleton,
+                undercoat=_strand_hair,
+            )
+            ef_parts = [
+                part for part in ef_parts
+                if part.name not in ("eyebrow_l", "eyebrow_r", "eyelash_l", "eyelash_r")
+            ]
+            gr = groom_parts(
+                local_meta["anchors"], local_meta["landmarks_z"],
+                seed=dna.seed + 7, hair_count=0,
+                brow_count_per_brow=min(350, max(80, int(groom_strands) // 4)),
+                upper_cover=0.18, lower_cover=0.08, tilt=0.7,
+                skin_verts=skin_mesh.vertices, eyelid_material="eyelid",
+                upper_lashes_per_eye=min(70, max(24, int(groom_strands) // 20)),
+                lower_lashes_per_eye=min(30, max(10, int(groom_strands) // 45)), params=dna, include_hair=False,
+            )
+            if _strand_hair:
+                _len_by_style = {"short_crop": 0.042, "slick_back": 0.055, "tight_coils": 0.035,
+                                 "textured_bob": 0.11, "long_wavy": 0.20, "braids": 0.16,
+                                 "ponytail": 0.09}
+                gr += strand_hair_parts(
+                    local_meta["anchors"], local_meta["landmarks_z"],
+                    count=int(groom_strands), seed=dna.seed + 310,
+                    length_m=_len_by_style.get(dna.hair_style, 0.06) * (0.7 + 0.6 * dna.hair_length),
+                    volume=dna.hair_volume, skin_verts=skin_mesh.vertices, params=dna,
+                )
+                for gp in gr:
+                    if gp.name == "hair_strands":
+                        gp.name = "hair_volume"
+                gr += vellus_fringe_parts(
+                    local_meta["anchors"], local_meta["landmarks_z"],
+                    seed=dna.seed + 404, material="hair")
+
+            _rename = {
+                "eyebrow_strands_l": "eyebrow_strands_l", "eyebrow_strands_r": "eyebrow_strands_r",
+                "eyelashes_upper_l": "eyelash_strands_l", "eyelashes_upper_r": "eyelash_strands_r",
+                "eyelashes_lower_l": "eyelash_lower_l", "eyelashes_lower_r": "eyelash_lower_r",
+            }
+            head_bone = skeleton.joint_index.get("head", 0)
+            for gp in gr:
+                gp.name = _rename.get(gp.name, gp.name)
+                n_v = len(gp.mesh.vertices)
+                if len(gp.tangents) != n_v:
+                    gp.tangents = [(1.0, 0.0, 0.0, 1.0)] * n_v
+                gp.joints = [(head_bone, 0, 0, 0)] * n_v
+                gp.weights = [(1.0, 0.0, 0.0, 0.0)] * n_v
+            return upd_eye_meta, ef_parts, h_parts, gr
+
+        def _task_garment() -> tuple[list[MeshPart], dict[str, Any]]:
+            return drape_garment_xpbd(
+                body_skin,
+                skeleton,
+                metadata,
+                outfit_spec,
+                xpbd_iterations=xpbd_iterations,
+            )
+
+        def _task_textures() -> tuple[dict[str, PBRMaterial], dict[str, bytes]]:
+            return _build_materials_and_textures(
+                dna,
+                outfit_spec,
+                texture_res=texture_res,
+                bake_textures=bake_textures,
+                shared_body_textures=None,
+            )
+
+        bhm_res = _run_fork_tasks(
+            [_task_skin_and_facs, _task_eyes_hair_groom, _task_garment, _task_textures],
+            max_children=3,
+        )
+        body_skin.joints, body_skin.weights, body_skin.morph_targets = bhm_res[0]
+        updated_eye_meta, eye_and_face_parts, hair_parts, groom = bhm_res[1]
+        metadata["anchors"].update(updated_eye_meta)
+        garment_parts, clip_report = bhm_res[2]
+        materials, textures = bhm_res[3]
         body_parts = [body_skin, *eye_and_face_parts, *hair_parts, *groom]
         body_sha = _hash_body_geometry(body_skin)
-        shared_body_tex = None
-
-    garment_parts, clip_report = drape_garment_xpbd(
-        body_skin,
-        skeleton,
-        metadata,
-        outfit_spec,
-        xpbd_iterations=xpbd_iterations,
-    )
-    materials, textures = _build_materials_and_textures(
-        dna,
-        outfit_spec,
-        texture_res=texture_res,
-        bake_textures=bake_textures,
-        shared_body_textures=shared_body_tex,
-    )
 
     all_parts = [*body_parts, *garment_parts]
-    _bake_vertex_ao(all_parts, metadata)
+    _bake_vertex_ao(garment_parts if shared_body is not None else all_parts, metadata)
     composite = merge_parts(all_parts, kind="rattle-human")
 
     return HumanBuild(
@@ -3417,6 +3487,142 @@ def match_reference_images(
 # ---------------------------------------------------------------------------
 
 
+def _run_fork_tasks(tasks: list[Callable[[], Any]], *, max_children: int = 3) -> list[Any]:
+    """Execute independent callables across COW-forked POSIX workers (bucket 0 in parent).
+
+    Falls back seamlessly to sequential execution when fork is unavailable, inside a
+    multithreaded process, on single-core hosts, or if SF_NO_FORK=1 is set.
+    """
+    n = len(tasks)
+    if n <= 1:
+        return [fn() for fn in tasks]
+    if (
+        os.name != "posix"
+        or not hasattr(os, "fork")
+        or threading.active_count() != 1
+        or (os.cpu_count() or 1) < 2
+        or os.environ.get("SF_NO_FORK") == "1"
+    ):
+        return [fn() for fn in tasks]
+
+    n_workers = min(max_children + 1, os.cpu_count() or 1, n)
+    buckets: list[list[int]] = [[] for _ in range(n_workers)]
+    for idx in range(n):
+        buckets[idx % n_workers].append(idx)
+
+    children: list[tuple[int, int]] = []  # (pid, read_fd)
+    open_read_fds: list[int] = []
+    fallback_buckets: list[list[int]] = []
+
+    for w_idx in range(1, n_workers):
+        bucket = buckets[w_idx]
+        if not bucket:
+            continue
+        r_fd, w_fd = os.pipe()
+        try:
+            pid = os.fork()
+        except OSError:
+            os.close(r_fd)
+            os.close(w_fd)
+            fallback_buckets.append(bucket)
+            continue
+
+        if pid == 0:
+            # Child process: close inherited read fds and run assigned bucket.
+            for fd in open_read_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
+            try:
+                os.environ["SF_NO_FORK"] = "1"
+                out_pairs = [(i, tasks[i]()) for i in bucket]
+                payload = pickle.dumps(("ok", out_pairs), protocol=pickle.HIGHEST_PROTOCOL)
+            except BaseException:
+                payload = pickle.dumps(("err", traceback.format_exc()), protocol=pickle.HIGHEST_PROTOCOL)
+            try:
+                mv = memoryview(payload)
+                sent = 0
+                total = len(mv)
+                while sent < total:
+                    n_wr = os.write(w_fd, mv[sent:])
+                    if n_wr <= 0:
+                        break
+                    sent += n_wr
+            finally:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+                os._exit(0)
+        else:
+            os.close(w_fd)
+            children.append((pid, r_fd))
+            open_read_fds.append(r_fd)
+
+    results: list[Any] = [None] * n
+    parent_exc: BaseException | None = None
+    prev_no_fork = os.environ.get("SF_NO_FORK")
+    os.environ["SF_NO_FORK"] = "1"
+    try:
+        for i in buckets[0]:
+            results[i] = tasks[i]()
+        for fb in fallback_buckets:
+            for i in fb:
+                results[i] = tasks[i]()
+    except BaseException as exc:
+        parent_exc = exc
+    finally:
+        if prev_no_fork is None:
+            os.environ.pop("SF_NO_FORK", None)
+        else:
+            os.environ["SF_NO_FORK"] = prev_no_fork
+
+    # Drain all child pipes concurrently with select() so large payloads never block.
+    bufs: dict[int, bytearray] = {r_fd: bytearray() for _, r_fd in children}
+    active = list(bufs.keys())
+    while active:
+        readable, _, _ = select.select(active, [], [])
+        for fd in readable:
+            chunk = os.read(fd, 65536)
+            if chunk:
+                bufs[fd].extend(chunk)
+            else:
+                active.remove(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    child_err: str | None = None
+    for pid, r_fd in children:
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        raw = bytes(bufs[r_fd])
+        if not raw:
+            if child_err is None:
+                child_err = f"Forked worker {pid} exited without returning a payload"
+            continue
+        status, data = pickle.loads(raw)
+        if status == "ok":
+            for i, val in data:
+                results[i] = val
+        elif child_err is None:
+            child_err = str(data)
+
+    if parent_exc is not None:
+        raise parent_exc
+    if child_err is not None:
+        raise RuntimeError(f"Parallel human pack worker failed:\n{child_err}")
+    return results
+
+
 def _compute_portrait_rois(
     build: HumanBuild,
     cam: CameraSpec,
@@ -3492,6 +3698,8 @@ def _render_turnaround_sheet(
     out_path: Path,
     *,
     ortho_scale_mul: float = 1.0,
+    shadow_cache: dict[Any, Any] | None = None,
+    decoded_textures: dict[str, tuple[int, int, bytes]] | None = None,
 ) -> tuple[RenderOutput, bytearray]:
     """Render 4 aligned orthographic turnaround views (Front / 3/4 / Side / Back) into one sheet."""
     t0 = time.perf_counter()
@@ -3512,6 +3720,8 @@ def _render_turnaround_sheet(
             for c in cams
         ]
 
+    if shadow_cache is None:
+        shadow_cache = {}
     tiles: list[tuple[int, int, bytes]] = []
     masks: list[bytearray] = []
     for cam in cams:
@@ -3522,6 +3732,8 @@ def _render_turnaround_sheet(
             lights=lights,
             shadows=True,
             textures=build.textures,
+            shadow_cache=shadow_cache,
+            decoded_textures=decoded_textures,
         )
         tiles.append((tile_w, tile_h, rgba))
         masks.append(mask)
@@ -3563,6 +3775,7 @@ def _render_expressions_sheet(
     out_path: Path,
     *,
     count: int = 10,
+    decoded_textures: dict[str, tuple[int, int, bytes]] | None = None,
 ) -> RenderOutput:
     """Render 10 real 3D FACS-deformed portraits via ``apply_pose_dqs`` into a 5x2 grid."""
     t0 = time.perf_counter()
@@ -3616,6 +3829,7 @@ def _render_expressions_sheet(
             lights=lights,
             shadows=False,
             textures=build.textures,
+            decoded_textures=decoded_textures,
         )
         tiles.append((tile_w, tile_h, rgba))
 
@@ -3642,6 +3856,8 @@ def _render_outfits_sheet(
     outfit_builds: list[HumanBuild],
     lights: LightRig,
     out_path: Path,
+    *,
+    decoded_textures: dict[str, tuple[int, int, bytes]] | None = None,
 ) -> RenderOutput:
     """Render all draped outfits side-by-side into a 5x1 full-body wardrobe strip."""
     t0 = time.perf_counter()
@@ -3649,7 +3865,7 @@ def _render_outfits_sheet(
     height = outfit_builds[0].dna.height
     cam = make_turnaround_cameras(height, width=tile_w, height_px=tile_h)[0]
     tiles: list[tuple[int, int, bytes]] = []
-    for ob in outfit_builds:
+    for idx, ob in enumerate(outfit_builds):
         rgba, _, _ = render_parts_to_rgba(
             ob.parts,
             ob.materials,
@@ -3657,6 +3873,7 @@ def _render_outfits_sheet(
             lights=lights,
             shadows=False,
             textures=ob.textures,
+            decoded_textures=decoded_textures if idx == 0 else None,
         )
         tiles.append((tile_w, tile_h, rgba))
 
@@ -3792,111 +4009,126 @@ def build_photoreal_human_pack(
         bake_textures=True,
         groom_strands=groom_strands,
     )
-    # Roundtrip determinism check: reload dna.json and verify identical character_id + body geometry SHA
-    roundtrip_cage, rt_metadata = build_seamless_human_cage(
-        height=reloaded_dna.height,
-        build=reloaded_dna.build,
-        head_size=reloaded_dna.head_size,
-        shoulder_width=reloaded_dna.shoulder_width,
-        face_params={
-            "jaw_width": reloaded_dna.jaw_width,
-            "cheekbone_width": reloaded_dna.cheekbone_width,
-            "nose_length": reloaded_dna.nose_length,
-            "nose_width": reloaded_dna.nose_width,
-            "chin_protrusion": reloaded_dna.chin_protrusion,
-            "mouth_width": reloaded_dna.mouth_width,
-            "lip_fullness": 0.5 * (reloaded_dna.lip_fullness_upper + reloaded_dna.lip_fullness_lower),
-            "brow_ridge": reloaded_dna.brow_ridge,
-            "eye_depth": reloaded_dna.eye_depth,
-            "ear_size": reloaded_dna.ear_size,
-        },
-        age=reloaded_dna.age,
-    )
-    rt_poly = catmull_clark_subdivide(roundtrip_cage, levels=max(0, int(subdiv_level)), return_poly=True)
-    assert isinstance(rt_poly, PolyMesh)
-    rt_mesh, _ = poly_to_mesh(rt_poly, split_uv_seams=False)
-    rt_zmin = min(v[2] for v in rt_mesh.vertices)
-    if abs(rt_zmin) > 1e-9:
-        rt_mesh = translate_mesh(rt_mesh, 0.0, 0.0, -rt_zmin)
-    rt_mesh = orient_outward(rt_mesh)
-    rt_mesh = Mesh(vertices=_sculpt_face(rt_mesh.vertices, reloaded_dna, rt_metadata),
-                   triangles=rt_mesh.triangles, kind=rt_mesh.kind, dims=rt_mesh.dims)
-    rt_body_sha = _hash_body_geometry(MeshPart(name="body_skin", category="body", material="skin", mesh=rt_mesh))
+    # Roundtrip determinism check + remaining outfit variants run in parallel via COW fork.
+    def _roundtrip_body_sha_task() -> str:
+        roundtrip_cage, rt_metadata = build_seamless_human_cage(
+            height=reloaded_dna.height,
+            build=reloaded_dna.build,
+            head_size=reloaded_dna.head_size,
+            shoulder_width=reloaded_dna.shoulder_width,
+            face_params={
+                "jaw_width": reloaded_dna.jaw_width,
+                "cheekbone_width": reloaded_dna.cheekbone_width,
+                "nose_length": reloaded_dna.nose_length,
+                "nose_width": reloaded_dna.nose_width,
+                "chin_protrusion": reloaded_dna.chin_protrusion,
+                "mouth_width": reloaded_dna.mouth_width,
+                "lip_fullness": 0.5 * (reloaded_dna.lip_fullness_upper + reloaded_dna.lip_fullness_lower),
+                "brow_ridge": reloaded_dna.brow_ridge,
+                "eye_depth": reloaded_dna.eye_depth,
+                "ear_size": reloaded_dna.ear_size,
+            },
+            age=reloaded_dna.age,
+        )
+        rt_poly = catmull_clark_subdivide(roundtrip_cage, levels=max(0, int(subdiv_level)), return_poly=True)
+        assert isinstance(rt_poly, PolyMesh)
+        rt_mesh, _ = poly_to_mesh(rt_poly, split_uv_seams=False)
+        rt_zmin = min(v[2] for v in rt_mesh.vertices)
+        if abs(rt_zmin) > 1e-9:
+            rt_mesh = translate_mesh(rt_mesh, 0.0, 0.0, -rt_zmin)
+        rt_mesh = orient_outward(rt_mesh)
+        rt_mesh = Mesh(
+            vertices=_sculpt_face(rt_mesh.vertices, reloaded_dna, rt_metadata),
+            triangles=rt_mesh.triangles,
+            kind=rt_mesh.kind,
+            dims=rt_mesh.dims,
+        )
+        return _hash_body_geometry(MeshPart(name="body_skin", category="body", material="skin", mesh=rt_mesh))
+
+    def _make_outfit_task(spec: GarmentOutfitSpec) -> Callable[[], tuple[list[MeshPart], dict[str, Any], dict[str, PBRMaterial]]]:
+        def _run() -> tuple[list[MeshPart], dict[str, Any], dict[str, PBRMaterial]]:
+            g_parts, clip_rep = drape_garment_xpbd(
+                primary_build.body_parts[0],
+                primary_build.skeleton,
+                primary_build.metadata,
+                spec,
+                xpbd_iterations=24,
+            )
+            mats, _ = _build_materials_and_textures(
+                resolved_dna,
+                spec,
+                texture_res=texture_res,
+                bake_textures=False,
+                shared_body_textures=primary_build.textures,
+            )
+            _bake_vertex_ao(g_parts, primary_build.metadata)
+            return g_parts, clip_rep, mats
+        return _run
+
+    stage_a_tasks: list[Callable[[], Any]] = [_roundtrip_body_sha_task] + [
+        _make_outfit_task(spec) for spec in outfit_specs[1:]
+    ]
+    stage_a_results = _run_fork_tasks(stage_a_tasks, max_children=3)
+    rt_body_sha = str(stage_a_results[0])
     roundtrip_match = (
         reloaded_dna.character_id == resolved_dna.character_id
         and rt_body_sha == primary_build.body_geometry_sha256
     )
 
-    # Build remaining outfit variants reusing the exact immutable body geometry
     outfit_builds: list[HumanBuild] = [primary_build]
-    for spec in outfit_specs[1:]:
+    for spec, (g_parts, clip_rep, mats) in zip(outfit_specs[1:], stage_a_results[1:]):
+        all_p = [*primary_build.body_parts, *g_parts]
         outfit_builds.append(
-            build_human_model(
-                resolved_dna,
-                outfit=spec,
-                subdiv_level=subdiv_level,
-                texture_res=texture_res,
-                bake_textures=False,
-                shared_body=primary_build,
+            HumanBuild(
+                dna=resolved_dna,
+                character_id=resolved_dna.character_id,
+                body_geometry_sha256=primary_build.body_geometry_sha256,
+                outfit_id=spec.outfit_id,
+                outfit_spec=spec,
+                parts=all_p,
+                body_parts=primary_build.body_parts,
+                garment_parts=g_parts,
+                materials=mats,
+                textures=dict(primary_build.textures),
+                skeleton=primary_build.skeleton,
+                metadata=primary_build.metadata,
+                cloth_clipping_report=clip_rep,
+                composite=primary_build.composite,
             )
         )
     outfit_body_shas = {ob.outfit_id: ob.body_geometry_sha256 for ob in outfit_builds}
     timings["geometry_rig_cloth_s"] = round(time.perf_counter() - t0, 4)
 
-    # 3. Persist baked textures & 3D exports (GLB, OBJ+MTL, STL, 5 outfit GLBs)
-    t0 = time.perf_counter()
-    for tname, tbytes in sorted(primary_build.textures.items()):
-        (textures_dir / f"{tname}.png").write_bytes(tbytes)
-
-    glb_path = export_glb(
-        primary_build.parts,
-        primary_build.materials,
-        root / "character.glb",
-        skeleton=primary_build.skeleton,
-        textures=primary_build.textures,
-        extras={
-            "character_id": primary_build.character_id,
-            "body_geometry_sha256": primary_build.body_geometry_sha256,
-            "outfit_id": primary_build.outfit_id,
-        },
-    )
-    obj_path, mtl_path = export_obj_with_mtl(primary_build.parts, primary_build.materials, root / "character.obj")
-    stl_path = export_stl(primary_build.composite, root / "character.stl")
-
-    outfit_glb_paths: list[Path] = []
-    for idx, ob in enumerate(outfit_builds, start=1):
-        oglb = export_glb(
-            ob.parts,
-            ob.materials,
-            outfits_dir / f"outfit_{idx:02d}_{ob.outfit_id}.glb",
-            skeleton=ob.skeleton,
-            textures=primary_build.textures if idx == 1 else None,
-            extras={
-                "character_id": ob.character_id,
-                "body_geometry_sha256": ob.body_geometry_sha256,
-                "outfit_id": ob.outfit_id,
-            },
-        )
-        outfit_glb_paths.append(oglb)
-    timings["exports_s"] = round(time.perf_counter() - t0, 4)
-
-    # 4. Visual Proof Renders + Loop Forge Auto-Heal
-    t0 = time.perf_counter()
+    # 3 & 4. Calibrate lights, warm shared shadow map via hero portrait, then run
+    # 3D exports + viewer + static proof sheets in parallel via COW fork.
+    t_stage_b = time.perf_counter()
     anc = primary_build.metadata["anchors"]
     head_center = anc["head_center"]
     head_radius = float(anc["head_radius"])
 
-    # Calibrate studio exposure to skin reflectance so fair/light skin under bright
-    # butterfly/daylight lighting stays in the ACES Filmic linear midtone sweet spot
-    # instead of desaturating into the highlight shoulder.
+    # Calibrate studio exposure & contrast to skin reflectance so fair/light skin stays
+    # out of the ACES highlight shoulder and deep skin tones get crisp studio key/rim separation.
     sr, sg, sb = hex_to_srgb(resolved_dna.skin_hex)
     skin_luma_01 = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
     init_ev = 0.0
+    init_key = 3.2
+    init_fill = 0.95
+    init_rim = 1.9
     if resolved_dna.lighting_preset in ("butterfly", "daylight") and skin_luma_01 > 0.58:
         init_ev = -0.45
     elif skin_luma_01 > 0.72:
         init_ev = -0.35
-    lights = LightRig(preset=resolved_dna.lighting_preset, hdri_exposure_ev=init_ev)
+    elif skin_luma_01 < 0.40 and resolved_dna.lighting_preset != "daylight":
+        init_key = 5.1
+        init_fill = 0.62
+        init_rim = 2.9
+    lights = LightRig(
+        preset=resolved_dna.lighting_preset,
+        hdri_exposure_ev=init_ev,
+        key_intensity=init_key,
+        fill_intensity=init_fill,
+        rim_intensity=init_rim,
+    )
     portrait_cam = make_portrait_camera(
         head_center,
         head_radius,
@@ -3919,23 +4151,23 @@ def build_photoreal_human_pack(
     eye_closeup_path = renders_dir / "eye_skin_closeup.png"
     expr_sheet_path = renders_dir / "expressions_10x.png"
     outfits_sheet_path = renders_dir / "outfits_5x.png"
+    viewer_path = root / "viewer.html"
 
-    # Render static auxiliary sheets once
-    eye_out = render_parts_to_png(
+    # Decode primary PNG textures once and precompute shared key shadow map before forking.
+    decoded_primary_tex: dict[str, tuple[int, int, bytes]] = {}
+    for tname, tbytes in primary_build.textures.items():
+        if isinstance(tbytes, (bytes, bytearray)) and len(tbytes) > 8:
+            try:
+                decoded_primary_tex[tname] = decode_png_rgba(bytes(tbytes))
+            except ValueError:
+                continue
+    shared_shadow_cache: dict[Any, Any] = precompute_shadow_map(
         primary_build.parts,
         primary_build.materials,
-        eye_cam,
-        eye_closeup_path,
-        lights=lights,
-        shadows=True,
-        textures=primary_build.textures,
+        lights,
+        size=192,
     )
-    expr_out = _render_expressions_sheet(
-        primary_build, lights, expr_sheet_path, count=max(10, int(expressions))
-    )
-    outfits_out = _render_outfits_sheet(outfit_builds, lights, outfits_sheet_path)
 
-    # Build offline zero-CDN interactive WebGL2 viewer
     viewer_outfits = [spec.to_viewer_dict() for spec in outfit_specs]
     viewer_exprs = [
         {
@@ -3951,53 +4183,301 @@ def build_photoreal_human_pack(
         for ename in EXPRESSION_PRESETS
     ]
 
-    heal_history: list[dict[str, Any]] = []
-    ortho_scale_mul = 1.0
-    max_heal_iters = 2 if auto_heal else 0
-    quality_report: dict[str, Any] = {}
-    hero_out: RenderOutput | None = None
-    turnaround_out: RenderOutput | None = None
-    viewer_html = ""
-
-    for attempt in range(max_heal_iters + 1):
-        hero_rgba, hero_mask, hero_stats = render_parts_to_rgba(
+    def _hero_and_viewer_task() -> tuple[RenderOutput, bytes, str]:
+        h_rgba, h_mask, h_stats = render_parts_to_rgba(
             primary_build.parts,
             primary_build.materials,
             portrait_cam,
             lights=lights,
             shadows=True,
             textures=primary_build.textures,
+            shadow_cache=shared_shadow_cache,
+            decoded_textures=decoded_primary_tex,
         )
-        hero_png_bytes = encode_png_rgba(portrait_cam.width, portrait_cam.height, hero_rgba)
-        hero_path.write_bytes(hero_png_bytes)
-        hero_out = RenderOutput(
+        h_png = encode_png_rgba(portrait_cam.width, portrait_cam.height, h_rgba)
+        hero_path.write_bytes(h_png)
+        h_out = RenderOutput(
             camera=portrait_cam.name,
             backend="tier0-stdlib-pbr",
             png_path=hero_path,
-            png_sha256=sha256_bytes(hero_png_bytes),
+            png_sha256=sha256_bytes(h_png),
             width=portrait_cam.width,
             height=portrait_cam.height,
-            render_seconds=float(hero_stats["render_seconds"]),
-            metadata=hero_stats,
+            render_seconds=float(h_stats["render_seconds"]),
+            metadata=h_stats,
         )
-
-        if attempt == 0 or abs(ortho_scale_mul - 1.0) > 1e-4:
-            turnaround_out, turnaround_mask = _render_turnaround_sheet(
-                primary_build, lights, turnaround_path, ortho_scale_mul=ortho_scale_mul
-            )
-
-        eye_boxes, skin_roi = _compute_portrait_rois(primary_build, portrait_cam, lights.preset)
-
-        viewer_html = build_webgl2_pbr_viewer(
+        v_html = build_webgl2_pbr_viewer(
             primary_build.parts,
             primary_build.materials,
             outfits=viewer_outfits,
             expressions=viewer_exprs,
             character_name=resolved_dna.name,
-            glb_filename=glb_path.name,
+            glb_filename="character.glb",
         )
-        viewer_path = root / "viewer.html"
-        viewer_path.write_text(viewer_html, encoding="utf-8")
+        viewer_path.write_text(v_html, encoding="utf-8")
+        return h_out, bytes(h_mask), v_html
+
+    turn_tile_w, turn_tile_h = 136, 264
+    turn_cams = make_turnaround_cameras(primary_build.dna.height, width=turn_tile_w, height_px=turn_tile_h)
+    expr_names = list(EXPRESSION_PRESETS.keys())[: max(1, max(10, int(expressions)))]
+    expr_tile_w, expr_tile_h = 112, 112
+    expr_cam = make_portrait_camera(
+        anc["head_center"],
+        float(anc["head_radius"]),
+        focal_mm=primary_build.dna.camera_focal_mm,
+        width=expr_tile_w,
+        height=expr_tile_h,
+        name="expr_tile",
+    )
+    expr_portrait_parts = [
+        p
+        for p in primary_build.parts
+        if p.name in {
+            "body_skin",
+            "eye_sclera_l",
+            "eye_sclera_r",
+            "eye_iris_l",
+            "eye_iris_r",
+            "eye_cornea_l",
+            "eye_cornea_r",
+            "eyebrow_l",
+            "eyebrow_r",
+            "eyelash_l",
+            "eyelash_r",
+            "teeth_upper",
+            "teeth_lower",
+            "hair_volume",
+            "hair_lock_l",
+            "hair_lock_r",
+            "hair_ponytail",
+            "facial_hair_beard",
+            "facial_hair_mustache",
+            "garment_collar",
+            "garment_top",
+        }
+    ]
+    expr_mid = (len(expr_names) + 1) // 2
+
+    def _turn_slice_task(cam_slice: list[CameraSpec]) -> list[tuple[bytes, bytes]]:
+        out_list: list[tuple[bytes, bytes]] = []
+        for c in cam_slice:
+            rgba, mask, _ = render_parts_to_rgba(
+                primary_build.parts,
+                primary_build.materials,
+                c,
+                lights=lights,
+                shadows=True,
+                textures=primary_build.textures,
+                shadow_cache=shared_shadow_cache,
+                decoded_textures=decoded_primary_tex,
+            )
+            out_list.append((rgba, bytes(mask)))
+        return out_list
+
+    def _expr_slice_task(name_slice: list[str]) -> list[bytes]:
+        out_list: list[bytes] = []
+        for ename in name_slice:
+            pose = PoseSpec(name=ename, facs_weights=dict(EXPRESSION_PRESETS[ename]))
+            posed = apply_pose_dqs(expr_portrait_parts, primary_build.skeleton, pose, ground_z=0.0)
+            rgba, _, _ = render_parts_to_rgba(
+                posed,
+                primary_build.materials,
+                expr_cam,
+                lights=lights,
+                shadows=False,
+                textures=primary_build.textures,
+                decoded_textures=decoded_primary_tex,
+            )
+            out_list.append(rgba)
+        return out_list
+
+    def _eye_closeup_task() -> RenderOutput:
+        return render_parts_to_png(
+            primary_build.parts,
+            primary_build.materials,
+            eye_cam,
+            eye_closeup_path,
+            lights=lights,
+            shadows=True,
+            textures=primary_build.textures,
+            shadow_cache=shared_shadow_cache,
+            decoded_textures=decoded_primary_tex,
+        )
+
+    def _outfits_sheet_only_task() -> RenderOutput:
+        return _render_outfits_sheet(
+            outfit_builds,
+            lights,
+            outfits_sheet_path,
+            decoded_textures=decoded_primary_tex,
+        )
+
+    def _exports_only_task() -> tuple[Path, Path, Path, Path, list[Path], float]:
+        t_exp = time.perf_counter()
+        for tname, tbytes in sorted(primary_build.textures.items()):
+            (textures_dir / f"{tname}.png").write_bytes(tbytes)
+        glb_part_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        g_path = export_glb(
+            primary_build.parts,
+            primary_build.materials,
+            root / "character.glb",
+            skeleton=primary_build.skeleton,
+            textures=primary_build.textures,
+            extras={
+                "character_id": primary_build.character_id,
+                "body_geometry_sha256": primary_build.body_geometry_sha256,
+                "outfit_id": primary_build.outfit_id,
+            },
+            part_pack_cache=glb_part_cache,
+        )
+        o_path, m_path = export_obj_with_mtl(primary_build.parts, primary_build.materials, root / "character.obj")
+        s_path = export_stl(primary_build.composite, root / "character.stl")
+        o_glbs: list[Path] = []
+        for idx, ob in enumerate(outfit_builds, start=1):
+            out_path = outfits_dir / f"outfit_{idx:02d}_{ob.outfit_id}.glb"
+            if idx == 1 and ob is primary_build:
+                out_path.write_bytes(g_path.read_bytes())
+                oglb = out_path
+            else:
+                oglb = export_glb(
+                    ob.parts,
+                    ob.materials,
+                    out_path,
+                    skeleton=ob.skeleton,
+                    textures=None,
+                    extras={
+                        "character_id": ob.character_id,
+                        "body_geometry_sha256": ob.body_geometry_sha256,
+                        "outfit_id": ob.outfit_id,
+                    },
+                    part_pack_cache=glb_part_cache,
+                )
+            o_glbs.append(oglb)
+        exp_elapsed = round(time.perf_counter() - t_exp, 4)
+        return g_path, o_path, m_path, s_path, o_glbs, exp_elapsed
+
+    t_turn_start = time.perf_counter()
+    # Balanced 4-worker LPT schedule (8 tasks, idx % 4):
+    #   W0: hero+viewer + turn[3]               (~6.4s)
+    #   W1: eye_closeup + expr[0:5]             (~6.3s)
+    #   W2: outfits_5x + (expr[5:10] + turn[2]) (~6.5s)
+    #   W3: exports + turn[0:2]                 (~6.1s)
+    def _expr_second_and_turn2_task() -> tuple[list[bytes], list[tuple[bytes, bytes]]]:
+        return _expr_slice_task(expr_names[expr_mid:]), _turn_slice_task(turn_cams[2:3])
+
+    stage_b_results = _run_fork_tasks(
+        [
+            _hero_and_viewer_task,
+            _eye_closeup_task,
+            _outfits_sheet_only_task,
+            _exports_only_task,
+            lambda: _turn_slice_task(turn_cams[3:4]),
+            lambda: _expr_slice_task(expr_names[:expr_mid]),
+            _expr_second_and_turn2_task,
+            lambda: _turn_slice_task(turn_cams[0:2]),
+        ],
+        max_children=3,
+    )
+    hero_out_init, hero_mask_bytes, viewer_html = stage_b_results[0]
+    hero_out: RenderOutput | None = hero_out_init
+    hero_mask = bytearray(hero_mask_bytes)
+    expr_second_rgbas, turn2_pairs = stage_b_results[6]
+
+    # Compose turnaround sheet identically to _render_turnaround_sheet.
+    turn_pairs = [*stage_b_results[7], *turn2_pairs, *stage_b_results[4]]
+    turn_tiles = [(turn_tile_w, turn_tile_h, rgba) for rgba, _ in turn_pairs]
+    turn_masks = [m for _, m in turn_pairs]
+    pad = 4
+    sw_t, sh_t, sheet_rgba_t = compose_image_grid(turn_tiles, cols=4, rows=1, pad=pad)
+    turnaround_mask = bytearray(sw_t * sh_t)
+    for idx_m, m_bytes in enumerate(turn_masks):
+        ox = pad + idx_m * (turn_tile_w + pad)
+        oy = pad
+        for ty in range(turn_tile_h):
+            dst = (oy + ty) * sw_t + ox
+            src = ty * turn_tile_w
+            turnaround_mask[dst : dst + turn_tile_w] = m_bytes[src : src + turn_tile_w]
+    turn_png = encode_png_rgba(sw_t, sh_t, sheet_rgba_t)
+    turnaround_path.parent.mkdir(parents=True, exist_ok=True)
+    turnaround_path.write_bytes(turn_png)
+    turnaround_out: RenderOutput | None = RenderOutput(
+        camera="turnaround_sheet",
+        backend="tier0-stdlib-pbr",
+        png_path=turnaround_path,
+        png_sha256=sha256_bytes(turn_png),
+        width=sw_t,
+        height=sh_t,
+        render_seconds=round(time.perf_counter() - t_turn_start, 4),
+        metadata={"views": [c.name for c in turn_cams]},
+    )
+
+    # Compose expressions sheet identically to _render_expressions_sheet.
+    expr_rgbas = [*stage_b_results[5], *expr_second_rgbas]
+    expr_tiles = [(expr_tile_w, expr_tile_h, rgba) for rgba in expr_rgbas]
+    e_cols = min(5, len(expr_tiles))
+    e_rows = (len(expr_tiles) + e_cols - 1) // e_cols
+    sw_e, sh_e, sheet_rgba_e = compose_image_grid(expr_tiles, cols=e_cols, rows=e_rows, pad=4)
+    expr_png = encode_png_rgba(sw_e, sh_e, sheet_rgba_e)
+    expr_sheet_path.parent.mkdir(parents=True, exist_ok=True)
+    expr_sheet_path.write_bytes(expr_png)
+    expr_out = RenderOutput(
+        camera="expressions_10x",
+        backend="tier0-stdlib-pbr",
+        png_path=expr_sheet_path,
+        png_sha256=sha256_bytes(expr_png),
+        width=sw_e,
+        height=sh_e,
+        render_seconds=round(time.perf_counter() - t_turn_start, 4),
+        metadata={"expressions": expr_names},
+    )
+
+    eye_out = stage_b_results[1]
+    outfits_out = stage_b_results[2]
+    glb_path, obj_path, mtl_path, stl_path, outfit_glb_paths, exports_elapsed = stage_b_results[3]
+    timings["exports_s"] = exports_elapsed
+
+    heal_history: list[dict[str, Any]] = []
+    ortho_scale_mul = 1.0
+    max_heal_iters = 2 if auto_heal else 0
+    quality_report: dict[str, Any] = {}
+    t0 = t_stage_b
+
+    for attempt in range(max_heal_iters + 1):
+        if attempt > 0:
+            hero_rgba, hero_mask, hero_stats = render_parts_to_rgba(
+                primary_build.parts,
+                primary_build.materials,
+                portrait_cam,
+                lights=lights,
+                shadows=True,
+                textures=primary_build.textures,
+                shadow_cache=shared_shadow_cache,
+                decoded_textures=decoded_primary_tex,
+            )
+            hero_png_bytes = encode_png_rgba(portrait_cam.width, portrait_cam.height, hero_rgba)
+            hero_path.write_bytes(hero_png_bytes)
+            hero_out = RenderOutput(
+                camera=portrait_cam.name,
+                backend="tier0-stdlib-pbr",
+                png_path=hero_path,
+                png_sha256=sha256_bytes(hero_png_bytes),
+                width=portrait_cam.width,
+                height=portrait_cam.height,
+                render_seconds=float(hero_stats["render_seconds"]),
+                metadata=hero_stats,
+            )
+
+            if abs(ortho_scale_mul - 1.0) > 1e-4:
+                turnaround_out, turnaround_mask = _render_turnaround_sheet(
+                    primary_build,
+                    lights,
+                    turnaround_path,
+                    ortho_scale_mul=ortho_scale_mul,
+                    shadow_cache=shared_shadow_cache,
+                    decoded_textures=decoded_primary_tex,
+                )
+
+        eye_boxes, skin_roi = _compute_portrait_rois(primary_build, portrait_cam, lights.preset)
 
         quality_report = evaluate_human_pack_gates(
             parts=primary_build.parts,
@@ -4132,6 +4612,7 @@ def build_photoreal_human_pack(
                 if part.category == "eye_cornea":
                     part.mesh = translate_mesh(part.mesh, 0.0, -0.0018, 0.0)
                     part.normals = compute_smooth_normals(part.mesh, crease_angle_deg=65.0)
+                    viewer_dirty = True
             actions.append("boost_cornea_catchlight")
 
         heal_history.append({

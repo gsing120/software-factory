@@ -650,6 +650,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         cfg.budget.max_total_tokens = args.max_tokens
     if args.max_parallel is not None:
         cfg.budget.max_parallel = args.max_parallel
+    if getattr(args, "transactional", False):
+        cfg.transactional_dark = True
     cfg.validate()
 
     ledger = FactoryLedger(repo / ".factory")
@@ -679,6 +681,114 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0 if final.status == "completed" else 1
 
 
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    from .evolution import (
+        calibrate_gate_profile,
+        evaluate_calibrated_gate,
+        load_calibration_profile,
+        save_calibration_profile,
+    )
+
+    repo = Path(args.repo).resolve()
+    if args.cal_cmd == "fit":
+        raw_parts = [p.strip() for p in str(args.scores).replace(";", ",").split(",") if p.strip()]
+        scores = [float(p) for p in raw_parts]
+        profile = calibrate_gate_profile(
+            args.gate,
+            scores,
+            alpha=float(args.alpha),
+            higher_is_better=bool(args.higher_is_better),
+        )
+        saved = save_calibration_profile(repo, profile)
+        out = {"saved": str(saved), "profile": profile}
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            cal = profile["calibration"]
+            print(
+                f"Calibrated gate '{args.gate}' (n={cal['n_calibration']}, alpha={cal['alpha']}, "
+                f"threshold={cal['threshold']}, inf={cal['threshold_is_inf']}) -> {saved}"
+            )
+        return 0
+
+    if args.cal_cmd == "check":
+        profile = load_calibration_profile(repo, args.gate)
+        receipt, gate_res = evaluate_calibrated_gate(
+            float(args.score),
+            profile,
+            reject_trivial=bool(args.reject_trivial),
+        )
+        out = {"passed": gate_res.passed, "gate": gate_res.to_dict(), "receipt": receipt}
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(gate_res.output_tail)
+            print(f"  receipt_sha256={receipt['receipt_sha256']}")
+        return 0 if gate_res.passed else 1
+    return 2
+
+
+def _cmd_evolve(args: argparse.Namespace) -> int:
+    from .evolution import demo_evolution
+
+    res = demo_evolution()
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        pl = res["pareto_loop"]
+        conf = res["conformal"]
+        print(
+            f"Rattle Evolution demo: verdict={res['verdict']} | "
+            f"conformal=({conf['accept_decision']}/{conf['reject_decision']}) | "
+            f"pareto_done={pl['done']} iters={pl['iterations_used']} "
+            f"frontier={pl['pareto']['frontier_ids']} dominated={pl['pareto']['dominated_ids']}"
+        )
+    return 0 if res["verdict"] == "win" else 1
+
+
+def _cmd_simulate(args: argparse.Namespace) -> int:
+    from .planner_sim import format_simulation_report, simulate_dag
+
+    repo = Path(args.repo).resolve()
+    cfg = FactoryConfig.load(repo_root=repo)
+    if args.mode:
+        cfg.mode = args.mode
+    if args.max_parallel is not None:
+        cfg.budget.max_parallel = args.max_parallel
+    if args.max_tokens is not None:
+        cfg.budget.max_total_tokens = args.max_tokens
+    if args.max_cost is not None:
+        cfg.budget.max_cost_usd = args.max_cost
+    if getattr(args, "transactional", False):
+        cfg.transactional_dark = True
+    cfg.validate()
+
+    orders: list[WorkOrder]
+    if args.orders:
+        raw = json.loads(Path(args.orders).resolve().read_text(encoding="utf-8"))
+        items = raw["orders"] if isinstance(raw, dict) else raw
+        orders = [WorkOrder.from_dict(x) for x in items]
+    elif args.spec:
+        spec_path = Path(args.spec).resolve()
+        if not spec_path.is_file():
+            print(f"error: spec file not found: {spec_path}", file=sys.stderr)
+            return 1
+        orders = parse_markdown_spec(spec_path.read_text(encoding="utf-8"))
+    else:
+        state = FactoryLedger(repo / ".factory").load_state()
+        if state is None:
+            print("error: provide --spec, --orders, or run `sf plan` first", file=sys.stderr)
+            return 1
+        orders = state.orders
+
+    sim = simulate_dag(orders, cfg)
+    if args.json:
+        print(json.dumps(sim, indent=2))
+    else:
+        print(format_simulation_report(sim))
+    return 0 if sim["budget_verdict"] != "exceeds_budget" else 2
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     ledger = FactoryLedger(repo / ".factory")
@@ -705,21 +815,75 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_receipt(args: argparse.Namespace) -> int:
+    from .attestation import verify_any_receipt_file
+
     key = args.key if args.key is not None else os.environ.get("SF_RECEIPT_KEY", "")
-    ok, errors = verify_receipt_file(
+    repo_arg = getattr(args, "repo", "") or ""
+    workdir_arg = getattr(args, "workdir", "") or ""
+    res = verify_any_receipt_file(
         Path(args.receipt),
         signing_key=key,
+        repo_root=Path(repo_arg).resolve() if repo_arg else None,
         verify_proofs=bool(getattr(args, "verify_proofs", False)),
+        verify_orders=bool(getattr(args, "verify_orders", False)),
+        workdir=Path(workdir_arg).resolve() if workdir_arg else None,
     )
+    ok = bool(res["valid"])
+    errors = list(res.get("errors") or [])
+    kind = str(res.get("kind") or "unknown")
     if args.json:
-        print(json.dumps({"valid": ok, "errors": errors}, indent=2))
+        print(json.dumps(res, indent=2))
     else:
         if ok:
-            print(f"VALID: {args.receipt}")
+            inner = f" -> {res['inner_kind']}" if res.get("inner_kind") else ""
+            print(f"VALID ({kind}{inner}): {args.receipt}")
         else:
-            print(f"INVALID: {args.receipt}")
+            print(f"INVALID ({kind}): {args.receipt}")
             for err in errors:
                 print(f"  - {err}")
+    return 0 if ok else 1
+
+
+def _cmd_attest(args: argparse.Namespace) -> int:
+    from .attestation import attest_receipt_file
+
+    key = args.key if args.key is not None else os.environ.get("SF_RECEIPT_KEY", "")
+    if not key:
+        print("error: DSSE attestation requires --key or SF_RECEIPT_KEY", file=sys.stderr)
+        return 2
+    src = Path(args.receipt).resolve()
+    out = Path(args.out).resolve() if args.out else src.with_suffix(".dsse.json")
+    try:
+        env = attest_receipt_file(src, out, signing_key=key, keyid=args.keyid)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"out": str(out), "payloadType": env["payloadType"], "signatures": env["signatures"]}, indent=2))
+    else:
+        print(f"Attested {src.name} -> {out} ({env['payloadType']})")
+    return 0
+
+
+def _cmd_verify_chain(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).resolve()
+    ledger = FactoryLedger(repo / ".factory")
+    ok, errors, head = ledger.verify_event_chain()
+    events = ledger.load_events()
+    payload = {
+        "valid": ok,
+        "repo": str(repo),
+        "events": len(events),
+        "chain_head": head,
+        "errors": errors,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        status = "VALID" if ok else "INVALID"
+        print(f"{status} event chain ({len(events)} event(s), head={head[:16]}...)")
+        for err in errors:
+            print(f"  - {err}")
     return 0 if ok else 1
 
 
@@ -887,6 +1051,26 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     finally:
         if temp_ctx is not None:
             temp_ctx.cleanup()
+
+
+def _cmd_showfloor(args: argparse.Namespace) -> int:
+    """Record a fresh demo run and write the 3D replay page."""
+    from .showfloor import build_showfloor
+    with tempfile.TemporaryDirectory(prefix="sf-showfloor-") as tmp:
+        result = build_showfloor(Path(args.out), Path(tmp) / "run", steps=args.steps)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Wrote {result['page']} ({result['bytes']} bytes) from run {result['run_id']}")
+        print(f"  gear train {result['train']['verdict']}, receipt {result['train_sha256']}")
+        for order, digest in result["receipts"].items():
+            print(f"  {order} receipt {digest}")
+    return 0
+
+
+def _cmd_oneshot(args: argparse.Namespace) -> int:
+    from .oneshot import main as oneshot_main
+    return oneshot_main(args.oneshot_args)
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
@@ -2526,19 +2710,71 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--orders", default="", help="Optional JSON file with pre-built work orders")
     p_run.add_argument("--max-tokens", type=int, default=None)
     p_run.add_argument("--max-parallel", type=int, default=None)
+    p_run.add_argument("--transactional", action="store_true", help="Stage dark-mode merges on an isolated branch and promote atomically only on full DAG success")
     p_run.set_defaults(func=_cmd_run)
+
+    p_sim = sub.add_parser("simulate", help="Pre-flight DAG wave, critical-path, routing, and budget simulator (zero tokens)")
+    p_sim.add_argument("--repo", default=".")
+    p_sim.add_argument("--spec", default="", help="Markdown spec file to parse offline and simulate")
+    p_sim.add_argument("--orders", default="", help="JSON file of work orders to simulate")
+    p_sim.add_argument("--mode", choices=["light", "dark"], default="")
+    p_sim.add_argument("--max-parallel", type=int, default=None)
+    p_sim.add_argument("--max-tokens", type=int, default=None)
+    p_sim.add_argument("--max-cost", type=float, default=None)
+    p_sim.add_argument("--transactional", action="store_true")
+    p_sim.add_argument("--json", action="store_true")
+    p_sim.set_defaults(func=_cmd_simulate)
+
+    p_cal = sub.add_parser("calibrate", help="Split-conformal finite-sample calibration for checker gates")
+    cal_sub = p_cal.add_subparsers(dest="cal_cmd", required=True)
+    pc_fit = cal_sub.add_parser("fit", help="Calibrate a gate threshold from held-out scores")
+    pc_fit.add_argument("gate", help="Gate name")
+    pc_fit.add_argument("--scores", required=True, help="Comma-separated held-out calibration scores")
+    pc_fit.add_argument("--alpha", type=float, default=0.1, help="Tolerated miscoverage level in (0, 1)")
+    pc_fit.add_argument("--higher-is-better", action="store_true", help="Treat higher scores as better (e.g. 0-100 quality scores)")
+    pc_fit.add_argument("--repo", default=".")
+    pc_fit.add_argument("--json", action="store_true")
+    pc_chk = cal_sub.add_parser("check", help="Evaluate one score against a saved conformal calibration profile")
+    pc_chk.add_argument("gate", help="Gate name")
+    pc_chk.add_argument("--score", type=float, required=True)
+    pc_chk.add_argument("--reject-trivial", action="store_true", help="Fail closed when calibration data was too small for alpha")
+    pc_chk.add_argument("--repo", default=".")
+    pc_chk.add_argument("--json", action="store_true")
+    p_cal.set_defaults(func=_cmd_calibrate)
+
+    p_evo = sub.add_parser("evolve", help="GEPA Pareto maker-checker evolution & conformal calibration demos")
+    evo_sub = p_evo.add_subparsers(dest="evo_cmd", required=True)
+    pe_demo = evo_sub.add_parser("demo", help="Run zero-token conformal + GEPA Pareto loop proof")
+    pe_demo.add_argument("--json", action="store_true")
+    p_evo.set_defaults(func=_cmd_evolve)
 
     p_status = sub.add_parser("status", help="Show DAG status, routing trace, and token usage")
     p_status.add_argument("--repo", default=".")
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=_cmd_status)
 
-    p_ver = sub.add_parser("verify-receipt", help="Verify a signed receipt offline")
+    p_ver = sub.add_parser("verify-receipt", help="Verify any factory receipt, run manifest, or DSSE attestation offline")
     p_ver.add_argument("receipt")
     p_ver.add_argument("--key", default=None)
+    p_ver.add_argument("--repo", default="", help="Optional repo root when verifying a run manifest's orders and event chain")
+    p_ver.add_argument("--workdir", default="", help="Optional workdir when verifying a Rattle Oneshot receipt")
     p_ver.add_argument("--verify-proofs", action="store_true", help="Also verify SHA-256 and integrity of every proof artifact")
+    p_ver.add_argument("--verify-orders", action="store_true", help="For run manifests, also verify every order receipt and event chain on disk")
     p_ver.add_argument("--json", action="store_true")
     p_ver.set_defaults(func=_cmd_verify_receipt)
+
+    p_att = sub.add_parser("attest", help="Wrap any JSON receipt in a signed DSSE PAE attestation envelope")
+    p_att.add_argument("receipt")
+    p_att.add_argument("--out", default="", help="Output path (defaults to <receipt>.dsse.json)")
+    p_att.add_argument("--key", default=None, help="HMAC signing key (defaults to SF_RECEIPT_KEY)")
+    p_att.add_argument("--keyid", default="software-factory")
+    p_att.add_argument("--json", action="store_true")
+    p_att.set_defaults(func=_cmd_attest)
+
+    p_vchain = sub.add_parser("verify-chain", help="Verify the cryptographic SHA-256 hash chain of .factory/events.jsonl")
+    p_vchain.add_argument("--repo", default=".")
+    p_vchain.add_argument("--json", action="store_true")
+    p_vchain.set_defaults(func=_cmd_verify_chain)
 
     p_rules = sub.add_parser("rules", help="Deterministic ban guard rules and monotonic ratchets (.factory/rules.toml)")
     rules_sub = p_rules.add_subparsers(dest="rules_cmd", required=True)
@@ -3130,6 +3366,16 @@ def build_parser() -> argparse.ArgumentParser:
             pl = lane_sub.add_parser(name, help=f"{lane} {name}")
             pl.add_argument("--json", action="store_true")
         p_lane.set_defaults(func=_cmd_delusional_lane, lane=lane)
+
+    p_show = sub.add_parser("showfloor", help="Replay a fresh demo run as an offline 3D page driven by a verified gear train")
+    p_show.add_argument("--out", default="docs/examples/showfloor.html")
+    p_show.add_argument("--steps", type=int, default=8, help="Positions to measure across one tooth pitch")
+    p_show.add_argument("--json", action="store_true")
+    p_show.set_defaults(func=_cmd_showfloor)
+
+    p_oneshot = sub.add_parser("oneshot", help="Rattle Oneshot: problem to verified result, parallel and cached, with a receipt")
+    p_oneshot.add_argument("oneshot_args", nargs=argparse.REMAINDER, help="plan | run | verify-receipt | templates")
+    p_oneshot.set_defaults(func=_cmd_oneshot)
 
     p_demo = sub.add_parser("demo", help="Run zero-token E2E demo with Helium->Carbon escalation")
     p_demo.add_argument("--dir", default="")

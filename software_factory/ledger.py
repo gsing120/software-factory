@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import threading
@@ -10,6 +11,21 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .models import FactoryState, FailureLesson, WorkOrder, utc_now_iso
+
+EVENT_CHAIN_GENESIS = "0" * 64
+_EVENT_ENVELOPE_KEYS = frozenset({"prev_hash", "payload_sha256", "entry_hash"})
+
+
+def _event_canonical_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _event_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _event_entry_hash(prev_hash: str, payload_sha256: str) -> str:
+    return _event_sha256(f"{prev_hash}:{payload_sha256}".encode("utf-8"))
 
 
 def validate_dag(orders: list[WorkOrder]) -> None:
@@ -156,12 +172,73 @@ class FactoryLedger:
         raw = json.loads(self.state_path.read_text(encoding="utf-8"))
         return FactoryState.from_dict(raw)
 
+    def _load_chain_tip_unlocked(self) -> tuple[int, str]:
+        if not self.events_path.is_file():
+            return 0, EVENT_CHAIN_GENESIS
+        lines = [ln.strip() for ln in self.events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            return 0, EVENT_CHAIN_GENESIS
+        try:
+            last = json.loads(lines[-1])
+        except json.JSONDecodeError:
+            return len(lines), EVENT_CHAIN_GENESIS
+        if isinstance(last, dict) and isinstance(last.get("entry_hash"), str) and len(last["entry_hash"]) == 64:
+            seq = int(last.get("seq", len(lines)))
+            return seq, last["entry_hash"]
+        return len(lines), EVENT_CHAIN_GENESIS
+
     def append_event(self, event_type: str, **fields: Any) -> None:
-        record = {"ts": utc_now_iso(), "event": event_type, **fields}
-        line = json.dumps(record, sort_keys=True) + "\n"
         with self._lock:
+            last_seq, prev_hash = self._load_chain_tip_unlocked()
+            payload = {"seq": last_seq + 1, "ts": utc_now_iso(), "event": event_type, **fields}
+            payload_sha = _event_sha256(_event_canonical_bytes(payload))
+            entry_hash = _event_entry_hash(prev_hash, payload_sha)
+            record = {
+                **payload,
+                "prev_hash": prev_hash,
+                "payload_sha256": payload_sha,
+                "entry_hash": entry_hash,
+            }
+            line = json.dumps(record, sort_keys=True) + "\n"
             with self.events_path.open("a", encoding="utf-8") as fh:
                 fh.write(line)
+
+    def verify_event_chain(self) -> tuple[bool, list[str], str]:
+        """Verify cryptographic hash-chain continuity across ``events.jsonl``."""
+        errors: list[str] = []
+        if not self.events_path.is_file():
+            return True, [], EVENT_CHAIN_GENESIS
+        lines = [ln.strip() for ln in self.events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            return True, [], EVENT_CHAIN_GENESIS
+
+        prev = EVENT_CHAIN_GENESIS
+        for idx, raw_line in enumerate(lines, start=1):
+            try:
+                record = json.loads(raw_line)
+            except json.JSONDecodeError as exc:
+                errors.append(f"event[{idx}]: invalid JSON ({exc})")
+                continue
+            if not isinstance(record, dict):
+                errors.append(f"event[{idx}]: entry is not a JSON object")
+                continue
+            if record.get("seq") != idx:
+                errors.append(f"event[{idx}]: expected seq={idx}, got {record.get('seq')!r}")
+            link_prev = str(record.get("prev_hash") or "")
+            if not hmac.compare_digest(link_prev, prev):
+                errors.append(f"event[{idx}]: prev_hash mismatch (broken event chain)")
+            payload = {k: v for k, v in record.items() if k not in _EVENT_ENVELOPE_KEYS}
+            expected_payload_sha = _event_sha256(_event_canonical_bytes(payload))
+            recorded_payload_sha = str(record.get("payload_sha256") or "")
+            if not hmac.compare_digest(recorded_payload_sha, expected_payload_sha):
+                errors.append(f"event[{idx}]: payload_sha256 mismatch (event tampered)")
+            expected_entry_hash = _event_entry_hash(link_prev, expected_payload_sha)
+            recorded_entry_hash = str(record.get("entry_hash") or "")
+            if not hmac.compare_digest(recorded_entry_hash, expected_entry_hash):
+                errors.append(f"event[{idx}]: entry_hash mismatch")
+            prev = recorded_entry_hash if len(recorded_entry_hash) == 64 else expected_entry_hash
+
+        return len(errors) == 0, errors, prev
 
     def load_events(self) -> list[dict[str, Any]]:
         if not self.events_path.is_file():

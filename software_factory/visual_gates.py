@@ -386,9 +386,17 @@ def _bt709_luma(r: int, g: int, b: int) -> float:
 
 
 def _is_finite_vec(vec: tuple[float, ...], min_len: int = 2) -> bool:
-    if len(vec) < min_len:
+    n = len(vec)
+    if n < min_len:
         return False
-    return all(isinstance(v, (int, float)) and math.isfinite(v) for v in vec)
+    isfinite = math.isfinite
+    for v in vec:
+        if type(v) is float:
+            if not isfinite(v):
+                return False
+        elif not isinstance(v, (int, float)) or not isfinite(v):
+            return False
+    return True
 
 
 def _compute_bilateral_symmetry_error(parts: list[MeshPart]) -> float:
@@ -502,9 +510,21 @@ def check_geometry_gates(
     # 4. tangent_uv_integrity
     bad_vectors = 0
     bad_samples: list[dict[str, Any]] = []
+    isfinite = math.isfinite
     for part in parts:
-        n_verts = len(part.mesh.vertices)
-        for idx, v in enumerate(part.mesh.vertices):
+        verts = part.mesh.vertices
+        n_verts = len(verts)
+        for idx, v in enumerate(verts):
+            if (
+                len(v) == 3
+                and type(v[0]) is float
+                and type(v[1]) is float
+                and type(v[2]) is float
+                and isfinite(v[0])
+                and isfinite(v[1])
+                and isfinite(v[2])
+            ):
+                continue
             if not _is_finite_vec(v, 3):
                 bad_vectors += 1
                 if len(bad_samples) < 10:
@@ -517,6 +537,14 @@ def check_geometry_gates(
                         {"part": part.name, "attr": "uvs_len", "len": len(part.uvs), "vertices": n_verts}
                     )
             for idx, uv in enumerate(part.uvs):
+                if (
+                    len(uv) == 2
+                    and type(uv[0]) is float
+                    and type(uv[1]) is float
+                    and isfinite(uv[0])
+                    and isfinite(uv[1])
+                ):
+                    continue
                 if not _is_finite_vec(uv, 2):
                     bad_vectors += 1
                     if len(bad_samples) < 10:
@@ -529,6 +557,21 @@ def check_geometry_gates(
                         {"part": part.name, "attr": "normals_len", "len": len(part.normals), "vertices": n_verts}
                     )
             for idx, nrm in enumerate(part.normals):
+                if (
+                    len(nrm) == 3
+                    and type(nrm[0]) is float
+                    and type(nrm[1]) is float
+                    and type(nrm[2]) is float
+                    and isfinite(nrm[0])
+                    and isfinite(nrm[1])
+                    and isfinite(nrm[2])
+                ):
+                    nlen2 = nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]
+                    if nlen2 <= 1e-12:
+                        bad_vectors += 1
+                        if len(bad_samples) < 10:
+                            bad_samples.append({"part": part.name, "attr": "normal_zero", "index": idx, "len": math.sqrt(nlen2)})
+                    continue
                 if not _is_finite_vec(nrm, 3):
                     bad_vectors += 1
                     if len(bad_samples) < 10:
@@ -547,6 +590,23 @@ def check_geometry_gates(
                         {"part": part.name, "attr": "tangents_len", "len": len(part.tangents), "vertices": n_verts}
                     )
             for idx, tan in enumerate(part.tangents):
+                if (
+                    len(tan) == 4
+                    and type(tan[0]) is float
+                    and type(tan[1]) is float
+                    and type(tan[2]) is float
+                    and type(tan[3]) is float
+                    and isfinite(tan[0])
+                    and isfinite(tan[1])
+                    and isfinite(tan[2])
+                    and isfinite(tan[3])
+                ):
+                    tlen2 = tan[0] * tan[0] + tan[1] * tan[1] + tan[2] * tan[2]
+                    if tlen2 <= 1e-12 or abs(tan[3]) <= 1e-6:
+                        bad_vectors += 1
+                        if len(bad_samples) < 10:
+                            bad_samples.append({"part": part.name, "attr": "tangent_zero", "index": idx, "len": math.sqrt(tlen2)})
+                    continue
                 if not _is_finite_vec(tan, 3):
                     bad_vectors += 1
                     if len(bad_samples) < 10:

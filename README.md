@@ -21,6 +21,7 @@ Open-source, zero-dependency Python 3.11+ autonomous **software factory** synthe
 - **Rattle Sandbox (`sf sandbox`)**: Kiri-inspired fast isolated execution lane for coder runs. Combines ephemeral git worktrees/snapshots, kernel `rlimit` resource caps, Rule-of-Two env sanitization, active `sys.addaudithook` + optional Linux `unshare` network/filesystem effects contracts, warm pre-forked execution (`WarmSandboxPool`), and offline-verifiable SHA-256 receipts per run. Governed by [contracts/rattle-sandbox.md](contracts/rattle-sandbox.md) and `rattle-sandbox/src/lib.rt`, exposed via MCP (`sandbox_run`).
 - **Rattle Anything (`sf anything`)**: Rust-Anything-inspired incremental legacy migration lane. Records deterministic function behavior traces (`sf anything record`), extracts clean-room Rattle contracts + leaf-first topological order (`sf anything contract`), and verifies piece-by-piece replacements differentially against every recorded trace before a piece counts (`sf anything verify`, `sf anything demo`). Governed by [contracts/rattle-anything.md](contracts/rattle-anything.md) and `rattle-anything/src/lib.rt`, exposed via MCP (`anything_record`, `anything_verify`).
 - **Rattle Loops (`sf loops`)**: Loop Forge-inspired verified maker-checker agent loop lane (clean-room stdlib architecture). Independent checker agents verify maker deliverables strictly against a sealed `CompletionCriteriaContract` under token, wall-clock time, and iteration budgets, rejecting half-done attempts with structured `FailurePacket` feedback until 100% of criteria pass or budget is exhausted. Every iteration links into a SHA-256 hash chain bound into an offline-verifiable `LoopReceipt`, and failed/exhausted iterations feed lessons into the self-healing lane. Governed by [contracts/rattle-loops.md](contracts/rattle-loops.md) and `rattle-loops/src/lib.rt`, exposed via MCP (`loops_demo`).
+- **Run-Level Attestation, Transactional Dark Merges & Evolution (`attestation.py`, `planner_sim.py`, `gate_cache.py`, `evolution.py`)**: crash-resumable SHA-256 hash-chained `.factory/events.jsonl` (`sf verify-chain`), Merkle Run Manifests + optional DSSE PAE attestation envelopes (`sf attest`), universal offline verification across 16 receipt formats (`sf verify-receipt`), transactional dark-mode staging branches with rollback and rebase+re-gate recovery (`sf run --transactional`), pre-flight zero-token DAG/budget simulation (`sf simulate`), content-addressed deterministic gate caching + sandboxed gates + wired `AttentionLedger`, and split-conformal gate calibration + GEPA Pareto maker-checker evolution (`sf calibrate`, `sf evolve demo`).
 
 ## Features
 
@@ -140,9 +141,16 @@ sf verify-receipt /path/to/repo/.factory/receipts/WO-01.json
 | `sf doctor` | Score repository readiness 0–100 (plus optional `spine_score`) with actionable fixes |
 | `sf models` | Print routing table (`--preset antigravity\|hybrid-claude\|claude`) |
 | `sf plan <spec.md>` | Decompose a spec into a validated DAG (`--offline` uses deterministic markdown parser) |
-| `sf run` | Execute the autonomous DAG (`--resume`, `--mode light\|dark`, `--runner agy\|cmd\|mock`) |
+| `sf run` | Execute the autonomous DAG (`--resume`, `--mode light\|dark`, `--transactional`, `--runner agy\|cmd\|mock`) |
+| `sf simulate` | Pre-flight zero-token DAG wave, critical-path, scope-conflict, routing, and budget simulator |
 | `sf status` | Show DAG status table, routing trace, token/cost totals, and receipt paths |
-| `sf verify-receipt <file>` | Verify Receipt v1/v2 SHA-256 digest, optional HMAC, and `--verify-proofs` artifact hashes offline |
+| `sf verify-receipt <file>` | Universal offline verifier for Receipt v1/v2, Run Manifests, DSSE envelopes, and all lane receipts (`--verify-proofs`, `--verify-orders`) |
+| `sf attest <file>` | Wrap any JSON receipt in a signed DSSE PAE attestation envelope |
+| `sf verify-chain` | Verify the cryptographic SHA-256 hash chain of `.factory/events.jsonl` offline |
+| `sf calibrate fit\|check` | Split-conformal finite-sample calibration and evaluation for checker gates |
+| `sf evolve demo` | Run zero-token split-conformal + GEPA Pareto maker-checker evolution proof |
+| `sf oneshot` | Rattle Oneshot: problem to parallel cached verified result and receipt (`plan\|run\|verify-receipt\|templates`) |
+| `sf showfloor` | Replay a fresh demo run as an offline 3D WebGL2 page driven by a verified planetary gear train |
 | `sf issues` | Import labeled GitHub issues (`factory-ready`) as work orders |
 | `sf demo` | Run an offline E2E demo showing Neon planning, parallel Helium coding, Carbon escalation, holdout gate, cold review & signed receipts |
 

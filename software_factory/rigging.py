@@ -1474,26 +1474,36 @@ def apply_pose_dqs(
     if not parts:
         return []
 
-    _, _, skin_dqs, bend_angles = compute_pose_transforms(skeleton, pose)
+    pose_is_identity_skel = (
+        (not pose.bone_rotations_deg or all(r == (0.0, 0.0, 0.0) for r in pose.bone_rotations_deg.values()))
+        and pose.root_translation == (0.0, 0.0, 0.0)
+        and pose.gaze_target is None
+    )
 
-    # Precompute active PSD corrective entries (only joints bent > 15 degrees)
-    max_z = max(max(b.head[2], b.tail[2]) for b in skeleton.bones)
-    min_z = min(min(b.head[2], b.tail[2]) for b in skeleton.bones)
-    scale = max((max_z - min_z) / 1.74, 0.1)
+    if pose_is_identity_skel:
+        skin_dqs: list[DualQuat] = []
+        active_psd: list[tuple[Vec, float, float, float, int]] = []
+    else:
+        _, _, skin_dqs, bend_angles = compute_pose_transforms(skeleton, pose)
 
-    active_psd: list[tuple[Vec, float, float, float, int]] = []
-    for b_name, (rad_base, amp_base) in _PSD_JOINTS.items():
-        if b_name not in skeleton.joint_index:
-            continue
-        ang = bend_angles.get(b_name, 0.0)
-        if ang > 15.0:
-            activation = min(1.0, (ang - 15.0) / 90.0)
-            rad = rad_base * scale
-            amp = amp_base * scale * activation
-            sigma2 = (0.55 * rad) ** 2
-            jc = skeleton.bones[skeleton.joint_index[b_name]].head
-            side = _bone_side(b_name)
-            active_psd.append((jc, rad * rad, 1.0 / sigma2, amp, side))
+        # Precompute active PSD corrective entries (only joints bent > 15 degrees)
+        max_z = max(max(b.head[2], b.tail[2]) for b in skeleton.bones)
+        min_z = min(min(b.head[2], b.tail[2]) for b in skeleton.bones)
+        scale = max((max_z - min_z) / 1.74, 0.1)
+
+        active_psd = []
+        for b_name, (rad_base, amp_base) in _PSD_JOINTS.items():
+            if b_name not in skeleton.joint_index:
+                continue
+            ang = bend_angles.get(b_name, 0.0)
+            if ang > 15.0:
+                activation = min(1.0, (ang - 15.0) / 90.0)
+                rad = rad_base * scale
+                amp = amp_base * scale * activation
+                sigma2 = (0.55 * rad) ** 2
+                jc = skeleton.bones[skeleton.joint_index[b_name]].head
+                side = _bone_side(b_name)
+                active_psd.append((jc, rad * rad, 1.0 / sigma2, amp, side))
 
     active_facs = [
         (name, float(w))
@@ -1517,6 +1527,7 @@ def apply_pose_dqs(
         morph_targets = (
             part.get("morph_targets") if is_dict else getattr(part, "morph_targets", None)
         )
+        part_deformed = False
         if active_facs and morph_targets:
             vx_arr = [v[0] for v in base_verts]
             vy_arr = [v[1] for v in base_verts]
@@ -1525,17 +1536,19 @@ def apply_pose_dqs(
                 deltas = morph_targets.get(f_name)
                 if not deltas or len(deltas) != n_v:
                     continue
+                part_deformed = True
                 for i, (dx, dy, dz) in enumerate(deltas):
                     if dx != 0.0 or dy != 0.0 or dz != 0.0:
                         vx_arr[i] += dx * f_weight
                         vy_arr[i] += dy * f_weight
                         vz_arr[i] += dz * f_weight
-            deformed = [(vx_arr[i], vy_arr[i], vz_arr[i]) for i in range(n_v)]
+            deformed = [(vx_arr[i], vy_arr[i], vz_arr[i]) for i in range(n_v)] if part_deformed else list(base_verts)
         else:
             deformed = list(base_verts)
 
         # 2. Apply Pose Space Deformation (PSD) corrective bulge near bent elbows/knees/shoulders
         if active_psd and deformed:
+            part_deformed = True
             for i in range(n_v):
                 vx, vy, vz = deformed[i]
                 ox = oy = oz = 0.0
@@ -1564,15 +1577,22 @@ def apply_pose_dqs(
         if not joints or not weights or len(joints) != n_v or len(weights) != n_v:
             joints, weights = compute_geodesic_skin_weights(base_verts, skeleton)
 
-        posed_verts: list[Vec] = []
-        for i in range(n_v):
-            pv = dqs_blend_and_transform(deformed[i], joints[i], weights[i], skin_dqs)
-            if pv[2] < global_min_z:
-                global_min_z = pv[2]
-            posed_verts.append(pv)
+        if pose_is_identity_skel:
+            posed_verts = deformed
+            for pv in posed_verts:
+                if pv[2] < global_min_z:
+                    global_min_z = pv[2]
+        else:
+            part_deformed = True
+            posed_verts = []
+            for i in range(n_v):
+                pv = dqs_blend_and_transform(deformed[i], joints[i], weights[i], skin_dqs)
+                if pv[2] < global_min_z:
+                    global_min_z = pv[2]
+                posed_verts.append(pv)
 
         posed_vert_lists.append(posed_verts)
-        posed_parts.append((part, is_dict, mesh, joints, weights))
+        posed_parts.append((part, is_dict, mesh, joints, weights, part_deformed))
 
     # 4. Analytical foot-to-ground contact snap (zero floating / sinking)
     ground_dz = 0.0
@@ -1580,7 +1600,7 @@ def apply_pose_dqs(
         ground_dz = float(ground_z) - global_min_z
 
     result: list[Any] = []
-    for (part, is_dict, mesh, joints, weights), posed_verts in zip(posed_parts, posed_vert_lists):
+    for (part, is_dict, mesh, joints, weights, part_deformed), posed_verts in zip(posed_parts, posed_vert_lists):
         if ground_dz != 0.0:
             final_verts = [(vx, vy, vz + ground_dz) for vx, vy, vz in posed_verts]
         else:
@@ -1599,7 +1619,10 @@ def apply_pose_dqs(
             out["joints"] = joints
             out["weights"] = weights
             if out.get("normals") is not None:
-                out["normals"] = _recompute_smooth_normals(final_verts, new_mesh.triangles)
+                if part_deformed or len(out["normals"]) != len(final_verts):
+                    out["normals"] = _recompute_smooth_normals(final_verts, new_mesh.triangles)
+                else:
+                    out["normals"] = list(out["normals"])
             result.append(out)
         else:
             out = copy.copy(part)
@@ -1608,8 +1631,12 @@ def apply_pose_dqs(
                 out.joints = joints
             if hasattr(out, "weights"):
                 out.weights = weights
-            if getattr(out, "normals", None) is not None:
-                out.normals = _recompute_smooth_normals(final_verts, new_mesh.triangles)
+            orig_normals = getattr(out, "normals", None)
+            if orig_normals is not None:
+                if part_deformed or len(orig_normals) != len(final_verts):
+                    out.normals = _recompute_smooth_normals(final_verts, new_mesh.triangles)
+                else:
+                    out.normals = list(orig_normals)
             result.append(out)
 
     return result

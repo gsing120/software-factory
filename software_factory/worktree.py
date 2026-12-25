@@ -110,11 +110,61 @@ class WorktreeManager:
             return res.stdout.strip()
         return "main"
 
+    def head_sha(self, ref: str = "HEAD") -> str:
+        res = _git(["rev-parse", ref], self.repo_root, check=False)
+        return res.stdout.strip() if res.returncode == 0 else ""
+
     def ensure_branch_exists(self, branch: str) -> str:
         res = _git(["rev-parse", "--verify", branch], self.repo_root, check=False)
         if res.returncode == 0:
             return branch
         return self.current_branch()
+
+    def create_staging_branch(self, run_id: str, base_branch: str) -> tuple[str, str]:
+        """Create an isolated staging branch for transactional dark-mode merges."""
+        staging_branch = f"factory/stage/{run_id}"
+        with self._git_lock:
+            base = self.ensure_branch_exists(base_branch)
+            base_head = self.head_sha(base)
+            _git(["branch", "-D", staging_branch], self.repo_root, check=False)
+            res = _git(["branch", staging_branch, base], self.repo_root, check=False)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to create staging branch {staging_branch}: {res.stderr.strip() or res.stdout.strip()}"
+                )
+        return staging_branch, base_head
+
+    def promote_staging(self, staging_branch: str, target_branch: str) -> tuple[bool, str, str]:
+        """Atomically promote a verified staging branch into ``target_branch``."""
+        ok, sha, err = self.merge_into(staging_branch, target_branch)
+        if ok:
+            with self._git_lock:
+                _git(["branch", "-D", staging_branch], self.repo_root, check=False)
+        return ok, sha, err
+
+    def delete_branch(self, branch: str) -> None:
+        with self._git_lock:
+            _git(["branch", "-D", branch], self.repo_root, check=False)
+
+    def rebase_onto(self, worktree_path: Path, target_branch: str) -> tuple[bool, str, str]:
+        """Rebase ``worktree_path`` cleanly onto ``target_branch``; abort cleanly on conflict."""
+        res = _git(
+            [
+                "-c",
+                "user.name=Software Factory",
+                "-c",
+                "user.email=factory@localhost",
+                "rebase",
+                target_branch,
+            ],
+            worktree_path,
+            check=False,
+        )
+        if res.returncode != 0:
+            _git(["rebase", "--abort"], worktree_path, check=False)
+            return False, "", f"rebase onto {target_branch} failed: {res.stderr.strip() or res.stdout.strip()}"
+        sha = _git(["rev-parse", "HEAD"], worktree_path, check=True).stdout.strip()
+        return True, sha, ""
 
     def create(self, order_id: str, base_branch: str) -> tuple[Path, str]:
         """Create a fresh isolated worktree on branch ``factory/<order_id>``."""
@@ -202,11 +252,13 @@ class WorktreeManager:
         Returns ``(ok, merge_sha_or_empty, error_message)``.
         """
         with self._merge_lock:
-            current = self.current_branch()
-            if current != target_branch:
+            previous_branch = self.current_branch()
+            switched = False
+            if previous_branch != target_branch:
                 co = _git(["checkout", target_branch], self.repo_root, check=False)
                 if co.returncode != 0:
                     return False, "", f"checkout {target_branch} failed: {co.stderr.strip()}"
+                switched = True
 
             res = _git(
                 [
@@ -224,8 +276,12 @@ class WorktreeManager:
             )
             if res.returncode != 0:
                 _git(["merge", "--abort"], self.repo_root, check=False)
+                if switched:
+                    _git(["checkout", previous_branch], self.repo_root, check=False)
                 return False, "", f"merge conflict or error: {res.stderr.strip() or res.stdout.strip()}"
             sha = _git(["rev-parse", "HEAD"], self.repo_root, check=True).stdout.strip()
+            if switched and target_branch.startswith("factory/stage/"):
+                _git(["checkout", previous_branch], self.repo_root, check=False)
             return True, sha, ""
 
     def remove(self, order_id: str, delete_branch: bool = False) -> None:

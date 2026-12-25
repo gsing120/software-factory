@@ -16,24 +16,24 @@ class HairRound3Test(unittest.TestCase):
 
     def test_narrow_strand_cut(self):
         hair = self.stages["hair"]
-        self.assertEqual(hair["strands"], 2400)      # Neon High cut
+        self.assertEqual(hair["strands"], 3600)  # 600 guides x (1+5)
         self.assertLessEqual(hair["width_m"], 0.0022)
         self.assertEqual(hair["knots"], 4)
-        self.assertLess(hair["triangles"], 20000)    # round2: 37,184
+        self.assertLess(hair["triangles"], 25000)    # round2: 37,184
         self.assertTrue(hair["gate"])
 
     def test_scalp_shell_present(self):
         names = [p.name for p in self.build.parts]
         self.assertIn("hair_scalp_shell_round3", names)
-        self.assertGreater(self.stages["scalp_shell_triangles"], 200)
+        self.assertGreater(self.stages["scalp_shell_triangles"], 50)
 
     def test_feathered_brows(self):
         brows = [p for p in self.build.parts
-                 if p.name.startswith("eyebrow_feather_round3")]
+                 if p.name.startswith("eyebrow_strand_feather_round3")]
         self.assertEqual(len(brows), 2)
-        # 165/side, 6 tris each: far under round-2 8,400 brow tris
+        # 180/side, 6 tris each: far under round-2 8,400 brow tris
         self.assertEqual(sum(len(p.mesh.triangles) for p in brows),
-                         165 * 6 * 2)
+                         180 * 6 * 2)
         self.assertTrue(self.stages["brows"]["gate"])
 
     def test_gaze_is_rotation_not_translation(self):
@@ -48,7 +48,7 @@ class HairRound3Test(unittest.TestCase):
                                0.065)
         self.assertLessEqual(self.materials["eye_cornea"].roughness, 0.08)
         self.assertEqual(self.materials["eye_sclera"].color_hex,
-                         "#E9E2D6")
+                         "#D8CBB8")
 
     def test_slab_collar_removed_torus_present(self):
         names = [p.name for p in self.build.parts]
@@ -60,7 +60,8 @@ class HairRound3Test(unittest.TestCase):
 
     def test_mouth_parts_present(self):
         names = [p.name for p in self.build.parts]
-        self.assertIn("lip_torus_round3", names)
+        self.assertIn("lip_upper_round3", names)
+        self.assertIn("lip_lower_round3", names)
         self.assertIn("oral_cavity_round3", names)
 
     def test_zoned_skin_roughness(self):
@@ -96,16 +97,17 @@ class GeometryUnitTest(unittest.TestCase):
         vs = collar.mesh.vertices
         self.assertAlmostEqual(max(v[0] for v in vs), 0.055 + 0.008,
                                places=3)
-        self.assertLess(min(v[2] for v in vs), 1.455)   # sunk front
-        self.assertGreater(max(v[2] for v in vs), 1.470)
+        self.assertLess(min(v[2] for v in vs), 1.452)   # sunk front
+        self.assertGreater(max(v[2] for v in vs), 1.468)
         self.assertEqual(len(collar.uvs), len(vs))
         self.assertEqual(len(collar.ao), len(vs))
 
     def test_lip_torus_seated_on_measured_surface(self):
-        cavity, lips = lip_torus_and_cavity()
-        front = min(v[1] for v in lips.mesh.vertices)
-        self.assertLess(front, -0.163)          # proud of lip surface
-        self.assertGreater(front, -0.168)       # but not clown-proud
+        cavity, upper, lower = lip_torus_and_cavity()
+        front = min(min(v[1] for v in upper.mesh.vertices),
+                    min(v[1] for v in lower.mesh.vertices))
+        self.assertLess(front, -0.1628)         # proud of lip surface
+        self.assertGreater(front, -0.165)       # but not clown-proud
         self.assertLess(min(v[1] for v in cavity.mesh.vertices), -0.163)
 
     def test_brow_width_narrow(self):
