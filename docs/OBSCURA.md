@@ -28,13 +28,16 @@ The binary is `SF_OBSCURA_BIN`, else `obscura` on `PATH`.
 
 ## Order of one engine request
 
-1. The URL must be http(s) and pass the SSRF check before any process starts.
+1. The URL must be http(s) and pass the SSRF check before any process starts. A URL that two parsers
+   could read differently (backslashes, control characters, `user@host`) is refused.
 2. `robots.txt` is fetched by the static lane and obeyed for agent `sf-browse`. There is no skip flag.
 3. At least 1 second between engine starts for one host (longer if robots asks, up to 30).
 4. The argument list comes from the templates only. No shell. The environment holds `PATH`,
    `HOME`, `LANG`, `TMPDIR` and nothing else; `HOME` and `TMPDIR` are a new temporary folder.
-5. Timeout and output cap. A timeout or oversized page is rejected, never a partial win.
-6. The reported final URL and sub-resources are checked again. A private address discards the output.
+5. Timeout and output cap. The engine is stopped when its output passes the cap. A timeout or
+   oversized page is rejected, never a partial win.
+6. The reported final URL and sub-resources are checked again. A private address discards the output,
+   and so does a final URL that `robots.txt` on its own host forbids.
 7. The rendered HTML goes through hidden-text stripping, injection alerts and link quarantine.
 8. Screenshots and PDFs are hashed into the receipt (schema 1.1).
 

@@ -324,6 +324,11 @@ class Bench(Base):
         self.assertEqual(outcome["state"], "ran", outcome)
         self.assertEqual(outcome["frame_sha256"], vk_icd.frame_sha256(4, 4, bytes([9, 8, 7, 255]) * 16))
         self.assertEqual((outcome["threads"], outcome["deterministic"]), (1, True))
+        helper.write_text(helper.read_text().replace("bytes([9, 8, 7, 255])", "__import__('os').urandom(4)"))
+        with mock.patch.dict("os.environ", {"SF_VK_FRAME_CMD": command}):
+            noisy = vk_icd.helper_frame(found, self.tmp / "scene.json", 4, 4, runs=3, threads=1,
+                                        timeout_s=vk_icd.Seconds(30.0))
+        self.assertEqual((noisy["state"], noisy["not_run_reason"]), ("not_run", "frames_differ_between_runs"))
         with mock.patch.dict("os.environ", {"SF_VK_FRAME_CMD": "not json"}):
             bad = vk_icd.helper_frame(found, self.tmp / "scene.json", 4, 4, runs=1, threads=None,
                                       timeout_s=vk_icd.Seconds(30.0))

@@ -79,12 +79,19 @@ _GROUPS: Mapping[str, tuple[str, ...]] = {
 _TOP = ("agent", "model", "route", "project", "repo", "task", "work_order", "running", "severity")
 
 # The six patterns of ~/workspace/shared-memory/shared_memory.py (BLOCKED),
-# copied so the gate holds where that file is not installed.
+# copied so the gate holds where that file is not installed, plus the shapes
+# those six miss: PREFIXED_KEY=, "password": and the current vendor prefixes.
 _BLOCKED: tuple[tuple[str, str], ...] = (
     (r"(?i)\b(api[_-]?key|secret|password|passwd|token|cookie|session|credential|private[_-]?key)\b\s*[:=]",
      "credential assignment"),
     (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "private key block"),
+    (r"(?i)(api[_-]?key|secret|password|passwd|credential|private[_-]?key)\w*[\"']?\s*[:=]",
+     "credential assignment"),
+    (r"(?i)(token|cookie|session)\w*[\"']?\s*[:=]\s*(?!\d{1,9}\b)[^\s\d]", "credential assignment"),
+    (r"(?i)\bbearer\s+[-._~+/=A-Za-z0-9]{16,}", "bearer token"),
     (r"\b(sk|ghp|gho|xox[baprs]|AKIA)[-_A-Za-z0-9]{12,}\b", "key-shaped string"),
+    (r"\b(gh[pousr]_|github_pat_|glpat-|hf_|npm_|pypi-|AIza|ASIA|[rs]k_live_)[-_A-Za-z0-9]{12,}", "key-shaped string"),
+    (r"\beyJ[-_A-Za-z0-9]{8,}\.[-_A-Za-z0-9]{8,}\.", "signed web token"),
     (r"\b\d{3}[- ]\d{3}[- ]\d{4}\b", "phone-number-shaped string"),
     (r"(?i)\b(patient|diagnosis|chart|mrn|health card|sin|social insurance)\b",
      "health/identity record language"),
@@ -277,36 +284,51 @@ def _env_depth() -> int:
     return int(raw) if raw.isdigit() else 0
 
 
+_MIRROR_TITLE = "# Factory improvement log"
+
+
 class ImproveStore:
-    def __init__(self, path: Path, *, local_fallback: bool = False) -> None:
+    def __init__(self, path: Path, *, local_fallback: bool = False, shared_folder: Path | None = None) -> None:
         self.path = Path(path)
         self.local_fallback = local_fallback
+        self._shared_folder = shared_folder
 
     @classmethod
     def resolve(cls, repo: Path | None = None, env: Mapping[str, str] | None = None,
                 explicit: str = "") -> ImproveStore:
         values = os.environ if env is None else env
-        if explicit:
-            return cls(Path(explicit).expanduser())
-        if values.get("SF_IMPROVE_STORE"):
-            return cls(Path(values["SF_IMPROVE_STORE"]).expanduser())
-        if values.get("SF_SHARED_MEMORY_DIR"):
-            return cls(Path(values["SF_SHARED_MEMORY_DIR"]).expanduser() / STORE_NAME)
         home = Path(values["HOME"]) if values.get("HOME") else Path.home()
-        shared = home / "workspace" / "shared-memory"
-        if shared.is_dir():
-            return cls(shared / STORE_NAME)
+        named = values.get("SF_SHARED_MEMORY_DIR")
+        shared = Path(named).expanduser() if named else home / "workspace" / "shared-memory"
+        chosen = explicit or values.get("SF_IMPROVE_STORE")
+        if chosen:
+            return cls(Path(chosen).expanduser(), shared_folder=shared)
+        if named or shared.is_dir():
+            return cls(shared / STORE_NAME, shared_folder=shared)
         return cls(Path(repo or ".") / ".factory" / FALLBACK_NAME, local_fallback=True)
 
-    def _in_repository(self) -> bool:
-        """A store a cloned repository ships must never get its Python run."""
-        return self.local_fallback or self.path.parent.name == ".factory"
+    def _runs_shared_gate(self) -> bool:
+        """Only the shared-memory folder may supply Python to run, never a folder a caller or a clone chose."""
+        folder = self._shared_folder
+        return folder is not None and not self.local_fallback and self.path.parent.resolve() == folder.resolve()
+
+    def _refuse_foreign_mirror(self) -> None:
+        """The mirror is rewritten on every append, so it may only replace a file this log wrote."""
+        target = self.path.with_suffix(".md")
+        if target == self.path:
+            raise ImproveError(f"{self.path.name}: the store must not be a .md file")
+        if target.is_file():
+            with target.open(encoding="utf-8", errors="replace") as handle:
+                if handle.readline().strip() != _MIRROR_TITLE:
+                    raise ImproveError(f"{target.name} exists and is not this log's mirror; choose another store name")
 
     def _read(self) -> list[dict[str, object]]:
         if not self.path.is_file():
             return []
         events: list[dict[str, object]] = []
-        for number, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), 1):
+        # Only "\n" ends a record: str.splitlines also breaks on U+2028 and friends, which text may hold.
+        lines = self.path.read_bytes().decode("utf-8").split("\n")
+        for number, line in enumerate(lines[:-1] if not lines[-1] else lines, 1):
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
@@ -370,14 +392,21 @@ class ImproveStore:
         key = HmacKey.from_env()
         if key is not None:
             event["sig"] = key.sign(str(event["hash"]).encode("ascii"))
-        with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+        line = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        with open(self.path, "ab") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            try:
+                handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
+            except OSError:  # a full disk must not leave half a record behind
+                os.ftruncate(handle.fileno(), size)
+                raise
         events.append(event)
         return event
 
     def _checked(self) -> list[dict[str, object]]:
+        self._refuse_foreign_mirror()
         ok, errors = self.verify_chain()
         if not ok:
             raise ImproveError(f"the chain is broken ({errors[0]}); run `sf improve doctor`")
@@ -389,7 +418,7 @@ class ImproveStore:
         depth = max(declared if isinstance(declared, int) else 0, _env_depth())
         if depth > MAX_DEPTH:
             reasons.append(f"depth {depth} is over {MAX_DEPTH}: a failure about failures about failures")
-        if not reasons and not self._in_repository():
+        if not reasons and self._runs_shared_gate():
             reasons = _external_gate(self.path.parent, "\n".join(t for t in _texts(clean) if t))
         if reasons:
             return {"ok": False, "reasons": reasons}
@@ -446,7 +475,7 @@ class ImproveStore:
 
     def _mirror(self, views: Sequence[IncidentView]) -> Path:
         target = self.path.with_suffix(".md")
-        lines = ["# Factory improvement log", "",
+        lines = [_MIRROR_TITLE, "",
                  "Derived from the .jsonl file beside this one. Do not edit; it is rewritten on every append.", ""]
         for view in rank(views):
             data = view.to_dict()
@@ -466,6 +495,7 @@ class ImproveStore:
 
     def write_mirror(self) -> Path:
         with self._locked():
+            self._refuse_foreign_mirror()
             return self._mirror(self.fold())
 
 

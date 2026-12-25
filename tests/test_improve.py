@@ -91,6 +91,8 @@ class Base(unittest.TestCase):
         # `sf check --full` marks its test run; these tests start their own checks on throwaway repos.
         os.environ.pop("SF_CHECK_DEPTH", None)
         self.path = self.root / "store" / "factory-improvements.jsonl"
+        # Whatever a test forgets to pass, nothing here may reach the real shared log.
+        os.environ["SF_SHARED_MEMORY_DIR"] = str(self.root / "shared")
         self.store = improve.ImproveStore(self.path)
 
     def events(self) -> list[dict[str, object]]:
@@ -176,10 +178,74 @@ class LogTests(Base):
         (self.path.parent / "shared_memory.py").write_text(
             "def gate(text, kind):\n    return ['blocked word'] if 'zebra' in text else []\n",
             encoding="utf-8")
-        refused = self.store.log(incident(running="the zebra run"))
+        store = improve.ImproveStore.resolve(self.root, env={"SF_SHARED_MEMORY_DIR": str(self.path.parent)})
+        refused = store.log(incident(running="the zebra run"))
         self.assertFalse(refused["ok"])
         self.assertIn("blocked word", str(refused["reasons"]))
+        self.assertTrue(store.log(incident())["ok"])
+
+    def test_gate_file_beside_a_caller_chosen_store_is_never_run(self) -> None:
+        folder = self.root / "cloned"
+        folder.mkdir()
+        marker = self.root / "ran"
+        (folder / "shared_memory.py").write_text(
+            f"open({str(marker)!r}, 'w').close()\ndef gate(text, kind):\n    return []\n", encoding="utf-8")
+        store = improve.ImproveStore.resolve(
+            self.root, env={"HOME": str(self.root / "nohome")}, explicit=str(folder / "log.jsonl"))
+        self.assertTrue(store.log(incident())["ok"])
+        self.assertFalse(marker.exists())
+
+    def test_mirror_never_replaces_a_file_it_did_not_write(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        readme = self.path.parent / "README.md"
+        readme.write_text("my own readme", encoding="utf-8")
+        with self.assertRaisesRegex(improve.ImproveError, "not this log's mirror"):
+            improve.ImproveStore(self.path.parent / "README.jsonl").log(incident())
+        self.assertEqual(readme.read_text(encoding="utf-8"), "my own readme")
+        self.assertFalse((self.path.parent / "README.jsonl").exists())
+
+    def test_mcp_caller_cannot_choose_the_store(self) -> None:
+        from software_factory.mcp_server import TOOLS
+
+        chosen = self.root / "chosen" / "log.jsonl"
+        with mock.patch.dict(os.environ, {"SF_IMPROVE_STORE": str(self.path)}):
+            TOOLS["improve_log"]["handler"]({"incident": incident(), "store": str(chosen)})
+        self.assertFalse(chosen.exists())
+        self.assertTrue(self.path.exists())
+        for name in ("improve_log", "improve_list"):
+            self.assertNotIn("store", TOOLS[name]["inputSchema"]["properties"], name)
+
+    def test_gate_blocks_common_credential_shapes(self) -> None:
+        # Split so this file holds no credential-shaped literal.
+        samples = (
+            "AWS_SECRET_ACCESS_" + "KEY=abc", "OPENAI_API_" + "KEY=abc", "DB_PASS" + "WORD=x", '{"pass' + 'word": "x"}',
+            "github_" + "pat_11ABCDEFG0123456789abcdefghij", "gh" + "s_ABCDEFGHIJKLMNOPQRSTUVWX0123456789",
+            "AI" + "zaSyA1234567890abcdefghijklmnopqrstuv", "h" + "f_abcdefghijklmnopqrstuvwxyz0123",
+            "Authorization: Bear" + "er abcdefghijklmnop0123456789", "e" + "yJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
+            "AK" + "IAABCDEFGHIJKLMNOP", "pass" + "word = 123456",
+        )
+        for text in samples:
+            with self.subTest(text=text[:12]):
+                self.assertTrue(improve.gate(text))
+        for text in ("max_tokens=12000 was too low", "the session gate passes", "a sentence about password rules",
+                     "check:secrets found nothing"):
+            with self.subTest(text=text):
+                self.assertEqual(improve.gate(text), [])
+
+    def test_unicode_line_breaks_do_not_break_the_chain(self) -> None:
+        for number, mark in enumerate(("\u2028", "\u2029", "\u0085", "\x0b", "\x1c")):
+            self.logged(failed__signature=f"failure number {mark!a}", why__root_cause=f"line{mark}two", task=f"t{number}")
+        self.assertEqual(self.store.verify_chain(), (True, []))
         self.assertTrue(self.store.log(incident())["ok"])
+
+    def test_failed_write_leaves_the_chain_whole(self) -> None:
+        self.logged()
+        before = self.path.read_bytes()
+        with mock.patch.object(improve.os, "fsync", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                self.store.log(incident(failed__signature="another failure"))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.store.verify_chain(), (True, []))
 
     def test_gate_file_inside_a_repository_is_never_run(self) -> None:
         repo = make_repo(self.root)
@@ -468,13 +534,15 @@ class SurfaceTests(Base):
 
         self.assertTrue(TOOLS["improve_log"]["writes"])
         self.assertFalse(TOOLS["improve_list"]["writes"])
-        args: Mapping[str, object] = {"incident": incident(running="api_" + "key = zzz"), "store": str(self.path)}
+        os.environ["SF_IMPROVE_STORE"] = str(self.path)
+        args: Mapping[str, object] = {"incident": incident(running="api_" + "key = zzz")}
         self.assertFalse(TOOLS["improve_log"]["handler"](dict(args))["ok"])
         self.assertFalse(self.path.exists())
-        ok = TOOLS["improve_log"]["handler"]({"incident": incident(), "store": str(self.path)})
+        ok = TOOLS["improve_log"]["handler"]({"incident": incident()})
         self.assertTrue(ok["ok"])
-        listed = TOOLS["improve_list"]["handler"]({"store": str(self.path)})
+        listed = TOOLS["improve_list"]["handler"]({})
         self.assertEqual(listed["incidents"][0]["id"], ok["id"])
+        self.assertEqual(len(self.events()), 1)
 
 
 if __name__ == "__main__":

@@ -383,6 +383,8 @@ def helper_frame(manifest: IcdManifest, scene_json: Path, width: int, height: in
             first = first or rgba
     if not any(first):
         return _not_run("empty_frame")
+    if len(set(hashes)) != 1:
+        return _not_run("frames_differ_between_runs")
     return {
         "state": "ran", "not_run_reason": "", "samples_ms": samples, "frame_sha256": hashes[0],
         "byte_length": len(first), "deterministic": len(set(hashes)) == 1,

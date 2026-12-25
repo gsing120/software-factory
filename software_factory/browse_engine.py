@@ -14,6 +14,7 @@ import functools
 import hashlib
 import http.server
 import json
+import logging
 import math
 import os
 import re
@@ -31,6 +32,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import IO, Final
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - not POSIX
+    resource = None
 
 from . import browse
 from .config import BrowseObscuraConfig, FactoryConfig
@@ -154,6 +160,13 @@ def run_measured(argv: Sequence[str], *, env: Mapping[str, str], cwd: str, limit
         except (OSError, AttributeError):
             proc.kill()
 
+    if resource is not None and hasattr(resource, "prlimit"):
+        # One byte over the budget, so the caller still sees that it was exceeded.
+        cap = limits.max_bytes + 1
+        try:
+            resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, (cap, cap))
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning("the engine's output is capped only after it exits")
     timer = threading.Timer(limits.timeout_s, _kill)
     timer.start()
     maxrss: int | None = None
@@ -566,6 +579,10 @@ def browse_with_engine(
         if result.final_url and browse._validate_http_url(
                 result.final_url, allow_network=True, allow_private_hosts=allow_private_hosts):
             return _refusal(url, mode, "ssrf_final_url", signer, info)
+        if result.final_url and result.final_url != url:
+            blocked, _ = _robots_gate(result.final_url, allow_private_hosts=allow_private_hosts)
+            if blocked:
+                return _refusal(url, mode, f"{blocked}_final_url", signer, info)
         for requested in result.requested_urls:
             if browse._validate_http_url(requested, allow_network=True, allow_private_hosts=allow_private_hosts):
                 return _refusal(url, mode, "ssrf_subresource", signer, info)

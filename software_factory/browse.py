@@ -267,13 +267,22 @@ def _check_host_ssrf(host: str, port: int | None, *, allow_private_hosts: bool) 
     return None
 
 
+# urllib and browsers disagree on these: a browser reads "\\" as "/" and drops tabs and newlines,
+# so the host checked here would not be the host that is contacted.
+_AMBIGUOUS_URL = re.compile(r"[\x00-\x20\x7f\\]")
+
+
 def _validate_http_url(url: str, *, allow_network: bool, allow_private_hosts: bool) -> str | None:
+    if _AMBIGUOUS_URL.search(url):
+        return "URL holds a space, control character or backslash, which parsers read differently"
     parsed = urllib.parse.urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         return f"default-deny blocked unsafe scheme: {scheme}:"
     if not allow_network:
         return "network access disabled (allow_network=False)"
+    if "@" in parsed.netloc:
+        return "URL carries a user name or password before the host"
     host = parsed.hostname or ""
     if not host:
         return "missing hostname in HTTP URL"

@@ -260,6 +260,18 @@ class EvidenceTests(AuditCase):
         self.assertEqual([self.status(report, i) for i in "gcux"], ["linked", "linked", "unwired", "broken"])
         self.assertEqual(report.score["unwired"], 1)
 
+    def test_gate_evidence_must_name_a_gate(self) -> None:
+        settings = ("gate_timeout_s", "sandbox_network", "rules_file", "sandbox_cpu_seconds", "extra_cmds")
+        texts = [f"Never ship number {i}." for i in range(len(settings))]
+        self.write("factory.toml", '[gates]\nban_guard = true\nextra_cmds = ["true"]\n')
+        self.rules_file(*texts, "Never ship a ban.")
+        for name, text in zip(settings, texts):
+            self.entry(name, text, f"gate:{name}")
+        self.entry("real", "Never ship a ban.", "gate:ban_guard")
+        report = self.audit()
+        self.assertEqual({self.status(report, name) for name in settings}, {"broken"})
+        self.assertEqual(self.status(report, "real"), "linked")
+
     def test_evidence_reuse_cap(self) -> None:
         texts = ["Never print one.", "Never print two.", "Never print three."]
         self.rules_file(*texts)
@@ -279,6 +291,20 @@ class ProbeTests(AuditCase):
         self.assertEqual(self.status(self.audit(probe=True), "d"), "probed")
         self.assertEqual(self.status(self.audit(), "d"), "linked")
         self.assertIn("value * 2", (self.repo / "software_factory/calc.py").read_text())
+
+    def test_probe_that_only_breaks_the_syntax_proves_nothing(self) -> None:
+        self.rules_file(self.RULE)
+        self.entry("d", self.RULE, "test:tests/test_calc.py::CalcTests::test_double", probe=(
+            'file = "software_factory/calc.py"\nfind = "value * 2"\nreplace = "value * ("\n'))
+        self.commit()
+        self.assertEqual(self.status(self.audit(probe=True), "d"), "broken")
+
+    def test_probe_that_only_breaks_the_import_proves_nothing(self) -> None:
+        self.rules_file(self.RULE)
+        self.entry("d", self.RULE, "test:tests/test_calc.py::CalcTests::test_double", probe=(
+            'file = "software_factory/calc.py"\nfind = "def double"\nreplace = "import nowhere_at_all\\ndef double"\n'))
+        self.commit()
+        self.assertEqual(self.status(self.audit(probe=True), "d"), "broken")
 
     def test_probe_detects_hollow_test(self) -> None:
         self.rules_file(self.RULE)

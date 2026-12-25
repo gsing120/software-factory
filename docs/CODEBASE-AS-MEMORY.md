@@ -59,7 +59,8 @@ Take "Never hardcode user-specific home paths or API keys."
 
 Evidence kinds: `ban:RULE-ID`, `type:Name`, `test:path::Class::method`,
 `gate:lint`, `check:name`, `unwired:command` (works, but nothing runs it). One
-reference counts for at most two rules.
+reference counts for at most two rules. `gate:` must name a gate the factory has, and
+a probe must make the test fail, not merely stop the file from parsing or importing.
 
 ## Types
 

@@ -111,6 +111,33 @@ class BrakeTests(EngineCase):
         self.assertIn("SSRF", page["reasons"][0])
         self.assertEqual(self.runs(), [])
 
+    def test_url_that_two_parsers_read_differently_is_refused(self) -> None:
+        # urllib reads the host after the "@"; a browser treats "\\" as "/" and goes to 127.0.0.1.
+        for url in ("http://127.0.0.1\\@93.184.216.34/", "http://93.184.216.34\t/x", "http://93.184.216.34/a\nb",
+                    "http://user:pw@93.184.216.34/", "http://93.184.216.34/a b"):
+            with self.subTest(url=url):
+                self.assertEqual(self.browse(url)["verdict"], "rejected")
+                self.assertIsNotNone(browse._validate_http_url(url, allow_network=True, allow_private_hosts=False))
+        self.assertEqual(self.runs(), [])
+
+    def test_robots_checked_again_where_the_page_ended_up(self) -> None:
+        self.behave(final_url="http://93.184.216.35/closed")
+        self.robots.side_effect = lambda url, **_: ("robots_disallow" if "/closed" in url else "", 0.0)
+        page = self.browse()
+        self.assertEqual((page["verdict"], page["reasons"]), ("rejected", ["robots_disallow_final_url"]))
+        self.assertNotIn("text", page)
+
+    def test_flood_is_stopped_while_it_is_written(self) -> None:
+        limits = browse_engine.EngineLimits(timeout_s=20.0, max_bytes=100_000)
+        seen: list[int] = []
+        with (self.dir / "flood.bin").open("wb") as out:
+            browse_engine.run_measured(
+                [sys.executable, "-c", "import os\nwhile True: os.write(1, b'x' * 65536)"], env=self.env,
+                cwd=str(self.dir), limits=limits, stdout=out, stderr=out)
+            seen.append(os.fstat(out.fileno()).st_size)
+        self.assertGreater(seen[0], limits.max_bytes)  # still visible as over budget
+        self.assertLess(seen[0], limits.max_bytes + 200_000)
+
     def test_final_url_on_private_host_discards_output(self) -> None:
         self.behave(final_url="http://169.254.169.254/latest/meta-data")
         page = self.browse()

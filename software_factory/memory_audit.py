@@ -464,15 +464,16 @@ def _inspect_test(repo: Path, ref: str) -> _TestInfo:
     return _TestInfo(True, "exists, runs and asserts on package code", tuple(sorted(modules)))
 
 
-def _run_test(copy: Path, ref: str) -> int | None:
-    """Exit code of one test method in the copy, or ``None`` on timeout."""
+def _run_test(copy: Path, ref: str) -> tuple[int, str] | None:
+    """Exit code and output of one test method in the copy, or ``None`` on timeout."""
     path_text, _, qualified = ref.partition("::")
     path = Path(path_text)
     argv = [sys.executable, "-B", "-m", "unittest", f"{path.stem}.{qualified.replace('::', '.')}"]
     env = {"PATH": "/usr/bin:/bin", "HOME": str(copy), "PYTHONPATH": f"{copy}:{copy / path.parent}"}
     try:
-        return subprocess.run(argv, cwd=copy, env=env, capture_output=True, timeout=PROBE_TIMEOUT_S,
-                              check=False).returncode
+        done = subprocess.run(argv, cwd=copy, env=env, capture_output=True, timeout=PROBE_TIMEOUT_S,
+                              check=False)
+        return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
         return None
 
@@ -500,14 +501,21 @@ def _run_probe(repo: Path, ref: str, probe: Probe, imports: Sequence[str]) -> tu
         before = _run_test(copy, ref)
         if before is None:
             return False, RuleState.TIMEOUT, "the unchanged test run timed out"
-        if before != 0:
+        if before[0] != 0:
             return False, RuleState.BROKEN, "the test does not pass before the probe"
-        target.write_text(source.replace(probe.find, probe.replace), encoding="utf-8")
+        broken = source.replace(probe.find, probe.replace)
+        try:
+            ast.parse(broken)
+        except (SyntaxError, ValueError):
+            return False, RuleState.BROKEN, "the probe breaks the syntax, which any test would notice"
+        target.write_text(broken, encoding="utf-8")
         after = _run_test(copy, ref)
     if after is None:
         return False, RuleState.TIMEOUT, "the probe run timed out"
-    if after == 0:
+    if after[0] == 0:
         return False, RuleState.HOLLOW, "the test still passes with the code broken"
+    if "unittest.loader._FailedTest" in after[1] or not re.search(r"^Ran 1 test", after[1], re.M):
+        return False, RuleState.BROKEN, "the probe breaks the import, which any test would notice"
     return True, RuleState.PROBED, "the test fails when the code is broken"
 
 
@@ -533,6 +541,14 @@ def probe_passes(repo: Path, test_file: str) -> bool:
     return False
 
 
+# The settings that switch a gate on. Timeouts, paths and sandbox limits are not evidence of one.
+_GATE_FIELDS: Mapping[str, str] = {
+    "lint": "lint_cmd", "typecheck": "typecheck_cmd", "test": "test_cmd",
+    **{name: name for name in ("rattle_guard", "fastlane_guard", "ban_guard", "diff_weakening_guard",
+                               "unslop_guard", "sandbox_gates")},
+}
+
+
 def resolve_evidence(
     ref: str, repo: Path, policy: PolicySnapshot, *, probe: bool = False, probes: Sequence[Probe] = (),
 ) -> EvidenceResult:
@@ -551,10 +567,8 @@ def resolve_evidence(
             ok, status, detail = _run_probe(repo, name, match, info.imports)
     elif scheme == "gate":
         gates = _config_of(policy).gates
-        value = getattr(gates, f"{name}_cmd", None)
-        if value is None:
-            value = getattr(gates, name, None)
-        ok = bool(value)
+        field_name = _GATE_FIELDS.get(name, "")
+        ok = bool(field_name and getattr(gates, field_name))
         status = RuleState.LINKED if ok else RuleState.BROKEN
         detail = f"gate {name} is on" if ok else f"gate {name} is off, empty or unknown"
     elif scheme == "check":

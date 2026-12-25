@@ -18,7 +18,8 @@ sf improve doctor                             # hash chain and signatures
 ```
 
 Exit codes: `0` done, `1` refused (gate, broken chain or illegal move), `2` usage,
-`3` not eligible, `4` crash. MCP clients get `improve_log` and `improve_list`.
+`3` not eligible, `4` crash. MCP clients get `improve_log` and `improve_list`, and
+cannot choose the store: a model must not pick which file gets written.
 
 ## Where it lives
 
@@ -31,10 +32,11 @@ The first of these that applies:
 5. `.factory/improvements.jsonl` in the repository, reported as `local_fallback`
 
 A `.md` mirror sits beside it and is rewritten on every append. The `.jsonl` file is
-the source of truth. Nothing in it is ever rewritten: a repeat, a status change and
+the source of truth. A `.md` file that this tool did not write is never replaced; the
+command refuses instead. Nothing in the `.jsonl` is ever rewritten: a repeat, a status change and
 a link are new lines, each holding the hash of the one before. With
 `SF_RECEIPT_KEY` set every line is also signed, and `doctor` reports the log as
-anchored.
+anchored. If any line is unsigned it reports `anchored: false`.
 
 ## What it refuses
 
@@ -42,9 +44,10 @@ Every text field passes a gate before anything is written: credential
 assignments, private keys, key-shaped strings, phone-shaped numbers, health or
 identity record wording, personal-data lists, diffs, transcripts and anything over
 8,000 characters. A refusal names the pattern and never repeats the matched text.
-Home folders are stored as `~`. If `shared_memory.py` sits beside the store its
-gate runs too, except for a store inside a `.factory/` folder: a cloned repository
-must not be able to get its own Python run by shipping that file.
+Home folders are stored as `~`. The gate in `shared_memory.py` runs too, but only when
+the store sits in the shared-memory folder itself (`SF_SHARED_MEMORY_DIR`, or
+`~/workspace/shared-memory`). Beside any other store that file is never run: a cloned
+repository must not get its own Python run by shipping it.
 
 The patterns are blunt. Ordinary words such as "chart" or "sin" are refused; reword
 the entry rather than loosening the gate.
@@ -66,8 +69,11 @@ is an `error` rule with both samples.
 
 ## Limits
 
-- The chain shows that lines were not edited or removed. Without a key, someone
-  who can write the file can rebuild the whole chain.
+- The chain shows that lines were not edited, reordered or removed from the middle.
+  Without a key, someone who can write the file can rebuild the whole chain.
+- Lines cut off the end leave a shorter chain that still verifies, with or without a
+  key. Compare the event count with one you wrote down.
+- The credential patterns catch common shapes, not every secret.
 - The log needs `fcntl`, so it is read-only on non-POSIX systems.
 - Nothing calls it on its own yet. Hooks for Claude Code, Antigravity and Muse are
   a written plan, not installed.
