@@ -198,6 +198,7 @@ class FactoryEngine:
         start_monotonic = time.monotonic()
         in_flight: dict[Future[None], str] = {}
         budget_reason: str | None = None
+        pause_reason: str | None = None
 
         with ThreadPoolExecutor(max_workers=self.config.budget.max_parallel) as pool:
             while True:
@@ -217,16 +218,17 @@ class FactoryEngine:
                         self._log(f"[budget] STOP: {budget_reason}")
                         break
 
-                    slots = self.config.budget.max_parallel - len(in_flight)
-                    active_ids = set(in_flight.values())
-                    ready = select_runnable(state.orders, active_ids, slots)
-                    for order in ready:
-                        order.status = "running"
-                        fut = pool.submit(self._execute_order, state, order, start_monotonic)
-                        in_flight[fut] = order.id
-                        self.ledger.append_event("order_started", order_id=order.id, title=order.title)
-                    if ready:
-                        self.ledger.save_state(state)
+                    if not pause_reason:
+                        slots = self.config.budget.max_parallel - len(in_flight)
+                        active_ids = set(in_flight.values())
+                        ready = select_runnable(state.orders, active_ids, slots)
+                        for order in ready:
+                            order.status = "running"
+                            fut = pool.submit(self._execute_order, state, order, start_monotonic)
+                            in_flight[fut] = order.id
+                            self.ledger.append_event("order_started", order_id=order.id, title=order.title)
+                        if ready:
+                            self.ledger.save_state(state)
 
                 if not in_flight:
                     break
@@ -242,17 +244,30 @@ class FactoryEngine:
                             order.error = str(exc)
                             self.ledger.save_state(state)
                             self.ledger.append_event("order_crashed", order_id=oid, error=str(exc))
+                    else:
+                        with self._state_lock:
+                            order = state.order_map()[oid]
+                            if order.status == "pending" and order.error.startswith("auth:"):
+                                pause_reason = order.error
+                                self.ledger.save_state(state)
+                                self.ledger.append_event("order_paused", order_id=oid, reason=pause_reason)
 
         with self._state_lock:
             mark_blocked_dependents(state.orders)
             if not budget_reason:
-                statuses = {o.status for o in state.orders}
-                if all(s == "done" for s in statuses):
-                    state.status = "completed"
-                elif statuses & {"failed", "blocked"}:
-                    state.status = "failed"
+                if pause_reason:
+                    state.status = "paused"
+                    state.error = pause_reason
                 else:
-                    state.status = "completed"
+                    statuses = {o.status for o in state.orders}
+                    if all(s == "done" for s in statuses):
+                        state.status = "completed"
+                    elif statuses & {"failed", "blocked"}:
+                        state.status = "failed"
+                    elif "pending" in statuses:
+                        state.status = "paused"
+                    else:
+                        state.status = "completed"
             state.recompute_usage()
             try:
                 from .learning import promote_lessons

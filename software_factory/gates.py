@@ -330,7 +330,14 @@ def verify_sealed_integrity(root: Path, before: dict[str, str]) -> list[str]:
     base = Path(root).resolve()
     tampered: list[str] = []
     for norm, expected in sorted(before.items()):
-        target = (base / norm).resolve()
+        raw_target = base / norm
+        if raw_target.is_symlink():
+            tampered.append(norm)
+            continue
+        target = raw_target.resolve()
+        if not target.is_relative_to(base):
+            tampered.append(norm)
+            continue
         if not target.is_file():
             if expected != "__MISSING__":
                 tampered.append(norm)
@@ -485,11 +492,15 @@ def check_shield_gate(
     fail_under: int = 80,
 ) -> GateResult:
     """Run Rattle Shield security scan as a deterministic factory gate."""
-    from .shield import scan_diff_text, scan_repo
+    from .shield import scan_diff_text, scan_path
 
     start = time.monotonic()
-    rep = scan_diff_text(diff_text, repo_root=worktree_path) if diff_text.strip() else scan_repo(worktree_path, fail_under=fail_under)
-    passed = rep.get("verdict") == "win"
+    rep = (
+        scan_diff_text(diff_text, repo_root=worktree_path, fail_under=fail_under)
+        if diff_text.strip()
+        else scan_path(worktree_path, fail_under=fail_under)
+    )
+    passed = rep.get("verdict") in {"pass", "win"}
     msg = (
         f"rattle_shield verdict={rep.get('verdict')} score={rep.get('score')} "
         f"findings={len(rep.get('findings') or [])}"
@@ -602,15 +613,17 @@ def run_all_gates(
     if gate_config.fastlane_guard and fastlane_receipt.is_file():
         try:
             fl_data = json.loads(fastlane_receipt.read_text(encoding="utf-8"))
+            if not isinstance(fl_data, dict):
+                raise ValueError("fastlane-receipt must be a JSON object")
             verdict = str(fl_data.get("verdict") or (fl_data.get("payload") or {}).get("verdict") or "")
             sig_ok = True
             sig_err = ""
-            if "payload_sha256" in fl_data and isinstance(fl_data.get("payload"), dict):
+            if "payload_sha256" in fl_data or "signature_hmac_sha256" in fl_data or fl_data.get("tool") == "rattle-fastlane":
                 from .fastlane import verify_fastlane_receipt
                 sig_ok, sig_errs = verify_fastlane_receipt(fl_data)
                 if not sig_ok:
                     sig_err = "; ".join(sig_errs)
-        except (OSError, json.JSONDecodeError, ImportError):
+        except (OSError, json.JSONDecodeError, ImportError, ValueError):
             verdict = "unreadable"
             sig_ok = False
             sig_err = "unreadable receipt"
@@ -712,8 +725,8 @@ def verify_receipt_data(data: dict[str, Any], signing_key: str = "") -> tuple[bo
     """
     errors: list[str] = []
     expected_sha = data.get("payload_sha256")
-    if not expected_sha or not isinstance(expected_sha, str):
-        return False, ["missing payload_sha256 field"]
+    if not expected_sha or not isinstance(expected_sha, str) or not expected_sha.isascii():
+        return False, ["missing or invalid payload_sha256 field"]
 
     payload = {
         k: v
@@ -731,6 +744,8 @@ def verify_receipt_data(data: dict[str, Any], signing_key: str = "") -> tuple[bo
     if signing_key:
         if not present_sig:
             errors.append("missing signature_hmac_sha256 for provided signing key")
+        elif not isinstance(present_sig, str) or not present_sig.isascii():
+            errors.append("invalid signature_hmac_sha256 format")
         else:
             expected_sig = hmac.new(
                 signing_key.encode("utf-8"), canonical, hashlib.sha256

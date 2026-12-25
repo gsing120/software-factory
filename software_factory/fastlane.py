@@ -597,7 +597,7 @@ def verify_fastlane_receipt(
     if receipt.get("verdict") not in {"win", "inconclusive", "rejected"}:
         errors.append(f"invalid verdict: {receipt.get('verdict')!r}")
     expected_sha = receipt.get("payload_sha256")
-    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+    if not isinstance(expected_sha, str) or len(expected_sha) != 64 or not expected_sha.isascii():
         errors.append("missing or invalid payload_sha256")
         return False, errors
 
@@ -615,6 +615,8 @@ def verify_fastlane_receipt(
         sig = receipt.get("signature_hmac_sha256", "")
         if not isinstance(sig, str) or not sig:
             errors.append("missing signature_hmac_sha256 for provided signing_key")
+        elif not sig.isascii():
+            errors.append("invalid signature_hmac_sha256 format")
         else:
             expected_sig = hmac.new(
                 signing_key.encode("utf-8"), canonical, hashlib.sha256

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -212,7 +213,7 @@ def audit_repo(repo_root: Path, config: FactoryConfig | None = None) -> DoctorRe
                 else f"ban_guard rule self-test failed: {rule_errors[0] if rule_errors else 'no rules'}"
             )
             ban_fix = "" if ban_ok else "Run `sf rules test` and fix failing rule patterns."
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, re.error) as exc:
             ban_ok = False
             ban_detail = f"failed loading ban rules: {exc}"
             ban_fix = "Run `sf rules init` to generate a valid .factory/rules.toml."

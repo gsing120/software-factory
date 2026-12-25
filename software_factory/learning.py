@@ -340,11 +340,13 @@ def _build_rule_from_archetype(lesson: FailureLesson) -> BanRule | None:
 def _render_test_stub(lesson: FailureLesson) -> str:
     slug = _slug_id(lesson.id)
     cls_name = "LessonRegression" + "".join(part.capitalize() for part in slug.split("_"))
-    globs = ", ".join(lesson.file_globs) if lesson.file_globs else "*"
-    snippet = lesson.sample_bad_snippet.strip()
-    snippet_comment = f"    # Sample failing snippet: {snippet[:120]}\n" if snippet else ""
-    safe_lesson = lesson.lesson.replace('"', "'")
-    safe_sig = lesson.signature.replace('"', "'")
+    globs = " ".join(
+        (", ".join(lesson.file_globs) if lesson.file_globs else "*").split()
+    ).replace('"""', "'''")
+    snippet = " ".join(lesson.sample_bad_snippet.split())
+    snippet_comment = f"        # Sample failing snippet: {snippet[:120]}\n" if snippet else ""
+    lesson_lit = repr(lesson.lesson)
+    sig_lit = repr(lesson.signature)
     return (
         '"""Auto-generated regression test stub from recurring factory lesson."""\n\n'
         "from __future__ import annotations\n\n"
@@ -352,8 +354,8 @@ def _render_test_stub(lesson: FailureLesson) -> str:
         f"class {cls_name}(unittest.TestCase):\n"
         f'    """Lesson {lesson.id} ({lesson.hit_count}x) for scope: {globs}."""\n\n'
         f"    def test_regression_{slug}(self) -> None:\n"
-        f'        lesson_summary = "{safe_lesson}"\n'
-        f'        signature = "{safe_sig}"\n'
+        f"        lesson_summary = {lesson_lit}\n"
+        f"        signature = {sig_lit}\n"
         f"{snippet_comment}"
         "        self.assertTrue(bool(lesson_summary))\n"
         "        self.assertTrue(bool(signature))\n"

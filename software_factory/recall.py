@@ -25,8 +25,10 @@ import math
 import subprocess
 import re
 import statistics
+import sys
 import time
 from collections import Counter, defaultdict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -80,41 +82,47 @@ _SUFFIX_RULES: tuple[tuple[str, str, int], ...] = (
 )
 
 
+@lru_cache(maxsize=32768)
 def _stem(token: str) -> str:
     """Lightweight deterministic English suffix stemmer (pure stdlib)."""
     if len(token) <= 3 or "_" in token or token.isdigit():
-        return token
+        return sys.intern(token)
     for suffix, repl, min_base in _SUFFIX_RULES:
         if token.endswith(suffix):
             base = token[: -len(suffix)]
             if len(base) >= min_base:
                 if suffix == "s" and token.endswith(("ss", "us", "is")):
-                    return token
+                    return sys.intern(token)
                 # Collapse doubled trailing consonant after stripping -ing/-ed/-er
                 if suffix in ("ing", "ed", "er") and len(base) >= 3 and base[-1] == base[-2] and base[-1] not in "lsz":
                     base = base[:-1]
-                return base + repl
-    return token
+                return sys.intern(base + repl)
+    return sys.intern(token)
+
+
+@lru_cache(maxsize=32768)
+def _token_trigrams(token: str) -> tuple[str, ...]:
+    padded = f"#{token}#"
+    return tuple(sys.intern("~" + padded[i:i + 3]) for i in range(len(padded) - 2))
 
 
 def _tokens(text: str) -> list[str]:
-    return [t for t in _TOKEN.findall(text.lower()) if t not in _STOP and len(t) > 1]
+    return [sys.intern(t) for t in _TOKEN.findall(text.lower()) if t not in _STOP and len(t) > 1]
 
 
 def _stemmed_tokens(tokens: list[str]) -> list[str]:
     return [_stem(t) for t in tokens]
 
 
-def _features(tokens: list[str]) -> Counter:
-    feats: Counter = Counter()
+def _features(tokens: list[str]) -> dict[str, float]:
+    feats: dict[str, float] = {}
     for token in tokens:
-        feats[token] += 2.0
+        feats[token] = feats.get(token, 0.0) + 2.0
         st = _stem(token)
         if st != token:
-            feats[st] += 1.2
-        padded = f"#{token}#"
-        for i in range(len(padded) - 2):
-            feats["~" + padded[i:i + 3]] += 0.5
+            feats[st] = feats.get(st, 0.0) + 1.2
+        for tg in _token_trigrams(token):
+            feats[tg] = feats.get(tg, 0.0) + 0.5
     return feats
 
 
@@ -184,25 +192,25 @@ class RecallIndex:
         return removed
 
     def build(self) -> "RecallIndex":
-        df: Counter = Counter()
-        bm25_df: Counter = Counter()
-        raw_vectors: list[Counter] = []
+        df: dict[str, int] = {}
+        bm25_df: dict[str, int] = {}
         self._bm25_tf = []
         self._doc_lens = []
 
         for chunk in self.chunks:
             toks = chunk["tokens"]
-            stems = _stemmed_tokens(toks)
-            tf = Counter(stems)
+            tf: dict[str, int] = {}
+            for tok in toks:
+                term = _stem(tok)
+                tf[term] = tf.get(term, 0) + 1
             self._bm25_tf.append(tf)
-            self._doc_lens.append(len(stems))
+            self._doc_lens.append(len(toks))
             for term in tf:
-                bm25_df[term] += 1
+                bm25_df[term] = bm25_df.get(term, 0) + 1
 
             feats = _features(toks)
-            raw_vectors.append(feats)
             for feat in feats:
-                df[feat] += 1
+                df[feat] = df.get(feat, 0) + 1
 
         total = max(len(self.chunks), 1)
         self._avgdl = (sum(self._doc_lens) / len(self._doc_lens)) if self._doc_lens else 1.0
@@ -218,21 +226,25 @@ class RecallIndex:
         self._token_sets = []
         self._source_multipliers = []
 
-        for idx, feats in enumerate(raw_vectors):
-            vector = {f: (1 + math.log(c)) * self._idf.get(f, 0.0) for f, c in feats.items()}
+        idf_map = self._idf
+        for idx, chunk in enumerate(self.chunks):
+            chunk_toks = chunk["tokens"]
+            feats = _features(chunk_toks)
+            vector = {f: (1 + math.log(c)) * idf_map.get(f, 0.0) for f, c in feats.items()}
             norm = math.sqrt(sum(v * v for v in vector.values())) or 1.0
             self._vectors.append({f: v / norm for f, v in vector.items()})
-            chunk_toks = self.chunks[idx]["tokens"]
             self._token_sets.append(frozenset(chunk_toks) | frozenset(_stemmed_tokens(chunk_toks)))
-            source = self.chunks[idx]["source"]
+            source = chunk["source"]
             if source.startswith("contracts/") or source.startswith("docs/"):
                 self._source_multipliers.append(1.25)
             elif source.startswith("tests/") or "/test_" in source:
                 self._source_multipliers.append(0.55)
             else:
                 self._source_multipliers.append(1.0)
+            # Only index token/stem postings; trigram fallback scans _vectors on rare misses.
             for feat in feats:
-                self._postings[feat].append(idx)
+                if not feat.startswith("~"):
+                    self._postings[feat].append(idx)
         return self
 
     def _matches_filters(self, chunk: dict[str, Any], filters: dict[str, Any] | None) -> bool:
@@ -312,10 +324,12 @@ class RecallIndex:
             if hits_for_token:
                 candidates.update(hits_for_token)
         if not candidates:
-            for feat in qfeats:
-                hits_for_feat = postings.get(feat)
-                if hits_for_feat:
-                    candidates.update(hits_for_feat)
+            q_trigrams = [f for f in qfeats if f.startswith("~")]
+            for idx, vec in enumerate(self._vectors):
+                for feat in q_trigrams:
+                    if feat in vec:
+                        candidates.add(idx)
+                        break
         vectors = self._vectors
         token_sets = self._token_sets
         multipliers = self._source_multipliers
@@ -604,7 +618,7 @@ def verify_recall_receipt(receipt: dict[str, Any], signing_key: str = "") -> tup
     if receipt.get("verdict") not in {"win", "rejected"}:
         errors.append(f"invalid verdict: {receipt.get('verdict')!r}")
     expected_sha = receipt.get("payload_sha256")
-    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+    if not isinstance(expected_sha, str) or len(expected_sha) != 64 or not expected_sha.isascii():
         errors.append("missing or invalid payload_sha256")
         return False, errors
 
@@ -622,6 +636,8 @@ def verify_recall_receipt(receipt: dict[str, Any], signing_key: str = "") -> tup
         sig = receipt.get("signature_hmac_sha256", "")
         if not isinstance(sig, str) or not sig:
             errors.append("missing signature_hmac_sha256 for provided signing_key")
+        elif not sig.isascii():
+            errors.append("invalid signature_hmac_sha256 format")
         else:
             expected_sig = hmac.new(
                 signing_key.encode("utf-8"), canonical, hashlib.sha256

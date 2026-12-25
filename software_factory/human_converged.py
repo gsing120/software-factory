@@ -128,25 +128,66 @@ class GuideHair:
                          for a in range(3))
             roots.append(root)  # type: ignore[arg-type]
         self.strand_roots = roots
+        hx, hy, hz = HEAD_CENTER
+        erx = HEAD_RADII[0] + 0.004
+        ery = HEAD_RADII[1] + 0.004
+        erz = HEAD_RADII[2] + 0.004
+        n_knots = self.knots
+        fs = [k / (n_knots - 1) for k in range(n_knots)]
+        pos_list: list[float] = []
+        col_list: list[float] = []
+        guide_list: list[int] = []
+        pos_ext = pos_list.extend
+        col_ext = col_list.extend
+        guide_app = guide_list.append
+        sqrt = math.sqrt
+        collisions = self.collisions_resolved
+        n_children = self.children_per_guide
+
         for g, root in enumerate(roots):
             flow = self._guide_flow(root, g)
-            for c in range(self.children_per_guide):
-                h1, h2, h3 = (_hash01(g * 131 + c, s) for s in (1, 2, 3))
-                off = ((h1 - 0.5) * 0.010, (h2 - 0.5) * 0.010,
-                       (h3 - 0.5) * 0.006)
+            base_g = g * 131
+            for c in range(n_children):
+                seed_idx = base_g + c
+                h1 = _hash01(seed_idx, 1)
+                h2 = _hash01(seed_idx, 2)
+                h3 = _hash01(seed_idx, 3)
+                ox = (h1 - 0.5) * 0.010
+                oy = (h2 - 0.5) * 0.010
+                oz = (h3 - 0.5) * 0.006
                 clump_pull = 0.55 + 0.4 * h2
-                for k in range(self.knots):
-                    f = k / (self.knots - 1)
+                shade = 0.75 + 0.45 * h3
+                cr, cg, cb = 0.20 * shade, 0.14 * shade, 0.10 * shade
+                for k in range(n_knots):
                     gp = flow[k]
-                    # children converge toward guide tip (clumping)
-                    spread = (1 - f * clump_pull)
-                    p = (gp[0] + off[0] * spread, gp[1] + off[1] * spread,
-                         gp[2] + off[2] * spread)
-                    p = self._collide(p)
-                    shade = 0.75 + 0.45 * h3
-                    self.buffers.append(
-                        p, color=(0.20 * shade, 0.14 * shade, 0.10 * shade))
-                    self.guide_of.append(g)
+                    spread = 1.0 - fs[k] * clump_pull
+                    px = gp[0] + ox * spread
+                    py = gp[1] + oy * spread
+                    pz = gp[2] + oz * spread
+                    rx = (px - hx) / erx
+                    ry = (py - hy) / ery
+                    rz = (pz - hz) / erz
+                    d2 = rx * rx + ry * ry + rz * rz
+                    if d2 < 1.0 and pz > 1.50:
+                        scale = 1.0 / max(sqrt(d2), 1e-6)
+                        px = hx + rx * scale * erx
+                        py = hy + ry * scale * ery
+                        pz = hz + rz * scale * erz
+                        collisions += 1
+                    if pz < 1.455 and abs(px) > 0.09:
+                        pz = 1.455
+                        collisions += 1
+                    pos_ext((px, py, pz))
+                    col_ext((cr, cg, cb))
+                    guide_app(g)
+
+        total_verts = len(guide_list)
+        self.collisions_resolved = collisions
+        self.buffers.positions.extend(pos_list)
+        self.buffers.normals.extend((0.0, 0.0, 1.0) * total_verts)
+        self.buffers.colors.extend(col_list)
+        self.buffers.ao.extend([1.0] * total_verts)
+        self.guide_of.extend(guide_list)
         return self
 
     def _guide_flow(self, root: Vec, g: int) -> list[Vec]:

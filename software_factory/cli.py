@@ -30,7 +30,7 @@ from .config import (
 )
 from .doctor import audit_repo
 from .engine import FactoryEngine
-from .fastlane import benchmark_commands, demo_fastlane, plan_fastlane, scan_repo
+from .fastlane import benchmark_commands, build_fastlane_receipt, demo_fastlane, plan_fastlane, scan_repo
 from .gates import verify_receipt_file
 from .intake import fetch_github_issues, parse_markdown_spec
 from .learning import (
@@ -287,12 +287,16 @@ def _cmd_fast(args: argparse.Namespace) -> int:
             args.before, args.after, cwd=repo, runs=args.runs,
             min_speedup=args.min_speedup, max_memory_ratio=args.max_memory_ratio,
         )
+        receipt = build_fastlane_receipt(
+            verdict,
+            signing_key=os.environ.get("SF_RECEIPT_KEY", ""),
+        )
         receipt_dir = repo / ".factory"
         receipt_dir.mkdir(parents=True, exist_ok=True)
         (receipt_dir / "fastlane-receipt.json").write_text(
-            json.dumps(verdict.to_dict(), indent=2), encoding="utf-8")
+            json.dumps(receipt, indent=2), encoding="utf-8")
         if args.json:
-            print(json.dumps(verdict.to_dict(), indent=2))
+            print(json.dumps(receipt, indent=2))
         else:
             print(f"Fastlane verdict: {verdict.verdict} | {verdict.before_median_s*1000:.1f}ms -> "
                   f"{verdict.after_median_s*1000:.1f}ms ({verdict.speedup:.2f}x) | "

@@ -453,8 +453,18 @@ class FactoryConfig:
             f'runner = "{self.runner}"',
             f'spine = "{self.spine}"',
             f'routing_preset = "{self.routing_preset}"',
-            f'base_branch = "{self.base_branch}"',
+            f'base_branch = "{_toml_escape(self.base_branch)}"',
             f"keep_failed_worktrees = {'true' if self.keep_failed_worktrees else 'false'}",
+        ]
+        if self.agy_bin:
+            lines.append(f'agy_bin = "{_toml_escape(self.agy_bin)}"')
+        if self.cmd_template:
+            lines.append(f'cmd_template = "{_toml_escape(self.cmd_template)}"')
+        if self.agent_timeout_s != 300:
+            lines.append(f"agent_timeout_s = {int(self.agent_timeout_s)}")
+        if self.sealed_files:
+            lines.append("sealed_files = [" + ", ".join(f'"{_toml_escape(p)}"' for p in self.sealed_files) + "]")
+        lines.extend([
             "",
             "[budget]",
             f"max_total_tokens = {self.budget.max_total_tokens}",
@@ -472,7 +482,11 @@ class FactoryConfig:
             "ban_packs = [" + ", ".join(f'"{_toml_escape(p)}"' for p in self.gates.ban_packs) + "]",
             f'rules_file = "{_toml_escape(self.gates.rules_file)}"',
             f"diff_weakening_guard = {'true' if self.gates.diff_weakening_guard else 'false'}",
-        ]
+        ])
+        if self.gates.extra_cmds:
+            lines.append("extra_cmds = [" + ", ".join(f'"{_toml_escape(c)}"' for c in self.gates.extra_cmds) + "]")
+        if self.gates.gate_timeout_s != 180:
+            lines.append(f"gate_timeout_s = {int(self.gates.gate_timeout_s)}")
         if self.gates.rattle_guard:
             lines.append("rattle_guard = true")
         if self.gates.fastlane_guard:

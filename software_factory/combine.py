@@ -76,7 +76,9 @@ def worth_it2(hotspots: list[dict[str, Any]], recording: dict[str, Any]) -> dict
         name = str(h.get("function", h.get("name", "")))
         weight = float(h.get("weight", h.get("score", 1.0)) or 1.0)
         rec = roi_by_name.get(name, {})
-        duration = float(rec.get("total_ms", rec.get("duration_ms", 0.0)) or 0.0)
+        duration = float(
+            rec.get("total_duration_ms", rec.get("total_ms", rec.get("duration_ms", 0.0))) or 0.0
+        )
         ranked.append({**h, "recorded_ms": duration,
                        "combined_score": round(weight * (1.0 + duration), 4),
                        "confirmed": duration > 0})

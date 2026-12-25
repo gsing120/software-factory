@@ -1102,6 +1102,15 @@ def format_proof_manifest_for_review(
     return "\n".join(lines)
 
 
+def _receipt_allowed_root(resolved_receipt: Path) -> Path:
+    """Return the root directory that a receipt's proofs may reference."""
+    if resolved_receipt.parent.name == "receipts" and resolved_receipt.parent.parent.name == ".factory":
+        return resolved_receipt.parent.parent.parent
+    if resolved_receipt.parent.name == ".factory":
+        return resolved_receipt.parent.parent
+    return resolved_receipt.parent
+
+
 def _resolve_proof_dir(receipt_data: dict[str, Any], receipt_path: Path) -> Path:
     resolved_receipt = Path(receipt_path).resolve()
     raw_proof_dir = str(receipt_data.get("proof_dir", "") or "").strip()
@@ -1144,8 +1153,18 @@ def verify_proof_artifacts(
     if not isinstance(raw_proofs, list):
         return ["receipt 'proofs' field must be a list"]
 
+    raw_proof_dir = str(receipt_data.get("proof_dir", "") or "").strip()
+    if raw_proof_dir:
+        norm_proof_dir = raw_proof_dir.replace("\\", "/")
+        if ".." in Path(norm_proof_dir).parts:
+            return ["proof_dir escapes receipt directory"]
+
+    resolved_receipt = Path(receipt_path).resolve()
+    allowed_root = _receipt_allowed_root(resolved_receipt)
     proof_dir = _resolve_proof_dir(receipt_data, Path(receipt_path))
     proof_dir_resolved = proof_dir.resolve()
+    if not proof_dir_resolved.is_relative_to(allowed_root):
+        return ["proof_dir escapes receipt directory"]
     errors: list[str] = []
 
     for idx, entry in enumerate(raw_proofs):
@@ -1158,7 +1177,12 @@ def verify_proof_artifacts(
             errors.append(f"proof[{idx}]: missing 'path' field")
             continue
 
-        artifact_path = (proof_dir_resolved / rel_path).resolve()
+        raw_artifact_path = proof_dir_resolved / rel_path
+        if raw_artifact_path.is_symlink():
+            errors.append(f"{rel_path}: symlink proof artifact rejected")
+            continue
+
+        artifact_path = raw_artifact_path.resolve()
         if not artifact_path.is_relative_to(proof_dir_resolved):
             errors.append(f"{rel_path}: path escapes proof directory")
             continue
@@ -1175,16 +1199,20 @@ def verify_proof_artifacts(
 
         expected_size = entry.get("size_bytes")
         if expected_size is not None:
-            try:
-                expected_size_int = int(expected_size)
-            except (TypeError, ValueError):
+            if isinstance(expected_size, bool):
                 errors.append(f"{rel_path}: invalid size_bytes value {expected_size!r}")
+                expected_size_int = None
             else:
-                if len(data) != expected_size_int:
-                    errors.append(
-                        f"{rel_path}: size_bytes mismatch "
-                        f"(expected {expected_size_int}, actual {len(data)})"
-                    )
+                try:
+                    expected_size_int = int(expected_size)
+                except (TypeError, ValueError):
+                    errors.append(f"{rel_path}: invalid size_bytes value {expected_size!r}")
+                    expected_size_int = None
+            if expected_size_int is not None and len(data) != expected_size_int:
+                errors.append(
+                    f"{rel_path}: size_bytes mismatch "
+                    f"(expected {expected_size_int}, actual {len(data)})"
+                )
 
         expected_sha = str(entry.get("sha256", "")).strip()
         actual_sha = _sha256_bytes(data)

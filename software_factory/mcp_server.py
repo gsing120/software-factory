@@ -1150,11 +1150,23 @@ def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
             "error": {"code": code, "message": message}}
 
 
-def handle_message(message: dict[str, Any]) -> dict[str, Any] | None:
-    method = str(message.get("method") or "")
+def handle_message(message: Any) -> dict[str, Any] | None:
+    if not isinstance(message, dict):
+        return _error(None, -32600, "invalid request: expected JSON object")
+    raw_method = message.get("method")
     request_id = message.get("id")
-    params = message.get("params") or {}
-    meta = params.get("_meta") or {}
+    if not isinstance(raw_method, str) or not raw_method:
+        return _error(request_id, -32600, "invalid request: method must be a non-empty string")
+    method = raw_method
+    raw_params = message.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return _error(request_id, -32602, "invalid params: expected JSON object")
+    raw_meta = params.get("_meta")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
     new_style = method == "server/discover" or "protocolVersion" in meta
 
     if method == "notifications/initialized":
@@ -1183,8 +1195,15 @@ def handle_message(message: dict[str, Any]) -> dict[str, Any] | None:
         spec = TOOLS.get(name)
         if spec is None:
             return _error(request_id, -32602, f"unknown tool: {name}")
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            tool_args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            tool_args = raw_args
+        else:
+            return _error(request_id, -32602, "invalid tool arguments: expected JSON object")
         try:
-            output = _jsonable(spec["handler"](params.get("arguments") or {}))
+            output = _jsonable(spec["handler"](tool_args))
         except Exception as exc:  # tool errors are results, not crashes
             return _result(request_id, {
                 "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
@@ -1210,6 +1229,8 @@ def serve(stdin: Any = None, stdout: Any = None) -> int:
         try:
             message = json.loads(line)
         except json.JSONDecodeError:
+            stdout.write(json.dumps(_error(None, -32700, "parse error")) + "\n")
+            stdout.flush()
             continue
         response = handle_message(message)
         if response is not None:

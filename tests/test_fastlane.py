@@ -34,9 +34,9 @@ class FastlaneTests(unittest.TestCase):
     def test_benchmark_win_requires_identical_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "slow.py").write_text("print(sum(range(2000000)))\n", encoding="utf-8")
-            (root / "fast.py").write_text("print(1999999000000)\n", encoding="utf-8")
-            verdict = benchmark_commands("python3 slow.py", "python3 fast.py", cwd=root, runs=5)
+            (root / "slow.py").write_text("print(sum(i * i for i in range(1200000)))\n", encoding="utf-8")
+            (root / "fast.py").write_text("print(1200000 * 1199999 * 2399999 // 6)\n", encoding="utf-8")
+            verdict = benchmark_commands(f"{sys.executable} -S slow.py", f"{sys.executable} -S fast.py", cwd=root, runs=5)
             self.assertEqual(verdict.verdict, "win")
             self.assertTrue(verdict.output_same)
             self.assertGreater(verdict.speedup, 1.10)
@@ -90,16 +90,16 @@ class FastlaneTests(unittest.TestCase):
 
             # Ignoring volatile timestamp makes baseline deterministic
             (root / "slow_ts.py").write_text(
-                "import time; s = sum(range(1500000)); print('ts=' + str(time.time_ns()), s)\n",
+                "import time; s = sum(i * i for i in range(1200000)); print('ts=' + str(time.time_ns()), s)\n",
                 encoding="utf-8",
             )
             (root / "fast_ts.py").write_text(
-                "import time; print('ts=' + str(time.time_ns()), 1124999250000)\n",
+                "import time; print('ts=' + str(time.time_ns()), 1200000 * 1199999 * 2399999 // 6)\n",
                 encoding="utf-8",
             )
             v2 = benchmark_commands(
-                f"{sys.executable} slow_ts.py",
-                f"{sys.executable} fast_ts.py",
+                f"{sys.executable} -S slow_ts.py",
+                f"{sys.executable} -S fast_ts.py",
                 cwd=root,
                 runs=3,
                 warmup=0,
@@ -149,27 +149,27 @@ class FastlaneTests(unittest.TestCase):
     def test_check_cmd_passes_and_rejects_on_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "slow.py").write_text("print(sum(range(1500000)))\n", encoding="utf-8")
-            (root / "fast.py").write_text("print(1124999250000)\n", encoding="utf-8")
+            (root / "slow.py").write_text("print(sum(i * i for i in range(1200000)))\n", encoding="utf-8")
+            (root / "fast.py").write_text("print(1200000 * 1199999 * 2399999 // 6)\n", encoding="utf-8")
 
             ok_v = benchmark_commands(
-                f"{sys.executable} slow.py",
-                f"{sys.executable} fast.py",
+                f"{sys.executable} -S slow.py",
+                f"{sys.executable} -S fast.py",
                 cwd=root,
                 runs=3,
                 warmup=0,
-                check_cmd=f"{sys.executable} -c 'assert 1 + 1 == 2'",
+                check_cmd=f"{sys.executable} -S -c 'assert 1 + 1 == 2'",
             )
             self.assertTrue(ok_v.checks_pass)
             self.assertEqual(ok_v.verdict, "win")
 
             bad_v = benchmark_commands(
-                f"{sys.executable} slow.py",
-                f"{sys.executable} fast.py",
+                f"{sys.executable} -S slow.py",
+                f"{sys.executable} -S fast.py",
                 cwd=root,
                 runs=3,
                 warmup=0,
-                check_cmd=f"{sys.executable} -c 'import sys; sys.exit(1)'",
+                check_cmd=f"{sys.executable} -S -c 'import sys; sys.exit(1)'",
             )
             self.assertFalse(bad_v.checks_pass)
             self.assertEqual(bad_v.verdict, "rejected")

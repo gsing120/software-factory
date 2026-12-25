@@ -45,8 +45,10 @@ def truncate_to_tokens(text: str, max_tokens: int, suffix: str = "\n...[truncate
         return ""
     if estimate_tokens(text) <= max_tokens:
         return text
-    char_budget = max(0, max_tokens * 4 - len(suffix))
-    return text[:char_budget] + suffix
+    max_chars = max_tokens * 4
+    if max_chars <= len(suffix):
+        return text[:max_chars]
+    return text[: max_chars - len(suffix)] + suffix
 
 
 def _python_outline(path: Path) -> list[str]:

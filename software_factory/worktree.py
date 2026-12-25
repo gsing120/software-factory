@@ -76,7 +76,7 @@ def sanitized_env(
 
 def _git(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", *args],
+        ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -161,15 +161,38 @@ class WorktreeManager:
             if not rel:
                 continue
             full = worktree_path / rel
+            if full.is_symlink():
+                try:
+                    link_target = os.readlink(full)
+                except OSError:
+                    link_target = "<unreadable>"
+                chunks.append(
+                    f"diff --git a/{rel} b/{rel}\nnew file mode 120000\n"
+                    f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1 @@\n+{link_target}"
+                )
+                continue
             if not full.is_file():
                 continue
             try:
-                content = full.read_text(encoding="utf-8", errors="ignore")
+                raw = full.read_bytes()
             except OSError:
                 continue
+            if b"\x00" in raw[:4096]:
+                chunks.append(
+                    f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n"
+                    f"Binary files /dev/null and b/{rel} differ"
+                )
+                continue
+            content = raw.decode("utf-8", errors="ignore")
             lines = content.splitlines()
-            body = "\n".join(f"+{ln}" for ln in lines[:200])
-            chunks.append(f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n{body}")
+            if not lines:
+                chunks.append(f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}")
+                continue
+            body = "\n".join(f"+{ln}" for ln in lines)
+            chunks.append(
+                f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n"
+                f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n{body}"
+            )
         return "\n\n".join(chunks)
 
     def commit_all(self, worktree_path: Path, message: str) -> str | None:
@@ -201,7 +224,7 @@ class WorktreeManager:
 
         Returns ``(ok, merge_sha_or_empty, error_message)``.
         """
-        with self._merge_lock:
+        with self._git_lock:
             current = self.current_branch()
             if current != target_branch:
                 co = _git(["checkout", target_branch], self.repo_root, check=False)
