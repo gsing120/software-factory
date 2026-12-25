@@ -1331,7 +1331,8 @@ def bench_markdown(report: dict[str, Any]) -> str:
         f"- Speed proofs vs naive baselines: **{report.get('speedup_geomean', 1.0)}x** geometric mean, "
         f"**{report.get('speedup_peak', 1.0)}x** peak measured speedup",
         f"- Cheat & vulnerability accuracy: **{r_acc.get('tp', 0)}/{acc.get('hostile_cases', 0)} "
-        f"({r_acc.get('catch_rate', 0.0) * 100:.0f}%) caught, {r_acc.get('false_positive_rate', 0.0) * 100:.0f}% FPR** "
+        f"({r_acc.get('catch_rate', 0.0) * 100:.0f}%) caught, {r_acc.get('false_positive_rate', 0.0) * 100:.0f}% FPR "
+        f"on our own {acc.get('hostile_cases', 0)} cases** "
         f"(vs naive baseline {n_acc.get('tp', 0)}/{acc.get('hostile_cases', 0)})",
         "- Token cost of this bench: **0**",
         "",
