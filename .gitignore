@@ -34,3 +34,7 @@ neon-orchestrator-*.log
 **/target/
 *.rlib
 *.rmeta
+
+# sf improve local fallback store
+.factory/improvements.jsonl*
+.factory/improvements.md

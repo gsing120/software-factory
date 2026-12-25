@@ -2712,6 +2712,139 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return report.exit_code
 
 
+def _improve_incident(args: argparse.Namespace) -> dict[str, object]:
+    return {
+        "agent": args.agent, "model": args.model, "route": args.route, "project": args.project,
+        "repo": args.repo_name, "task": args.task, "work_order": args.work_order, "running": args.running,
+        "failed": {"signature": args.signature, "detail": args.detail},
+        "why": {"root_cause": args.root_cause, "evidence": list(args.evidence)},
+        "unhealed": {"heal_attempted": args.heal_attempted, "classification": args.classification,
+                     "missing": args.missing, "reason": args.unhealed_reason},
+        "prevention": {"kind": args.prevention_kind, "suggestion": args.suggestion, "pattern": args.pattern,
+                       "sample_bad": args.sample_bad, "sample_good": args.sample_good},
+        "severity": args.severity,
+    }
+
+
+def _cmd_improve(args: argparse.Namespace) -> int:
+    from . import improve
+
+    try:
+        return _run_improve(args)
+    except improve.NotEligible as exc:
+        print(f"not eligible: {exc}", file=sys.stderr)
+        return 3
+    except improve.ImproveError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # exit 4 is the contract for a crash, never a traceback read as a finding
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 4
+
+
+def _run_improve(args: argparse.Namespace) -> int:
+    from . import improve
+    from .lifecycle import ImproveStatus, parse_state
+
+    store = improve.ImproveStore.resolve(Path("."), explicit=args.store)
+    action = args.improve_cmd
+    if action == "log":
+        if args.from_file:
+            data = json.loads(Path(args.from_file).read_text(encoding="utf-8"))
+            incidents = data.get("incidents", [data]) if isinstance(data, dict) else data
+        elif args.agent and args.signature:
+            incidents = [_improve_incident(args)]
+        else:
+            print("improve log needs --from-file, or --agent, --signature and the other fields", file=sys.stderr)
+            return 2
+        results = [store.log(item) for item in incidents]
+        if args.json:
+            print(json.dumps(results[0] if len(results) == 1 else results, indent=2))
+        else:
+            for result in results:
+                if result["ok"]:
+                    seen = "seen before" if result["deduped"] else "new"
+                    print(f"{result['id']}  hits {result['hit_count']}  ({seen})")
+                else:
+                    print("refused: " + "; ".join(str(r) for r in result["reasons"]), file=sys.stderr)
+            if store.local_fallback:
+                print(f"store: local_fallback ({store.path})", file=sys.stderr)
+        return 0 if all(r["ok"] for r in results) else 1
+    if action == "list":
+        views = improve.rank(store.fold())
+        if args.status:
+            views = [v for v in views if v.status is parse_state(ImproveStatus, args.status)]
+        if args.project:
+            views = [v for v in views if args.project in v.projects]
+        rows = [v.to_dict() for v in views[: args.limit]]
+        if args.json:
+            print(json.dumps({"store": str(store.path), "local_fallback": store.local_fallback,
+                              "total": len(views), "incidents": rows}, indent=2))
+        else:
+            for row in rows:
+                print(f"{row['id']}  {row['status']:8s} score {row['score']:3d}  hits {row['hit_count']}  "
+                      f"{row['severity']:8s} {row['signature']}")
+            print(f"{len(rows)} of {len(views)} incidents in {store.path}"
+                  + (" (local_fallback)" if store.local_fallback else ""))
+        return 0
+    if action == "doctor":
+        report = store.doctor()
+        print(json.dumps(report, indent=2) if args.json else
+              f"events {report['events']}  anchored {report['anchored']}  "
+              f"{'ok' if report['ok'] else 'BROKEN: ' + '; '.join(report['errors'])}")
+        return 0 if report["ok"] else 1
+    if action == "triage":
+        result = improve.triage(store, limit=args.limit)
+    elif action == "apply":
+        result = improve.apply(store, args.id, Path(args.repo).resolve(), by="factory")
+    elif action == "verify":
+        result = improve.verify(store, args.id, Path(args.receipt), by="factory", repo=Path(args.repo).resolve())
+    else:
+        result = store.transition(args.id, ImproveStatus.REJECTED, by="gurvir", note=args.note)
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _add_improve_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    top = sub.add_parser("improve", help="Shared log of failures self-heal did not fix, and the check each needs")
+    actions = top.add_subparsers(dest="improve_cmd", required=True)
+
+    def action(name: str, help_text: str) -> argparse.ArgumentParser:
+        parser = actions.add_parser(name, help=help_text)
+        parser.add_argument("--store", default="", help="Store file (default: beside the shared memory)")
+        parser.add_argument("--json", action="store_true")
+        parser.set_defaults(func=_cmd_improve)
+        return parser
+
+    log = action("log", "Record one incident")
+    log.add_argument("--from-file", default="", help="JSON file with one incident or an 'incidents' list")
+    log.add_argument("--agent", default="")
+    for name in ("model", "route", "project", "task", "work-order", "running", "signature", "detail",
+                 "root-cause", "classification", "missing", "unhealed-reason", "prevention-kind",
+                 "suggestion", "pattern", "sample-bad", "sample-good", "severity"):
+        log.add_argument(f"--{name}", default="")
+    log.add_argument("--repo", dest="repo_name", default="", help="Repository name")
+    log.add_argument("--evidence", action="append", default=[])
+    log.add_argument("--heal-attempted", action="store_true")
+    listing = action("list", "Incidents, highest score first")
+    listing.add_argument("--status", default="")
+    listing.add_argument("--project", default="")
+    listing.add_argument("--limit", type=int, default=20)
+    triage = action("triage", "Name the check each open incident could become")
+    triage.add_argument("--limit", type=int, default=20)
+    apply = action("apply", "Turn an eligible incident into a ban rule or a proposal")
+    apply.add_argument("id")
+    apply.add_argument("--repo", required=True)
+    verify = action("verify", "Mark an applied incident verified by a winning check receipt")
+    verify.add_argument("id")
+    verify.add_argument("--receipt", required=True)
+    verify.add_argument("--repo", default=".", help="Repository the receipt judged (default: here)")
+    reject = action("reject", "Close an incident as not to be fixed")
+    reject.add_argument("id")
+    reject.add_argument("--note", required=True)
+    action("doctor", "Verify the hash chain and signatures")
+
+
 def _cmd_memory(args: argparse.Namespace) -> int:
     from . import memory_audit
     from .findings import exit_code
@@ -2946,6 +3079,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--timeout", type=int, default=0)
     p_check.set_defaults(func=_cmd_check)
 
+    _add_improve_parser(sub)
     p_mem = sub.add_parser("memory", help="Which written rules does a machine enforce (CLAUDE.md, AGENTS.md, ...)")
     mem_sub = p_mem.add_subparsers(dest="memory_cmd", required=True)
     pm_aud = mem_sub.add_parser("audit", help="Score every written rule against evidence that runs now")

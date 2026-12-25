@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import hashlib
 import hmac
 import os
 import re
@@ -126,6 +127,10 @@ class HmacKey:
 
     def reveal(self) -> bytes:
         return self._raw
+
+    def sign(self, data: bytes) -> str:
+        """HMAC-SHA256 of ``data`` as hex, without the key leaving this object."""
+        return hmac.new(self._raw, data, hashlib.sha256).hexdigest()
 
     def __repr__(self) -> str:
         return f"HmacKey(<redacted, {len(self._raw)} bytes>)"

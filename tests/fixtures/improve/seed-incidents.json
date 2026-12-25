@@ -1,0 +1,46 @@
+{
+ "schema": "sf-improve/1",
+ "note": "Seed incidents for `sf improve log --from-file`. Written by Cycle 2 from measured facts. Not yet in any store: the store and its hash chain are created by the implementation (WP 8).",
+ "incidents": [
+  {
+   "agent": "claude-code", "model": "claude-opus-5-6", "route": "headless-driver",
+   "project": "software-factory-reel", "repo": "software-factory", "task": "reel update, Cycle 1 analysis", "work_order": "",
+   "running": "Headless analysis run, about 28 minutes in. Findings were held in the run and in files under /tmp.",
+   "failed": {"signature": "runtime restart killed the run before its first append; scratch files lost", "detail": "The cycle file held only its 390-byte header after the kill. The factory tree was unchanged."},
+   "why": {"root_cause": "One long run with a single write at the end, scratch files outside the project folder, and no driver that outlives the caller.", "evidence": ["software-factory-reel-dec25/PROGRESS.md entry of 2026-12-25 03:19 EST"]},
+   "unhealed": {"heal_attempted": false, "classification": "unknown", "missing": "gate", "reason": "The heal loop only sees failures raised inside an engine run. A killed host process leaves no failure record to classify."},
+   "prevention": {"kind": "routing", "suggestion": "Long runs append results in parts and keep artifacts in the project folder. A detached driver reruns a cycle whose heading is missing. Builds get a safeguard script with a heartbeat."},
+   "severity": "high"
+  },
+  {
+   "agent": "claude-code", "model": "claude-opus-5-6", "route": "headless-driver",
+   "project": "software-factory", "repo": "software-factory", "task": "gate state measurement", "work_order": "",
+   "running": "Doctor and the gate runner on the factory's own repository.",
+   "failed": {"signature": "lint and typecheck gate commands empty; gates skipped with no record; readiness 100 of 100", "detail": "An empty command adds no result entry, so a receipt cannot tell a skipped gate from a passed one."},
+   "why": {"root_cause": "The gate runner skips an empty command silently, and doctor only checks that a test command is set.", "evidence": ["factory.toml [gates]", "software_factory/gates.py:700-713", "software-factory-reel-dec25/cycle1-artifacts/doctor.out"]},
+   "unhealed": {"heal_attempted": false, "classification": "unknown", "missing": "check", "reason": "Nothing failed, so nothing was classified. A check that never runs produces no failure to learn from."},
+   "prevention": {"kind": "gate", "suggestion": "Four result states with not_run. Leaf commands `sf check lint` and `sf check types` as the gate commands. A determinism score in doctor."},
+   "severity": "high"
+  },
+  {
+   "agent": "claude-code", "model": "claude-fable-5-2", "route": "headless-driver",
+   "project": "software-factory", "repo": "software-factory", "task": "browse lane review for the Obscura reel", "work_order": "",
+   "running": "Rattle Browse extract and links on a local page whose content is written by JavaScript.",
+   "failed": {"signature": "static extractor returns empty text and zero links for a js-rendered page; verdict win", "detail": "Measured with a 3-line fixture: text is empty, links is 0, verdict is win, no alert."},
+   "why": {"root_cause": "The lane drops script elements and has no JavaScript engine. The contract lists this as an assumption, and no check flags an empty extraction from a page that has scripts.", "evidence": ["software_factory/browse.py:59", "contracts/rattle-browse.md Assumptions", "software-factory-reel-dec25/cycle2-artifacts/js_gap.out"]},
+   "unhealed": {"heal_attempted": false, "classification": "unknown", "missing": "test", "reason": "The lane reports a win on a page it could not read, so no failure signal reaches heal."},
+   "prevention": {"kind": "test", "suggestion": "A fixture with a js-rendered page. The static lane reports `js_required` instead of win when the body has scripts and no text. An optional external engine sits behind the same brakes."},
+   "severity": "medium"
+  },
+  {
+   "agent": "claude-code", "model": "claude-fable-5-2", "route": "headless-driver",
+   "project": "software-factory", "repo": "software-factory", "task": "VROOOM fallback renderer review", "work_order": "",
+   "running": "Render backend detection on the build machine.",
+   "failed": {"signature": "no vulkan icd manifest for the requested driver; vulkaninfo missing; detection reads one env var as text", "detail": "The system ICD folder is empty. The loader library is present, and one other software ICD sits outside the search path."},
+   "why": {"root_cause": "Detection stores the ICD variable as a string and never opens the manifest. There is no search path and no probe, so a missing driver and a broken manifest look the same.", "evidence": ["software_factory/gpu.py:88", "software-factory-reel-dec25/cycle2-artifacts/vk_probe_swiftshader.out"]},
+   "unhealed": {"heal_attempted": false, "classification": "unknown", "missing": "check", "reason": "An absent optional renderer is not a failure, so it was never recorded. A request for it would fall back with no named reason."},
+   "prevention": {"kind": "gate", "suggestion": "Manifest discovery and strict parse, a named unavailable state, and the reason in the receipt. Never part of the default check."},
+   "severity": "low"
+  }
+ ]
+}

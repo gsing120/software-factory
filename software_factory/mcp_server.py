@@ -434,6 +434,26 @@ def _tool_anything_verify(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _tool_improve_log(args: dict[str, object]) -> dict[str, object]:
+    from .improve import ImproveStore
+
+    incident = args.get("incident")
+    if not isinstance(incident, dict):
+        raise ValueError("incident must be an object")
+    repo = Path(str(args.get("repo") or ".")).resolve()
+    return ImproveStore.resolve(repo, explicit=str(args.get("store") or "")).log(incident)
+
+
+def _tool_improve_list(args: dict[str, object]) -> dict[str, object]:
+    from .improve import ImproveStore, rank
+
+    repo = Path(str(args.get("repo") or ".")).resolve()
+    store = ImproveStore.resolve(repo, explicit=str(args.get("store") or ""))
+    views = rank(store.fold())[: int(str(args.get("limit") or 20))]
+    return {"store": str(store.path), "local_fallback": store.local_fallback,
+            "incidents": [v.to_dict() for v in views]}
+
+
 def _tool_loops_demo(args: dict[str, Any]) -> dict[str, Any]:
     from .loops import demo_loops
 
@@ -1289,6 +1309,23 @@ TOOLS: dict[str, dict[str, Any]] = {
             "required": ["recording", "piece"]},
         "handler": _tool_anything_verify,
         "writes": True,
+    },
+    "improve_log": {
+        "description": "Record a failure that self-heal did not fix, and the check that would prevent it, in the shared append-only log. Secret-gated; summaries only, never transcripts or diffs.",
+        "inputSchema": {"type": "object", "properties": {
+            "incident": {"type": "object"}, "repo": {"type": "string", "default": "."},
+            "store": {"type": "string", "default": ""}},
+            "required": ["incident"]},
+        "handler": _tool_improve_log,
+        "writes": True,
+    },
+    "improve_list": {
+        "description": "List incidents in the shared improvement log, highest score first.",
+        "inputSchema": {"type": "object", "properties": {
+            "limit": {"type": "integer", "default": 20}, "repo": {"type": "string", "default": "."},
+            "store": {"type": "string", "default": ""}}},
+        "handler": _tool_improve_list,
+        "writes": False,
     },
     "loops_demo": {
         "description": "Rattle Loops: run the verified maker-checker agent loop demo proving a half-done attempt is rejected with a FailurePacket, iterated to completion, bound into a hash-chained SHA-256 receipt, and integrated with self-healing lessons.",

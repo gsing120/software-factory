@@ -157,6 +157,7 @@ limits: [docs/CODEBASE-AS-MEMORY.md](docs/CODEBASE-AS-MEMORY.md).
 | `sf doctor` | Score repository readiness and determinism 0–100 (plus optional `spine_score`) with actionable fixes |
 | `sf check [lint\|types]` | Every deterministic check at once, all findings, one verdict (`--full` adds tests and probes) |
 | `sf memory audit\|suggest\|render\|link` | Which written rules a machine enforces, proven on every run |
+| `sf improve log\|list\|triage\|apply\|verify` | Shared log of failures self-heal did not fix; repeats become checks ([docs](docs/IMPROVE.md)) |
 | `sf models` | Print routing table (`--preset antigravity\|hybrid-claude\|claude`) |
 | `sf plan <spec.md>` | Decompose a spec into a validated DAG (`--offline` uses deterministic markdown parser) |
 | `sf run` | Execute the autonomous DAG (`--resume`, `--mode light\|dark`, `--transactional`, `--runner agy\|cmd\|mock`) |
